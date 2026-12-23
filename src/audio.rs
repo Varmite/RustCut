@@ -245,6 +245,8 @@ fn pump(
             for (ch, p) in peaks(&pcm).into_iter().enumerate() {
                 shared.peaks[ch].store(p.to_bits(), Ordering::Relaxed);
             }
+            #[cfg(test)]
+            pcm.fill(0); // tests aren't heard
             unsafe {
                 let p = o.render.GetBuffer(free as u32)?;
                 std::ptr::copy_nonoverlapping(pcm.as_ptr(), p, pcm.len());

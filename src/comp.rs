@@ -86,7 +86,7 @@ impl Img {
         out
     }
 
-    /// With a grade applied, transparency kept.
+    /// With a grade applied, transparency kept, and what the grade cuts out gone.
     pub fn graded(self, g: &Grade, t: i64) -> Img {
         let mut rgba = vec![0u8; self.px.len() * 4];
         par_chunks(&mut rgba, self.w * 4, |y, row| {
@@ -96,11 +96,12 @@ impl Img {
                 o[3] = 255;
             }
         });
-        g.apply_rgba(&mut rgba, self.w, t);
+        g.apply_cut(&mut rgba, self.w, t);
         let mut out = self;
         let w = out.w;
         par_rows(&mut out.px, w, |y, row| {
             for (p, g) in row.iter_mut().zip(rgba[y * w * 4..].chunks_exact(4)) {
+                p[3] *= g[3] as f32 / 255.0;
                 (0..3).for_each(|c| p[c] = g[c] as f32 / 255.0 * p[3]);
             }
         });

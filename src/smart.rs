@@ -263,7 +263,7 @@ pub struct Kit {
     folder: &'static str,
     /// Where each file comes from, its size and SHA-256. Pinned to one version, so what arrives is what was tested.
     files: &'static [(&'static str, &'static str, u64, &'static str)],
-    /// How many earlier frames it compares each frame with. They were made for 7; Tiny follows as well with 4, in half the time.
+    /// How many earlier frames it compares each frame with. They were made for 7, but follow as well with 4, in half the time.
     frames: usize,
     /// Its files are in full precision: half of it is faster on a graphics card.
     whole: bool,
@@ -271,7 +271,7 @@ pub struct Kit {
 
 pub static FAST: Kit = Kit { folder: "sam2.1-tiny-video", files: &TINY, frames: 4, whole: true };
 /// Follows better, and finds fine edges (`matte.rs`).
-pub static BEST: Kit = Kit { folder: "sam2.1-large-video", files: &LARGE, frames: 7, whole: false };
+pub static BEST: Kit = Kit { folder: "sam2.1-large-video", files: &LARGE, frames: 4, whole: false };
 
 const TINY: [(&str, &str, u64, &str); 6] = [
     (TINY_AT, "onnx/vision_encoder.onnx", 134_335_567, "aa7a8542942f042e235a993a1ab0ccf5f049918500577802a7f10ec1b39bb873"),
@@ -547,7 +547,12 @@ impl Tracker {
     }
 
     /// The object on the next frame, as packed certainty. `points`: strokes on this frame (needed on the first).
-    pub fn next(&mut self, m: &mut Model, Seen(seen): Seen, points: &[([f32; 2], bool)]) -> Result<Arc<str>> {
+    pub fn next(&mut self, m: &mut Model, seen: Seen, points: &[([f32; 2], bool)]) -> Result<Arc<str>> {
+        self.find(m, seen, points, true)
+    }
+
+    /// `keep`: remember it for the frames that follow.
+    pub fn find(&mut self, m: &mut Model, Seen(seen): Seen, points: &[([f32; 2], bool)], keep: bool) -> Result<Arc<str>> {
         if m.places.is_none() {
             m.places = Some(tokens(&read(&seen["vision_pos_embed"])?));
         }
@@ -562,6 +567,9 @@ impl Tracker {
             &[("feats0", In::Of(&seen["feats0"])), ("feats1", In::Of(&seen["feats1"])), ("feats2_cond", In::Of(&feats)), ("input_points", In::Data(&[1, 1, n, 2], &at)), ("input_labels", In::Labels(&labels))],
             &["low_res_mask", "high_res_mask", "object_score_logits", "object_pointer"],
         )?;
+        if !keep {
+            return Ok(pack(&read(&found["low_res_mask"])?));
+        }
         let score = read(&found["object_score_logits"])?;
         let drawn = !points.is_empty();
         let kept = m.remember.run(
@@ -743,6 +751,47 @@ pub(crate) mod tests {
             worst = worst.min(iou);
         }
         assert!(worst > 0.9, "{worst}");
+    }
+
+    /// Somebody walking past a busy background, 80 % of the picture high: the picture and how much of each pixel is them.
+    /// `pan`: how far the camera moves a frame, in pixels.
+    pub(crate) fn walker(w: usize, h: usize, f: usize, pan: f32) -> (Vec<u8>, Vec<f32>) {
+        let (hh, k) = (h as f32, f as f32 * 0.21);
+        let at = |x: f32, y: f32| [w as f32 * 0.3 + hh * (0.004 * f as f32 + x), hh * (0.1 + 0.008 * (k * 2.0).sin().abs() + y)];
+        let limb = |from: [f32; 2], a: f32, l: f32| [from[0] + a.sin() * l, from[1] + a.cos() * l];
+        let mut parts = vec![([0.0, 0.07], [0.0, 0.075], 0.055), ([0.0, 0.13], [0.0, 0.17], 0.025), ([0.0, 0.21], [0.0, 0.4], 0.07)];
+        for side in [0.0, std::f32::consts::PI] {
+            let (leg, arm) = (0.45 * (k + side).sin(), 0.6 * (k + side + 2.6).sin());
+            let (hip, shoulder) = ([0.0, 0.42], [0.0, 0.19]);
+            let (knee, elbow) = (limb(hip, leg, 0.19), limb(shoulder, arm, 0.14));
+            let (foot, hand) = (limb(knee, leg - 0.3 * (1.0 + (k + side).cos()), 0.19), limb(elbow, arm + 0.4, 0.13));
+            parts.extend([(hip, knee, 0.042), (knee, foot, 0.028), (foot, [foot[0] + 0.045, foot[1]], 0.02), (shoulder, elbow, 0.025), (elbow, hand, 0.02)]);
+        }
+        let parts: Vec<_> = parts.into_iter().map(|(a, b, r)| (at(a[0], a[1]), at(b[0], b[1]), r * hh)).collect();
+        let mut both = vec![[0f32; 4]; w * h];
+        crate::comp::par_chunks(&mut both, w, |y, row| {
+            for (x, o) in row.iter_mut().enumerate() {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let (d, i) = parts.iter().enumerate().fold((f32::MAX, 0), |best, (i, (a, b, r))| {
+                    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                    let q = (((px - a[0]) * dx + (py - a[1]) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                    let d = (px - a[0] - dx * q).hypot(py - a[1] - dy * q) - r;
+                    if d < best.0 { (d, i) } else { best }
+                });
+                // The outline isn't smooth: cloth and hair.
+                let rough = (crate::comp::noise((px - parts[0].0[0] + 5000.0) as u32 / 3, (py - parts[0].0[1] + 5000.0) as u32 / 3, 9) - 0.5) * hh * 0.006;
+                let alpha = (0.5 - (d + rough) / 1.5).clamp(0.0, 1.0);
+                let far = (px + pan * f as f32) as u32;
+                let n = crate::comp::noise(far / 7, y as u32 / 7, 3) * 60.0 + crate::comp::noise(far / 40, y as u32 / 40, 4) * 50.0;
+                let cloth = [[196.0, 150.0, 120.0], [196.0, 150.0, 120.0], [40.0, 60.0, 130.0]].get(i).copied().unwrap_or([60.0, 45.0, 50.0 + 6.0 * i as f32]);
+                let light = 0.8 + 0.4 * crate::comp::noise((px - parts[0].0[0] + 5000.0) as u32 / 25, (py - parts[0].0[1] + 5000.0) as u32 / 25, 6);
+                for c in 0..3 {
+                    o[c] = cloth[c] * light * alpha + ([60.0, 80.0, 65.0][c] + n) * (1.0 - alpha);
+                }
+                o[3] = alpha;
+            }
+        });
+        (both.iter().flat_map(|p| [p[0] as u8, p[1] as u8, p[2] as u8, 255]).collect(), both.iter().map(|p| p[3]).collect())
     }
 
     /// Fetches what's missing in `RUSTCUT_MODEL` from the internet, so it only runs when asked.

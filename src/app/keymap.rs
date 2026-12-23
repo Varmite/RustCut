@@ -130,6 +130,7 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("nodes_toggle", "Enable / Disable All Nodes (Color)", &["Alt+D"]),
     ("node_prev", "Previous Node (Color)", &["Shift+Alt+Semicolon", "Shift+Alt+Colon"]),
     ("node_next", "Next Node (Color)", &["Shift+Alt+Quote"]),
+    ("alpha_output", "Add / Remove Alpha Output (Color)", &[]),
     ("node_reset", "Reset Node (Color)", &["Shift+Home"]),
     ("grades_reset_keep", "Reset Grades, Keep Nodes", &["Ctrl+Shift+Home"]),
     ("grades_reset", "Reset All Grades and Nodes", &["Ctrl+Home"]),
@@ -177,7 +178,7 @@ pub fn pages(id: &str) -> Option<&'static [Page]> {
         "copy" | "paste" => &[Page::Edit, Page::Sound, Page::Compose, Page::Color],
         "prev_edit" | "next_edit" => &[Page::Edit, Page::Sound, Page::Color],
         "prev_key" | "next_key" => &[Page::Edit, Page::Sound, Page::Compose],
-        "grade_prior1" | "grade_prior2" | "node_before" | "node_append" | "node_parallel" | "node_layer" | "node_circle" | "node_rect" | "node_toggle" | "nodes_toggle" | "node_prev" | "node_next" | "node_reset" | "grades_reset_keep"
+        "grade_prior1" | "grade_prior2" | "node_before" | "node_append" | "node_parallel" | "node_layer" | "node_circle" | "node_rect" | "node_toggle" | "nodes_toggle" | "node_prev" | "node_next" | "alpha_output" | "node_reset" | "grades_reset_keep"
         | "grades_reset" | "highlight" | "highlight_bw" | "bypass" | "grab_still" | "wipe" | "wipe_invert" | "still_prev" | "still_next"
         | "version_add" | "version_prev" | "version_next" => &[Page::Color],
         "find_node" | "swap_inputs" | "view_left" | "view_right" | "key_smooth" | "key_linear" | "bypass_node" | "rename_node" | "select_nodes" => &[Page::Compose],

@@ -123,6 +123,7 @@ pub struct Panels {
     strip: bool,
     color_timeline: bool,
     color_nodes: bool,
+    color_fx: bool,
     scopes: bool,
     comp_pool: bool,
     comp_strip: bool,
@@ -153,6 +154,7 @@ impl Default for Panels {
             strip: true,
             color_timeline: true,
             color_nodes: true,
+            color_fx: true,
             scopes: true,
             comp_pool: true,
             comp_strip: false,
@@ -1306,7 +1308,7 @@ impl App {
             let m = &self.media[c.media];
             let same_shape = (m.info.width as f32 / m.info.height.max(1) as f32 / shape - 1.0).abs() < 0.01;
             // One node on its own (Compose page) hides the tracks below, so it can be judged by itself.
-            viewing(&c.comp).is_some() || c.blend == crate::comp::Blend::Normal && !c.adjust && !is_generator(&m.path) && same_shape && c.comp.as_ref().is_none_or(|c| c.is_opaque())
+            viewing(&c.comp).is_some() || c.blend == crate::comp::Blend::Normal && !c.adjust && !is_generator(&m.path) && same_shape && c.comp.as_ref().is_none_or(|c| c.is_opaque()) && c.grade.as_ref().is_none_or(|g| !g.cuts())
         };
         let picture = |s: &Span| {
             let nothing = Layer::default;
@@ -2664,6 +2666,7 @@ impl App {
                         flip(ui, "spline", "Spline", &mut self.show_spline);
                     }
                     Page::Color => {
+                        flip(ui, "fx", "Effects", &mut p.color_fx);
                         flip(ui, "nodes", "Nodes", &mut p.color_nodes);
                         flip(ui, "timeline", "Timeline", &mut p.color_timeline);
                         self.quick_export_ui(ui);
@@ -3942,6 +3945,7 @@ mod tests {
             r.app.page = page;
             r.app.panels.sound_pool = true;
             r.app.panels.gallery = Some(2);
+            r.app.panels.color_fx = false; // room for all four side by side
             r.app.import(paths.clone(), super::Then::Pool);
             while r.app.media.len() < 4 {
                 assert!(t0.elapsed().as_secs() < 30, "not imported: {}", r.app.status);
@@ -4866,6 +4870,7 @@ mod tests {
         let mut r = Rig::new(&dir.join(format!("{name}-library")));
         r.app.import(vec![a.clone(), a, b], super::Then::Append);
         r.app.page = super::Page::Color;
+        r.app.panels.color_fx = false; // the nodes are where these tests look
         let t0 = std::time::Instant::now();
         while r.app.timeline_mon.frame.is_none() || r.app.timeline.video[0].clips.len() < 3 {
             assert!(t0.elapsed().as_secs() < 20, "no picture: {}", r.app.status);

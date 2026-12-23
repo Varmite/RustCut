@@ -302,18 +302,18 @@ pub fn no_einsum(model: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-/// The memory network made for `frames` earlier frames, not 7. Only constants change, in place. None if they aren't
-/// where they were in the version this was written for.
+/// The memory network made for `frames` earlier frames, not 7. Only constants change, in place. None if there
+/// aren't as many as in the two versions this was written for.
 pub fn shorten(model: &mut [u8], frames: u64) -> Option<()> {
     let longs = |v: &[u64]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
     let size = |f: u64| {
         let n = f * 4096 + 64; // padded to three bytes, so nothing moves
         vec![8, n as u8 & 127 | 128, (n >> 7) as u8 & 127 | 128, (n >> 14) as u8]
     };
-    for (old, new, count) in [(longs(&[7 * 4096]), longs(&[frames * 4096]), 12), (longs(&[1, 1, 7, 1]), longs(&[1, 1, frames, 1]), 8), (size(7), size(frames), 2)] {
+    for (old, new, count) in [(longs(&[7 * 4096]), longs(&[frames * 4096]), [12, 3]), (longs(&[1, 1, 7, 1]), longs(&[1, 1, frames, 1]), [8, 1]), (size(7), size(frames), [2, 2])] {
         // Skip fast: these all begin with a byte that's rare enough at the right place.
         let at: Vec<usize> = (0..model.len().saturating_sub(old.len())).filter(|&i| model[i] == old[0] && model[i + 1] == old[1] && model[i..i + old.len()] == old[..]).collect();
-        if at.len() != count {
+        if !count.contains(&at.len()) {
             return None;
         }
         at.into_iter().for_each(|i| model[i..i + new.len()].copy_from_slice(&new));

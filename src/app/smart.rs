@@ -33,7 +33,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label("Model");
                 ui.selectable_value(&mut self.prefs.smart_best, false, "Fast").on_hover_text("Follows a thing quickly. Its edges come from a small mask and the picture's brightness");
-                ui.selectable_value(&mut self.prefs.smart_best, true, "Best").on_hover_text("A bigger model that loses things less often, and a second one that finds hair, fur and soft edges in the full picture, up to 4K. Slower; made for graphics cards");
+                ui.selectable_value(&mut self.prefs.smart_best, true, "Best").on_hover_text("A bigger model that loses things less often, and a second one that finds hair, fur and soft edges in the full picture, up to 4K. Made for graphics cards");
             });
         });
         let best = self.prefs.smart_best;

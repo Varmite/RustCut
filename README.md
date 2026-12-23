@@ -28,7 +28,7 @@ only, so it needs no administrator. Uninstalling leaves your projects where they
 - **Compose**: a node graph for each clip, with masks, keying, tracking, motion blur and keyframes.
 - **Smart Mask**: draw over a person or thing and it's cut out and followed, on the Color and Compose pages. Two models to
   choose from: a fast one, and one that finds hair and soft edges up to 4K.
-- **Color**: wheels, curves, qualifiers, tracked windows, LUTs, scopes, and serial, parallel and layer nodes.
+- **Color**: wheels, curves, qualifiers, tracked windows, LUTs, scopes, effects on any node, an alpha output to cut backgrounds out, and serial, parallel and layer nodes.
 - **Sound**: a mixer, equalizers, sound effects, noise removal and loudness.
 - **Deliver**: a render queue with H.264, H.265, AV1, ProRes and DNxHR, up to 8K at 120 fps.
 - **AI control**: Claude, ChatGPT, Gemini and other AI apps can edit for you in the open window ([how](#connect-an-ai-app)).

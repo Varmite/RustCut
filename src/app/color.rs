@@ -2,8 +2,9 @@
 
 use eframe::egui::{self, Align, Color32, ColorImage, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureOptions, pos2, vec2};
 
+use super::effects::DragFx;
 use super::grading::Pick;
-use super::widgets::{BAR, GRID, LINE, PANEL, bare, dial, empty_state, grid_drag, middle_drag, mode_button, node_grid, number, pane, round_fill, round_stroke, split_line, strip, thin_slider, title, tool_button, wire};
+use super::widgets::{BAR, GRID, LINE, PANEL, bare, dial, dropped, empty_state, grid_drag, middle_drag, mode_button, node_grid, number, pane, round_fill, round_stroke, split_line, strip, thin_slider, title, tool_button, wire};
 use super::{ACCENT, App};
 use crate::comp::Blend;
 use crate::cst::{Cst, Gamut, PRESETS, Tf};
@@ -495,6 +496,7 @@ fn mixer_ui(ui: &mut egui::Ui, g: &mut Grade) {
 /// A clip in the strip: number and start, picture, name.
 pub(super) const STRIP_TILE: egui::Vec2 = vec2(140.0, 118.0);
 const PORT: Color32 = Color32::from_rgb(140, 190, 40);
+const KEY: Color32 = Color32::from_rgb(90, 150, 235);
 
 /// A colour node tile: 4 by 3 grid cells.
 const CNODE: egui::Vec2 = vec2(4.0 * GRID, 3.0 * GRID);
@@ -587,6 +589,9 @@ impl App {
         }
         if self.panels.strip {
             egui::Panel::bottom("clip-strip").exact_size(STRIP_TILE.y + 16.0).frame(pane()).show(ui, |ui| self.clip_strip(ui, target));
+        }
+        if self.panels.color_fx {
+            egui::Panel::right("color-effects").resizable(true).default_size(268.0).size_range(200.0..=460.0).frame(pane()).show(ui, |ui| ui.add_enabled_ui(on, |ui| self.node_effects_ui(ui, &mut g)));
         }
         let w = ui.available_width();
         if let Some(which) = self.panels.gallery {
@@ -728,6 +733,7 @@ impl App {
         let (rect, bg) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         node_grid(&painter, rect, self.color_pan, 1.0);
+        bg.context_menu(|ui| self.nodes_menu(ui, g));
         self.color_pan += middle_drag(ui, rect);
         if bg.dragged_by(egui::PointerButton::Primary) {
             self.color_pan += bg.drag_delta();
@@ -806,6 +812,23 @@ impl App {
             }
             resp.on_hover_text(if parallel { "Parallel: adds up what these nodes change · right-click for more" } else { "Layers: each node covers those above it, where its key says so · right-click for more" });
         }
+        // The alpha output, below the other one, wired to the key of the node that cuts the clip out.
+        let (key, alpha) = (|r: &Rect| pos2(r.right(), r.bottom() - 10.0), dst + vec2(0.0, 40.0));
+        let cutter = g.nodes().position(|n| n.alpha);
+        if let Some(i) = cutter {
+            wire(&painter, key(&tiles[i]) + vec2(5.0, 0.0), alpha, KEY);
+            let r = Rect::from_center_size(alpha, vec2(12.0, 20.0));
+            round_fill(&painter, r, 3.0, BAR);
+            painter.circle_filled(alpha, 3.5, KEY);
+            let empty = !g.node_mut(i).limited();
+            let resp = ui.interact(r.expand(4.0), ui.make_persistent_id("color-alpha"), Sense::click());
+            resp.context_menu(|ui| {
+                if ui.button("Remove Alpha Output").clicked() {
+                    g.cut_by(None);
+                }
+            });
+            resp.on_hover_text(if empty { "Alpha Output: pick out what should stay with that node's Smart Mask, window or qualifier" } else { "Alpha Output: the tracks below show where that node's key is empty · drag another node's blue key here · right-click to remove" });
+        }
         for (p, tip) in [(src, "Source"), (dst, "Output")] {
             round_fill(&painter, Rect::from_center_size(p, vec2(12.0, 20.0)), 3.0, BAR);
             painter.circle_filled(p, 3.5, PORT);
@@ -815,6 +838,10 @@ impl App {
         let pictures = self.node_pictures(ui.ctx(), target, g);
         let mut act: Option<(usize, &str)> = None;
         for (i, tile) in tiles.iter().enumerate() {
+            if let Some(f) = dropped::<DragFx>(&ui.interact(*tile, ui.make_persistent_id(("color-drop", i)), Sense::hover())) {
+                self.color_node = i;
+                self.add_node_effect(g, f.0);
+            }
             let n = g.node_mut(i);
             let resp = ui.interact(*tile, ui.make_persistent_id(("color-node", i)), Sense::click_and_drag());
             if let Some(to) = grid_drag(ui, &resp, node_pos(n, i), 1.0) {
@@ -871,9 +898,21 @@ impl App {
             let (a, b) = (port(tile, false), port(tile, true));
             painter.add(egui::Shape::convex_polygon(vec![a + vec2(-6.0, -4.0), a + vec2(0.0, 0.0), a + vec2(-6.0, 4.0)], PORT, Stroke::NONE));
             painter.rect_filled(Rect::from_center_size(b + vec2(3.0, 0.0), vec2(6.0, 6.0)), 0.0, PORT);
+            let k = key(tile);
+            painter.add(egui::Shape::convex_polygon(vec![k + vec2(0.0, -4.0), k + vec2(6.0, 0.0), k + vec2(0.0, 4.0)], KEY, Stroke::NONE));
+            if cutter.is_some() {
+                let pull = ui.interact(Rect::from_center_size(k + vec2(4.0, 0.0), vec2(14.0, 14.0)), ui.make_persistent_id(("color-key", i)), Sense::drag()).on_hover_text("Key: drag to the Alpha Output");
+                if let Some(to) = pull.interact_pointer_pos() {
+                    let near = to.distance(alpha) < 24.0;
+                    wire(&painter, k + vec2(5.0, 0.0), to, if near { ACCENT } else { KEY });
+                    if near && pull.drag_stopped() {
+                        act = Some((i, "alpha"));
+                    }
+                }
+            }
             resp.on_hover_text("Click to select · click its number to switch it off or on · double-click to name it · drag to move, onto a wire to put it in there · right-click for more").context_menu(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut n.label).hint_text("Node name").desired_width(140.0));
-                for (label, what, id) in [(if n.off { "Enable Node" } else { "Disable Node" }, "toggle", "node_toggle"), ("Reset Node", "reset", "node_reset"), ("Move Earlier", "up", ""), ("Move Later", "down", ""), ("Delete Node", "delete", "ripple_delete")] {
+                for (label, what, id) in [(if n.off { "Enable Node" } else { "Disable Node" }, "toggle", "node_toggle"), (if n.alpha { "Remove Alpha Output" } else { "Add Alpha Output" }, "cut", "alpha_output"), ("Reset Node", "reset", "node_reset"), ("Move Earlier", "up", ""), ("Move Later", "down", ""), ("Delete Node", "delete", "ripple_delete")] {
                     let enabled = match what {
                         "up" => i > 0,
                         "down" => i + 1 < count,
@@ -898,6 +937,8 @@ impl App {
                 self.color_node = to;
             }
             Some((i, "reset")) => g.reset_node(i),
+            Some((i, "cut")) => self.alpha_output(g, i),
+            Some((i, "alpha")) if !g.node_mut(i).alpha => self.alpha_output(g, i),
             Some((i, "up")) => {
                 g.swap_nodes(i, i - 1);
                 self.color_node = i - 1;

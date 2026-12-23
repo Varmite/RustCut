@@ -14,7 +14,7 @@ use crate::timeline::{Clip, ClipRef, Kind, SEC};
 
 /// The menu of what `color_action` does, with lines between groups (""). The names can be shorter here than in
 /// the list of shortcuts.
-const MENU: [(&str, &str); 34] = [
+const MENU: [(&str, &str); 35] = [
     ("add_node", "Add Serial Node"),
     ("node_before", "Add Serial Node Before"),
     ("node_append", "Append Node"),
@@ -27,6 +27,7 @@ const MENU: [(&str, &str); 34] = [
     ("nodes_toggle", "Enable / Disable All Nodes"),
     ("node_prev", "Previous Node"),
     ("node_next", "Next Node"),
+    ("alpha_output", "Add / Remove Alpha Output"),
     ("", ""),
     ("copy", "Copy Node"),
     ("paste", "Paste Node"),
@@ -482,6 +483,7 @@ impl App {
                 let off = g.nodes().any(|n| !n.off);
                 (0..=g.more.len()).for_each(|i| g.node_mut(i).off = off);
             }
+            "alpha_output" => self.alpha_output(&mut g, sel),
             "node_reset" => g.reset_node(sel),
             "grades_reset_keep" => (0..=g.more.len()).for_each(|i| g.reset_node(i)),
             "grades_reset" => {
@@ -499,9 +501,35 @@ impl App {
     }
 
     /// The page's commands with their shortcuts.
+    /// Cut the clip out by node `i`'s key, or leave it whole again if that node does so already.
+    pub(super) fn alpha_output(&mut self, g: &mut Grade, i: usize) {
+        let on = !g.node_mut(i).alpha;
+        g.cut_by(on.then_some(i));
+        if on && !g.node_mut(i).limited() {
+            // Nothing is picked out yet: the smart mask is the way for a background.
+            (self.color_node, self.color_tab) = (i, 3);
+            self.status = "Now pick out what should stay: with the Smart Mask, a window or the qualifier".into();
+        }
+    }
+
+    /// Right-click on the empty part of the Nodes panel.
+    pub(super) fn nodes_menu(&mut self, ui: &mut egui::Ui, g: &mut Grade) {
+        let there = g.nodes().any(|n| n.alpha);
+        let hint = "The tracks below show wherever the selected node's qualifier, window and smart mask don't reach";
+        if ui.button(if there { "Remove Alpha Output" } else { "Add Alpha Output" }).on_hover_text(hint).clicked() {
+            if there { g.cut_by(None) } else { self.alpha_output(g, self.color_node) }
+        }
+        ui.separator();
+        self.menu_rows(ui, &MENU[..7]);
+    }
+
     pub(super) fn color_menu(&mut self, ui: &mut egui::Ui) {
+        self.menu_rows(ui, &MENU);
+    }
+
+    fn menu_rows(&mut self, ui: &mut egui::Ui, rows: &[(&'static str, &str)]) {
         let on = self.look_clip().is_some();
-        for (id, name) in MENU {
+        for &(id, name) in rows {
             if id.is_empty() {
                 ui.separator();
             } else if ui.add_enabled(on || matches!(id, "highlight" | "highlight_bw" | "bypass"), egui::Button::new(name).shortcut_text(self.keymap.label(id))).clicked() {

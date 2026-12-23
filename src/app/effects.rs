@@ -12,6 +12,7 @@ use crate::anim::{Interp, Key};
 use crate::comp::{Comp, Img, Op, Xform};
 use crate::decode::{GENERATOR, generator_info, is_generator};
 use crate::fx::{self, Fx, Group, SPECS};
+use crate::grade::{Effect, Grade};
 use crate::project::Meta;
 use crate::text::{Align, Text};
 use crate::timeline::{Clip, ClipRef, Kind, SEC, Trans};
@@ -294,11 +295,14 @@ pub struct Tab {
     /// The panel shows effects rather than the media pool.
     pub on: bool,
     search: String,
+    node_search: String,
     /// Section and folder shown; None: all.
     folder: Option<(&'static str, Option<&'static str>)>,
     thumbs: HashMap<usize, TextureHandle>,
     /// The tile under the pointer, since when, and its moving preview.
     live: Option<(usize, f64, TextureHandle)>,
+    /// Double-clicked on the Color page: for the selected node, once the tiles are drawn.
+    for_node: Option<usize>,
 }
 
 impl Tab {
@@ -448,6 +452,7 @@ impl App {
         }
         resp.dnd_set_drag_payload(DragFx(i));
         let tip = match item.what {
+            _ if self.page == super::Page::Color => "Double-click: on the selected node. Or drag it onto a node",
             What::Transition | What::SoundTransition => "Drag onto a cut or a clip's end. Double-click: the edit nearest the playhead",
             What::Filter(_) | What::Sound => "Drag onto a clip. Double-click: the selected clips, or the one at the playhead",
             What::Adjustment => "Drag above other clips: effects and grades on it change everything below. Double-click: at the playhead",
@@ -472,10 +477,66 @@ impl App {
         resp.on_hover_text(format!("{}\n{tip}", item.name));
     }
 
+    // ---- on colour nodes ------------------------------------------------------------------------
+
+    /// The Color page's effects: all there are for a node, and below them those on the selected one.
+    pub(super) fn node_effects_ui(&mut self, ui: &mut egui::Ui, g: &mut Grade) {
+        super::widgets::title(ui, "Effects", |_| {});
+        let h = ui.available_height();
+        let sel = self.color_node;
+        let n = g.node_mut(sel);
+        // Small while there's nothing in it.
+        let below = if n.fx.is_empty() { egui::Panel::bottom("no-node-effects").resizable(false).exact_size(88.0) } else { egui::Panel::bottom("node-effects").resizable(true).default_size(h * 0.55).size_range(80.0..=(h - 120.0).max(80.0)) };
+        below.frame(super::widgets::bare()).show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("On node {:02}", sel + 1)).small().color(Color32::from_gray(150)));
+            egui::ScrollArea::vertical().id_salt("node-effects").auto_shrink(false).show(ui, |ui| node_list(ui, &mut n.fx));
+        });
+        egui::CentralPanel::default().frame(super::widgets::bare()).show(ui, |ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.effects.node_search).hint_text("Search effects").desired_width(f32::INFINITY));
+            ui.add_space(4.0);
+            let needle = self.effects.node_search.trim().to_lowercase();
+            let (now, mut budget) = (ui.input(|i| i.time), 3);
+            let cats = node_effects();
+            egui::ScrollArea::vertical().id_salt("effects").auto_shrink(false).show(ui, |ui| {
+                let mut any = false;
+                for (cat, items) in cats {
+                    let shown: Vec<usize> = items.iter().copied().filter(|&i| [library()[i].name, cat, if matches!(library()[i].what, What::Filter(Op::ColorSpace(_))) { "CST" } else { "" }].iter().any(|s| s.to_lowercase().contains(&needle))).collect();
+                    if shown.is_empty() {
+                        continue;
+                    }
+                    any = true;
+                    ui.label(RichText::new(*cat).small().color(Color32::from_gray(150)));
+                    ui.horizontal_wrapped(|ui| shown.into_iter().for_each(|i| self.effect_tile(ui, i, &library()[i], now, &mut budget)));
+                    ui.add_space(6.0);
+                }
+                if !any {
+                    ui.weak("No effect by that name");
+                }
+            });
+        });
+        if let Some(i) = self.effects.for_node.take() {
+            self.add_node_effect(g, i);
+        }
+    }
+
+    /// Put `library()`'s item `i` on the selected colour node.
+    pub(super) fn add_node_effect(&mut self, g: &mut Grade, i: usize) {
+        let item = &library()[i];
+        let What::Filter(op) = &item.what else { return };
+        let sel = self.color_node.min(g.more.len());
+        g.node_mut(sel).fx.push(Effect { op: op.clone(), off: false });
+        self.status = format!("{} added to node {:02}", item.name, sel + 1);
+    }
+
     // ---- putting them on the timeline -----------------------------------------------------------
 
     /// Double-click in the Effects tab.
     pub fn apply_effect(&mut self, i: usize) {
+        if self.page == super::Page::Color {
+            self.effects.for_node = Some(i);
+            return;
+        }
         let item = &library()[i];
         let kind = item.kind();
         let at = self.fps().snap(self.timeline_mon.playhead);
@@ -796,19 +857,67 @@ impl App {
     }
 }
 
-/// Sound effects in the order they run: switch, move, remove and set each.
+/// The effects a colour node can have, by folder: those that leave the picture whole (its key does the cutting).
+fn node_effects() -> &'static [(&'static str, Vec<usize>)] {
+    static ALL: LazyLock<Vec<(&'static str, Vec<usize>)>> = LazyLock::new(|| {
+        let mut out: Vec<(&str, Vec<usize>)> = ["Color", "Light", "Looks", "Texture", "Blur"].map(|c| (c, Vec::new())).into();
+        for (i, item) in library().iter().enumerate() {
+            let What::Filter(op) = &item.what else { continue };
+            let mut c = Comp::new();
+            c.add_effect(op.clone());
+            if !c.is_opaque() {
+                continue;
+            }
+            match out.iter_mut().find(|o| o.0 == item.cat) {
+                // First what no node can do without it.
+                Some(o) if matches!(op, Op::ColorSpace(_)) => o.1.insert(0, i),
+                Some(o) => o.1.push(i),
+                None => out.push((item.cat, vec![i])),
+            }
+        }
+        out
+    });
+    &ALL
+}
+
+/// A colour node's effects.
+fn node_list(ui: &mut egui::Ui, list: &mut Vec<Effect>) {
+    if list.is_empty() {
+        ui.weak("Double-click an effect above, or drag it onto a node.");
+    }
+    effect_list(ui, list, |f| (&mut f.off, f.op.label()), |ui, f| {
+        match &mut f.op {
+            Op::ColorSpace(c) => super::color::cst_ui(ui, c),
+            Op::Fx(f) => super::compose::fx_colors(ui, f),
+            _ => {}
+        }
+        let defaults = f.op.default_values();
+        for p in f.op.params() {
+            let default = defaults.iter().find(|d| d.0 == p.name).map_or(*p.value, |d| d.1);
+            dial(ui, p.name, p.value, p.range, false, default);
+        }
+    });
+}
+
+/// Sound effects.
 pub(super) fn sound_list(ui: &mut egui::Ui, list: &mut Vec<Fx>) {
+    effect_list(ui, list, |f| (&mut f.off, &f.name), fx_settings);
+}
+
+/// Effects in the order they run: switch, move, remove and set each. `head`: its switch and name.
+fn effect_list<T>(ui: &mut egui::Ui, list: &mut Vec<T>, head: fn(&mut T) -> (&mut bool, &str), settings: fn(&mut egui::Ui, &mut T)) {
     let (mut act, n) = (None, list.len());
     for (i, f) in list.iter_mut().enumerate() {
         ui.push_id(i, |ui| {
             ui.horizontal(|ui| {
-                let mut on = !f.off;
+                let (off, name) = head(f);
+                let mut on = !*off;
                 ui.checkbox(&mut on, "").on_hover_text("On or off");
-                f.off = !on;
-                ui.label(RichText::new(&f.name).strong());
+                *off = !on;
+                ui.label(RichText::new(name).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| step_buttons(ui, i, n).map(|a| act = Some((i, a))));
             });
-            fx_settings(ui, f);
+            settings(ui, f);
             ui.separator();
         });
     }

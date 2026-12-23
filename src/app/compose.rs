@@ -11,6 +11,7 @@ use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, Ric
 use super::keys::{KEYS_W, Lane, around, key_buttons, key_menu};
 use super::widgets::{LINE, STRIP, bare, dial, empty_state, grid_drag, middle_drag, node_grid, pane, pressed_in, round_fill, round_stroke, section_head, snap, split_line, strip, title, tool_button, wire};
 use super::{ACCENT, App, DragMedia, Msg};
+use crate::carry::Shot;
 use crate::comp::{Adapt, Blend, Combine, Comp, FxPart, Img, Node, Op, PlanarOp, PointOp, SHAPE};
 use crate::decode::{Decoder, VIDEO, VideoOut};
 use crate::mf;
@@ -1870,18 +1871,25 @@ fn run_track(path: &Path, comp: &Comp, target: Target, op: &Op, tracker: &mut sm
             }
             let smart::Loaded { eyes, model, edges, .. } = held.as_mut().unwrap();
             tracker.restart();
-            // Each on its own thread, so the graphics card never waits: this one decodes and prepares a frame, while the
-            // model looks at the one before, follows the thing in the one before that, and finds the fine edges of the
-            // one before that.
-            let (feed, frames) = std::sync::mpsc::sync_channel::<(i64, Vec<f32>, Vec<u8>)>(1);
-            let (show, views) = std::sync::mpsc::sync_channel::<(i64, windows::core::Result<smart::Seen>, Vec<u8>)>(1);
-            let (pass_on, found) = std::sync::mpsc::sync_channel::<(i64, (i64, i64), Arc<str>, Vec<u8>)>(1);
+            // The Best model is large: it looks at every few frames, and what it finds is carried to those between.
+            let every: usize = if !tracker.best || !all { 1 } else if w * h > 2_500_000 { 4 } else { 8 };
+            // Each on its own thread, so the graphics card never waits: this one decodes and prepares frames, while the
+            // model looks at one, follows the thing in the one before that, and finds the fine edges of those before.
+            let (feed, frames) = std::sync::mpsc::sync_channel::<(Arc<Shot>, Option<Vec<f32>>)>(every.div_ceil(2));
+            let (show, views) = std::sync::mpsc::sync_channel::<(Arc<Shot>, Option<windows::core::Result<smart::Seen>>)>(1);
+            let (pass_on, found) = std::sync::mpsc::sync_channel::<(Arc<Shot>, Arc<str>)>(every);
+            // Two threads ask it.
+            let (eyes, turn) = (&*eyes, &std::sync::Mutex::new(()));
+            let see = move |picture: &[f32]| {
+                let _turn = turn.lock().unwrap_or_else(|p| p.into_inner());
+                eyes.see(picture)
+            };
             let (send, when) = (&send, &when);
             count = std::thread::scope(|s| {
                 let looking = s.spawn(move || {
                     let ready = mf::init_thread();
-                    for (t, picture, rgba) in frames {
-                        if show.send((t, ready.clone().and_then(|_| eyes.see(&picture)), rgba)).is_err() {
+                    for (shot, picture) in frames {
+                        if show.send((shot, picture.map(|p| ready.clone().and_then(|_| see(&p))))).is_err() {
                             break;
                         }
                     }
@@ -1889,46 +1897,75 @@ fn run_track(path: &Path, comp: &Comp, target: Target, op: &Op, tracker: &mut sm
                 let model = s.spawn(move || -> Result<usize, String> {
                     mf::init_thread().map_err(e)?;
                     let mut count = 0;
-                    for (t, seen, rgba) in views {
+                    let mut last: Option<(Arc<Shot>, Vec<f32>)> = None;
+                    let mut wait: Vec<Arc<Shot>> = Vec::new();
+                    for (shot, seen) in views {
                         if count > 0 && stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        // Timecodes are rounded, so a frame may start a hair late.
-                        let span = if count == 0 { (t.min(from), (t + frame).max(from + 1)) } else { (t - SEC / 1000, t + frame - SEC / 1000) };
-                        let points = m.points(span);
-                        if !tracker.knows_something() && !points.iter().any(|p| p.1) {
+                        let Some(seen) = seen else {
+                            wait.push(shot);
+                            continue;
+                        };
+                        if !tracker.knows_something() && !shot.points.iter().any(|p| p.1) {
                             return Err("Draw over the person or thing first".into());
                         }
-                        let mask = seen.and_then(|seen| tracker.next(model, seen, &points)).map_err(|x| format!("Smart Mask stopped {}: {}", when(t), x.message()))?;
-                        // Closed: the third thread stopped, and says why below.
-                        if pass_on.send((t, span, mask, rgba)).is_err() {
-                            break;
+                        let wrong = |t: i64| move |x: windows::core::Error| format!("Smart Mask stopped {}: {}", when(t), x.message());
+                        let mask = seen.and_then(|seen| tracker.next(model, seen, &shot.points)).map_err(wrong(shot.t))?;
+                        let sure = if every > 1 { smart::unpack(&mask) } else { Vec::new() };
+                        let mut done = Vec::new();
+                        if let Some((before, old)) = &last {
+                            let mut look = |s: &Shot| see(&smart::picture(&s.rgba, w, h)).and_then(|seen| tracker.find(model, seen, &[], false)).map(|m| smart::unpack(&m)).map_err(wrong(s.t));
+                            let between = crate::carry::between((before, old), &wait, (&shot, &sure), [w, h], &mut look)?;
+                            done.extend(wait.drain(..).zip(between.iter().map(|m| smart::pack(m))));
                         }
-                        count += 1;
+                        done.push((shot.clone(), mask));
+                        last = Some((shot, sure));
+                        for d in done {
+                            // Closed: the third thread stopped, and says why below.
+                            if pass_on.send(d).is_err() {
+                                return Ok(count);
+                            }
+                            count += 1;
+                        }
                     }
                     Ok(count)
                 });
                 let edges = s.spawn(move || -> Result<(), String> {
                     mf::init_thread().map_err(e)?;
-                    for (t, span, mut mask, rgba) in found {
-                        if let Some(edges) = edges {
-                            let alpha = edges.find(&rgba, w, h, &smart::unpack(&mask)).map_err(|x| format!("Smart Mask stopped {}: {}", when(t), x.message()))?;
+                    let mut fine = edges.as_ref().map(|e| crate::matte::Following::new(e, [w, h]));
+                    let mut from = t0;
+                    for next in found.into_iter().map(Some).chain([None]) {
+                        let Some(fine) = &mut fine else {
+                            if let Some((shot, mask)) = next {
+                                send(TrackMsg::Mask(shot.t, shot.span, mask));
+                            }
+                            continue;
+                        };
+                        from = next.as_ref().map_or(from, |n| n.0.t);
+                        for (shot, mask, alpha) in fine.next(next).map_err(|x| format!("Smart Mask stopped {}: {}", when(from), x.message()))? {
                             let name = crate::matte::keep(&alpha, w, h).map_err(|x| format!("The fine edges couldn't be saved: {x}"))?;
-                            mask = format!("{mask}#{name}").into();
+                            send(TrackMsg::Mask(shot.t, shot.span, format!("{mask}#{name}").into()));
                         }
-                        send(TrackMsg::Mask(t, span, mask));
                     }
                     Ok(())
                 });
                 let prepared = (|| {
-                    let mut next = Some((t0, rgba0));
+                    let (mut next, mut n) = (Some((t0, rgba0)), 0);
                     while let Some((t, rgba)) = next {
-                        // Closed: the model stopped, and says why below.
                         let rgba = look(t, rgba);
-                        if feed.send((t, smart::picture(&rgba, w, h), rgba)).is_err() {
+                        next = if all && !stop.load(Ordering::Relaxed) { next_frame()? } else { None };
+                        // Timecodes are rounded, so a frame may start a hair late.
+                        let span = if n == 0 { (t.min(from), (t + frame).max(from + 1)) } else { (t - SEC / 1000, t + frame - SEC / 1000) };
+                        let points = m.points(span);
+                        let key = n % every == 0 || next.is_none() || !points.is_empty();
+                        let picture = key.then(|| smart::picture(&rgba, w, h));
+                        let planes = (every > 1).then(|| crate::carry::Planes::of(&rgba, w, h));
+                        // Closed: the model stopped, and says why below.
+                        if feed.send((Arc::new(Shot { t, span, rgba, planes, points }), picture)).is_err() {
                             break;
                         }
-                        next = if all && !stop.load(Ordering::Relaxed) { next_frame()? } else { None };
+                        n += 1;
                     }
                     Ok::<_, String>(())
                 })();
@@ -2039,6 +2076,64 @@ pub(super) mod tests {
         let op = comp.node(id).unwrap().op.clone();
         let r = run_track(path, &comp, Target::Node(id), &op, &mut smart::Tracker::default(), from, (0, 20 * SEC / 30), forward, true, &tx, &egui::Context::default(), &Arc::new(AtomicBool::new(false)));
         (r, rx.try_iter().filter_map(|m| if let Msg::Track(_, m) = m { Some(m) } else { None }).collect())
+    }
+
+    fn memory() -> String {
+        let out = std::process::Command::new("tasklist").args(["/fi", &format!("PID eq {}", std::process::id()), "/fo", "csv", "/nh"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().rsplit("\",\"").next().unwrap_or("").into()
+    }
+
+    /// Best on two seconds of 1080p, as the app runs it: frames a second, how far off, and memory.
+    #[test]
+    #[ignore]
+    fn best_track_speed() {
+        const N: usize = 60;
+        // How far the camera moves a frame, in pixels.
+        let pan = std::env::var("PAN").map_or(0.0, |v| v.parse().unwrap());
+        let path = std::env::temp_dir().join(format!("rustcut-walker-{pan}.mp4"));
+        let (w, h) = (1920, 1080);
+        if !path.exists() {
+            mf::init_thread().unwrap();
+            let set = EncodeSettings { width: w as u32, height: h as u32, fps: (30, 1), bitrate: 30_000_000, ..Default::default() };
+            let enc = Encoder::create(&path, None, &set).unwrap();
+            for f in 0..N {
+                let nv12 = crate::comp::rgba_to_nv12(&smart::tests::walker(w, h, f, pan).0, w, h);
+                enc.write(enc.video, &mf::sample_from_bytes(&nv12).unwrap(), f as i64 * SEC / 30, SEC / 30).unwrap();
+            }
+            enc.finish().unwrap();
+        }
+        let mut comp = Comp::new();
+        let stroke = smart::Stroke { t: 0, points: vec![[0.3, 0.2], [0.3, 0.3], [0.3, 0.47]], add: true };
+        let id = comp.add(Op::Smart(smart::SmartMask { strokes: vec![stroke], ..Default::default() }), [0.0, 0.0]);
+        comp.connect(comp.nodes[0].id, id, 0);
+        let op = comp.node(id).unwrap().op.clone();
+        let mut tracker = smart::Tracker::default();
+        tracker.best = true;
+        for round in 0..std::env::var("ROUNDS").map_or(2, |v| v.parse().unwrap()) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let watch = std::thread::spawn(move || {
+                let (mut masks, mut times) = (Vec::new(), Vec::new());
+                for m in rx {
+                    if let Msg::Track(_, TrackMsg::Mask(t, _, m)) = m {
+                        masks.push((t, m));
+                        times.push(std::time::Instant::now());
+                    }
+                }
+                (masks, times)
+            });
+            run_track(&path, &comp, Target::Node(id), &op, &mut tracker, 0, (0, 10 * SEC), true, true, &tx, &egui::Context::default(), &Arc::new(AtomicBool::new(false))).unwrap();
+            drop(tx);
+            let (masks, times) = watch.join().unwrap();
+            assert_eq!(masks.len(), N);
+            let mut off = Vec::new();
+            for (t, m) in &masks {
+                let (_, truth) = smart::tests::walker(w, h, (*t as f64 * 30.0 / SEC as f64).round() as usize, pan);
+                let k = crate::matte::of(m).unwrap().at(w, h);
+                off.push(k.iter().zip(&truth).map(|(a, b)| (a - b).abs()).sum::<f32>() / truth.iter().sum::<f32>() * 100.0);
+            }
+            let took = (times[N - 1] - times[9]).as_secs_f64() / (N - 10) as f64;
+            println!("round {round}: {:.1} fps ({:.0} ms), off by {:.2} % (worst {:.2}), memory {}", 1.0 / took, took * 1000.0, off.iter().sum::<f32>() / N as f32, off.iter().cloned().fold(0.0, f32::max), memory());
+        }
     }
 
     #[test]

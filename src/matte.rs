@@ -12,11 +12,12 @@ use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Storage::Compression::*;
 use windows::core::{Error, Result};
 
+use crate::carry::{self, Motion, Shot};
 use crate::comp::par_chunks;
 use crate::smart::{In, N, Net, box_mean, read, resize, spread};
 
 /// Side of the squares it looks at, and what neighbours share at least.
-const TILE: usize = 512;
+pub const TILE: usize = 384;
 const SHARED: usize = 64;
 /// How far inside and outside the outline it looks, in picture heights: hair stands off outside.
 const BAND: [f32; 2] = [0.02, 0.035];
@@ -41,12 +42,16 @@ impl Edges {
         Ok(Self(Net::sized(&file, device, half, &[("batch_size", 1), ("num_channels", 4), ("height", side), ("width", side)])?))
     }
 
-    /// How much of each pixel belongs to the object (0..255), for its rough outline `mask` (`N`×`N` certainties).
-    pub fn find(&self, rgba: &[u8], w: usize, h: usize, mask: &[f32]) -> Result<Vec<u8>> {
-        let known = regions(mask, w, h);
-        let (mut sum, mut weight) = (vec![0f32; w * h], vec![0f32; w * h]);
+    /// How much of each pixel belongs to the object (0..255), where `known` doesn't say. `ready`: a square (left, top,
+    /// side) that's known some other way.
+    pub fn find(&self, rgba: &[u8], w: usize, h: usize, known: &[u8], ready: impl Fn([usize; 3]) -> Option<Vec<f32>>) -> Result<Vec<u8>> {
         let mut input = vec![0f32; 4 * TILE * TILE];
-        for (x0, y0) in tiles(&known, w, h) {
+        let mut found = Vec::new();
+        for (x0, y0) in tiles(known, w, h) {
+            if let Some(v) = ready([x0, y0, TILE]) {
+                found.push((x0, y0, v));
+                continue;
+            }
             // Past the picture's edge (it can be smaller than a square) its last pixels go on.
             let at = |i: usize| (y0 + i / TILE % TILE).min(h - 1) * w + (x0 + i % TILE).min(w - 1);
             par_chunks(&mut input, TILE, |row, out| {
@@ -57,25 +62,86 @@ impl Edges {
                 });
             });
             let side = TILE as i64;
-            let found = read(&self.0.run(&[("pixel_values", In::Data(&[1, 4, side, side], &input))], &["alphas"])?["alphas"])?;
-            for y in 0..TILE.min(h - y0) {
-                for x in 0..TILE.min(w - x0) {
+            found.push((x0, y0, read(&self.0.run(&[("pixel_values", In::Data(&[1, 4, side, side], &input))], &["alphas"])?["alphas"])?));
+        }
+        let mut out = known.to_vec();
+        par_chunks(&mut out, w, |y, row| {
+            let here: Vec<_> = found.iter().filter(|f| (f.1..f.1 + TILE).contains(&y)).collect();
+            for (x, o) in row.iter_mut().enumerate().filter(|o| *o.1 == UNKNOWN) {
+                let (mut sum, mut weight) = (0.0, 0.0);
+                for (x0, y0, v) in here.iter().filter(|f| (f.0..f.0 + TILE).contains(&x)) {
+                    let (x, y) = (x - x0, y - y0);
                     // Squares fade into each other where they overlap.
                     let k = x.min(TILE - 1 - x).min(y.min(TILE - 1 - y)).min(SHARED / 2) as f32 + 0.1;
-                    let i = (y0 + y) * w + x0 + x;
-                    sum[i] += found[y * TILE + x] * k;
-                    weight[i] += k;
+                    sum += v[y * TILE + x] * k;
+                    weight += k;
+                }
+                if weight > 0.0 {
+                    *o = (sum / weight * 255.0).round() as u8;
                 }
             }
+        });
+        Ok(out)
+    }
+}
+
+/// Fine edges of one frame after the other. The network looks at every few frames; what it found is carried to those
+/// between, except to squares where the picture changed in a way that doesn't say where the edges went.
+pub struct Following<'a> {
+    edges: &'a Edges,
+    size: [usize; 2],
+    /// The latest frame the network looked at, and its edges.
+    last: Option<(Arc<Shot>, Vec<u8>)>,
+    wait: Vec<(Arc<Shot>, Arc<str>)>,
+}
+
+/// It looks at one frame in this many.
+const EVERY: usize = 2;
+
+type Finished = Vec<(Arc<Shot>, Arc<str>, Vec<u8>)>;
+
+impl<'a> Following<'a> {
+    pub fn new(edges: &'a Edges, size: [usize; 2]) -> Self {
+        Self { edges, size, last: None, wait: Vec::new() }
+    }
+
+    /// The next frame and its rough outline (None: there are no more); the frames that are finished now.
+    pub fn next(&mut self, frame: Option<(Arc<Shot>, Arc<str>)>) -> Result<Finished> {
+        let more = frame.is_some();
+        self.wait.extend(frame);
+        if self.wait.is_empty() || more && self.last.is_some() && self.wait.len() < EVERY {
+            return Ok(Vec::new());
         }
-        Ok((0..w * h).map(|i| if known[i] == UNKNOWN && weight[i] > 0.0 { (sum[i] / weight[i] * 255.0).round() as u8 } else { known[i] }).collect())
+        let [w, h] = self.size;
+        let (shot, mask) = self.wait.pop().unwrap();
+        let known = regions(&crate::smart::unpack(&mask), w, h);
+        let alpha = self.edges.find(&shot.rgba, w, h, &known, |_| None)?;
+        let mut out = Vec::new();
+        let n = self.wait.len() + 1;
+        for (i, (s, m)) in std::mem::take(&mut self.wait).into_iter().enumerate() {
+            let known = regions(&crate::smart::unpack(&m), w, h);
+            let near = |q: f32| match (&self.last, &s.planes, &shot.planes) {
+                (Some((before, old)), Some(here), Some(after)) => before.planes.as_ref().map(|b| (here, [(b, &old[..], 1.0 - q), (after, &alpha[..], q)])),
+                _ => None,
+            };
+            let near = near((i + 1) as f32 / n as f32).map(|(here, near)| {
+                let need = carry::blocks(&known, UNKNOWN, w, h);
+                (here, near.map(|(there, alpha, q)| (there, Motion::find(here, there).finer(here, there, &need), alpha, q)))
+            });
+            let ready = |square| near.as_ref().and_then(|(here, [a, b])| carry::edges(here, [(a.0, &a.1, a.2, a.3), (b.0, &b.1, b.2, b.3)], &known, UNKNOWN, square));
+            let alpha = self.edges.find(&s.rgba, w, h, &known, ready)?;
+            out.push((s, m, alpha));
+        }
+        out.push((shot.clone(), mask, alpha.clone()));
+        self.last = Some((shot, alpha));
+        Ok(out)
     }
 }
 
 const UNKNOWN: u8 = 128;
 
 /// 255 well inside the outline, 0 well outside, `UNKNOWN` near it.
-fn regions(mask: &[f32], w: usize, h: usize) -> Vec<u8> {
+pub fn regions(mask: &[f32], w: usize, h: usize) -> Vec<u8> {
     // Where the model isn't sure its answer is speckled, cell by cell.
     let mask = &box_mean(mask, N, N, 1);
     let moved = |out: bool| {
@@ -86,7 +152,7 @@ fn regions(mask: &[f32], w: usize, h: usize) -> Vec<u8> {
 }
 
 /// Corners of squares that cover everything unknown.
-fn tiles(known: &[u8], w: usize, h: usize) -> Vec<(usize, usize)> {
+pub fn tiles(known: &[u8], w: usize, h: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let step = TILE - SHARED;
     let row_has = |y: usize| known[y * w..(y + 1) * w].contains(&UNKNOWN);
@@ -347,9 +413,9 @@ pub(crate) mod tests {
             let luma = |i: usize| (0.2126 * px[i * 4] as f32 + 0.7152 * px[i * 4 + 1] as f32 + 0.0722 * px[i * 4 + 2] as f32) / 255.0;
             let mut mask = crate::smart::SmartMask { masks: [(0, crate::smart::pack(&sure))].into(), ..Default::default() };
             let fast = off(&mask.coverage(0, w, h, luma).unwrap());
-            edges.find(&px, w, h, &sure).unwrap();
+            edges.find(&px, w, h, &regions(&sure, w, h), |_| None).unwrap();
             let t = std::time::Instant::now();
-            let alpha = edges.find(&px, w, h, &sure).unwrap();
+            let alpha = edges.find(&px, w, h, &regions(&sure, w, h), |_| None).unwrap();
             let took = t.elapsed();
             let name = keep(&alpha, w, h).unwrap();
             mask.masks.insert(0, format!("{}#{name}", mask.masks[&0]).into());

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::comp::{Blend, Img, Shape};
+use crate::comp::{Blend, Comp, Img, Op, Shape};
 use crate::track::{IDENTITY, Mat3, apply, invert};
 
 /// Which colours a node works on: a band each of hue, saturation and luma, with soft edges.
@@ -248,6 +248,14 @@ pub enum Join {
     Layer(Blend),
 }
 
+/// An effect on a node: a Compose node that keeps the picture whole.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Effect {
+    pub op: Op,
+    #[serde(default)]
+    pub off: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Grade {
@@ -313,9 +321,15 @@ pub struct Grade {
     pub key_gain: f32,
     /// The key turned round: the node works everywhere else.
     pub key_invert: bool,
+    /// The key is also the clip's transparency: the tracks below show where it's empty. One node at most.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub alpha: bool,
     /// A 3D LUT (its name in `lut::dir`), applied after the node's other settings.
     #[serde(default)]
     pub lut: Option<String>,
+    /// Effects, one after the other, after all that.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fx: Vec<Effect>,
     /// Color page only, never saved: show what this node is limited to, the rest in grey.
     #[serde(skip)]
     pub highlight: bool,
@@ -358,7 +372,9 @@ impl Default for Grade {
             smart: None,
             key_gain: 1.0,
             key_invert: false,
+            alpha: false,
             lut: None,
+            fx: Vec::new(),
             highlight: false,
             highlight_matte: false,
         }
@@ -583,10 +599,20 @@ impl Grade {
     pub fn portable(mut self) -> Grade {
         for i in 0..=self.more.len() {
             let n = self.node_mut(i);
-            n.smart = None;
+            n.alpha &= n.smart.take().is_none(); // without it there may be nothing left to cut out
             n.window.iter_mut().for_each(|w| w.track.clear());
         }
         self
+    }
+
+    /// Parts of the picture are cut out.
+    pub fn cuts(&self) -> bool {
+        self.nodes().any(|n| n.alpha && !n.off && n.limited())
+    }
+
+    /// Cut the clip out by the key of node `i`, or (None) leave it whole.
+    pub fn cut_by(&mut self, i: Option<usize>) {
+        (0..=self.more.len()).for_each(|k| self.node_mut(k).alpha = i == Some(k));
     }
 
     /// Node `i` (0 is this grade itself).
@@ -743,7 +769,22 @@ impl Grade {
     }
 
     /// Grade the RGBA bytes of a picture `w` pixels wide, shown at source time `t`, in place: every node in order.
+    /// Black where it's cut out.
     pub fn apply_rgba(&self, rgba: &mut [u8], w: usize, t: i64) {
+        self.apply_cut(rgba, w, t);
+        if self.cuts() {
+            crate::comp::par_chunks(rgba, w.max(1) * 4, |_, row| {
+                for p in row.chunks_exact_mut(4) {
+                    let a = p[3] as u32;
+                    (0..3).for_each(|c| p[c] = ((p[c] as u32 * a + 127) / 255) as u8);
+                    p[3] = 255;
+                }
+            });
+        }
+    }
+
+    /// The same for an opaque picture, with how much of it is left in its alpha; the colours aren't multiplied by that.
+    pub fn apply_cut(&self, rgba: &mut [u8], w: usize, t: i64) {
         let all: Vec<&Grade> = self.nodes().collect();
         for group in all.chunk_by(|_, n| n.join != Join::Serial) {
             if let Some(n) = group.iter().find(|n| n.highlight) {
@@ -756,7 +797,7 @@ impl Grade {
             };
             if !n.own_identity() {
                 let before = n.limited().then(|| rgba.to_vec());
-                n.run(rgba);
+                n.run(rgba, w, t);
                 if let Some(before) = before {
                     n.limit(&before, None, rgba, w, t);
                 }
@@ -764,21 +805,31 @@ impl Grade {
         }
     }
 
-    fn limited(&self) -> bool {
+    /// It has a key: it doesn't work on the whole picture.
+    pub fn limited(&self) -> bool {
         self.qualifier.is_some() || self.window.is_some() || self.smart.is_some() || self.key_gain != 1.0 || self.key_invert
     }
 
     /// This node on the whole picture, whatever it's limited to.
-    fn run(&self, rgba: &mut [u8]) {
+    fn run(&self, rgba: &mut [u8], w: usize, t: i64) {
         if let Some(c) = &self.cst {
-            let t = c.prepare();
-            per_pixel(rgba, |rgb| t.apply(rgb));
+            let c = c.prepare();
+            per_pixel(rgba, |rgb| c.apply(rgb));
         }
-        if (Grade { cst: None, qualifier: None, window: None, smart: None, lut: None, key_gain: 1.0, key_invert: false, ..self.settings() }) != Grade::default() {
+        if (Grade { cst: None, qualifier: None, window: None, smart: None, lut: None, key_gain: 1.0, key_invert: false, alpha: false, fx: Vec::new(), ..self.settings() }) != Grade::default() {
             self.apply_own(rgba);
         }
         if let Some(l) = self.lut.as_deref().and_then(crate::lut::get) {
             per_pixel(rgba, |rgb| l.apply(rgb));
+        }
+        if self.fx.iter().any(|f| !f.off) && w > 0 {
+            let mut c = Comp::new();
+            self.fx.iter().filter(|f| !f.off).for_each(|f| _ = c.add_effect(f.op.clone()));
+            // They work on the whole picture, also where a node before this one cut some of it out.
+            let mut img = Img::from_rgba(rgba, w, rgba.len() / 4 / w);
+            crate::comp::par_chunks(&mut img.px, w, |_, row| row.iter_mut().for_each(|p| p[3] = 1.0));
+            let out = c.render(img, t, None).to_rgba();
+            crate::comp::par_chunks(rgba, w * 4, |y, row| row.chunks_exact_mut(4).zip(out[y * w * 4..].chunks_exact(4)).for_each(|(p, o)| p[..3].copy_from_slice(&o[..3])));
         }
     }
 
@@ -804,7 +855,7 @@ impl Grade {
         let matte = self.qualifier.as_ref().and_then(|q| q.finished(before, w, h));
         let rows = h.div_ceil(threads()).max(1) * w.max(1) * 4;
         std::thread::scope(|s| {
-            let (below, blend) = under.unwrap_or((before, Blend::Normal));
+            let (cut, (below, blend)) = (self.alpha && !self.highlight, under.unwrap_or((before, Blend::Normal)));
             for (part, ((out, src), below)) in rgba.chunks_mut(rows).zip(before.chunks(rows)).zip(below.chunks(rows)).enumerate() {
                 let (window, smart, matte) = (&window, &smart, &matte);
                 s.spawn(move || {
@@ -817,6 +868,7 @@ impl Grade {
                             k *= matte.as_ref().map_or_else(|| q.matte(rgb), |m| m(i % w, i / w));
                         }
                         k = (if self.key_invert { 1.0 - k } else { k } * self.key_gain).clamp(0.0, 1.0);
+                        o[3] = if cut { (k * 255.0 + 0.5) as u8 } else { u[3] };
                         let grey = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) * 0.35 + 0.2;
                         for c in 0..3 {
                             let (off, on) = if self.highlight && self.highlight_matte { (0.0, 255.0) } else if self.highlight { (grey * 255.0, b[c] as f32) } else if blend == Blend::Normal { (u[c] as f32, o[c] as f32) } else { (u[c] as f32, blend.solid(u[c] as f32 / 255.0, o[c] as f32 / 255.0) * 255.0) };
@@ -877,7 +929,7 @@ fn join(group: &[&Grade], rgba: &mut [u8], w: usize, t: i64) {
     let mut sum: Vec<i16> = Vec::new();
     for (i, n) in group.iter().enumerate().filter(|(i, n)| !n.off && (!n.own_identity() || *i > 0 && n.join != Join::Parallel)) {
         let mut out = input.clone();
-        n.run(&mut out);
+        n.run(&mut out, w, t);
         match n.join {
             Join::Layer(blend) if i > 0 => {
                 n.limit(&input, Some((rgba, blend)), &mut out, w, t);
@@ -967,6 +1019,62 @@ mod tests {
         assert!((0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2]).abs() < 1e-6);
         let p = puck(b);
         assert!((p[0] - 0.3).abs() < 1e-5 && (p[1] - 0.6).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_nodes_key_cuts_the_picture_out() {
+        // Two pixels, the first bright. The first node keeps bright parts and is the alpha output; the second darkens all.
+        let px = [200, 200, 200, 255, 40, 40, 40, 255];
+        let key = Qualifier { width: 360.0, lum: [0.5, 1.0], soft: 0.0, ..Default::default() };
+        let half = Grade { gain: [0.0, 0.0, 0.0, -0.5], ..Grade::default() };
+        let mut g = Grade { qualifier: Some(key.clone()), more: vec![half.clone()], ..Grade::default() };
+        assert!(!g.cuts());
+        g.cut_by(Some(0));
+        let cut = |g: &Grade| {
+            let mut p = px;
+            g.apply_cut(&mut p, 2, 0);
+            [p[0], p[3], p[4], p[7]]
+        };
+        assert!(g.cuts());
+        assert_eq!(cut(&g), [100, 255, 20, 0]);
+        let mut flat = px;
+        g.apply_rgba(&mut flat, 2, 0);
+        assert_eq!(flat, [100, 100, 100, 255, 0, 0, 0, 255], "alone it's over black");
+        g.key_invert = true;
+        assert_eq!(cut(&g), [100, 0, 20, 255]);
+        // In a group too, whichever node of it has the key.
+        for join in [Join::Parallel, Join::Layer(Blend::Normal)] {
+            let mut g = Grade { more: vec![Grade { join, qualifier: Some(key.clone()), ..half.clone() }], ..Grade::default() };
+            g.cut_by(Some(1));
+            assert_eq!(cut(&g), [100, 255, 40, 0], "{join:?}");
+            g.swap_nodes(0, 1);
+            // A layer covers what the nodes above it did to the colours, not the cut.
+            assert_eq!((g.alpha, cut(&g)), (true, [if join == Join::Parallel { 100 } else { 200 }, 255, 40, 0]), "{join:?}");
+        }
+        g.off = true;
+        assert!(!g.cuts());
+        // On other footage it would cut out nothing, or everything.
+        let g = Grade { smart: Some(Default::default()), alpha: true, ..Grade::default() };
+        assert!(!g.portable().alpha);
+    }
+
+    #[test]
+    fn effects_run_after_the_nodes_colours_and_inside_its_key() {
+        let shot: Vec<u8> = (0..64 * 36).flat_map(|i| if i % 64 < 32 { [220, 120, 60, 255] } else { [30, 30, 30, 255] }).collect();
+        let invert = Effect { op: Op::Invert, off: false };
+        let run = |g: &Grade| {
+            let mut p = shot.clone();
+            g.apply_rgba(&mut p, 64, 0);
+            ([p[0], p[1], p[2]], [p[63 * 4], p[63 * 4 + 1], p[63 * 4 + 2]])
+        };
+        let g = Grade { fx: vec![invert.clone()], ..Grade::default() };
+        assert!(!g.is_identity());
+        assert_eq!(run(&g), ([35, 135, 195], [225, 225, 225]));
+        let g = Grade { gain: [0.0, 0.0, 0.0, -0.5], qualifier: Some(Qualifier { width: 360.0, lum: [0.4, 1.0], soft: 0.0, ..Default::default() }), ..g };
+        assert_eq!(run(&g), ([145, 195, 225], [30, 30, 30]));
+        let g = Grade { fx: vec![invert.clone(), Effect { off: true, ..invert }], ..Grade::default() };
+        assert_eq!(run(&g).0, [35, 135, 195], "one that's off does nothing");
+        assert_eq!(serde_json::from_str::<Grade>(&serde_json::to_string(&g).unwrap()).unwrap(), g);
     }
 
     #[test]

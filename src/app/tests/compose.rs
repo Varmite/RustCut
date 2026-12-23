@@ -704,6 +704,7 @@ fn middle_drag_on_a_node_pans() {
     }
     // On the Color page too.
     r.app.page = Page::Color;
+    r.app.panels.color_fx = false;
     r.step(vec![]);
     r.step(vec![]);
     let (tile, pan) = (r.find_all("01").into_iter().find(|p| p.x > 1000.0 && p.y < 400.0).unwrap(), r.app.color_pan);
@@ -856,6 +857,55 @@ fn stills_leave_out_viewing_aids() {
     assert!(r.app.timeline_program() != r.app.output_program() && save(&mut r) == plain);
 }
 
+/// The Color page's effects go on the selected node by double-click and on any node by dragging, and a node's key cuts
+/// the clip out, so the track below shows.
+#[test]
+fn color_nodes_take_effects_and_cut_the_clip_out() {
+    use crate::grade::{Grade, Window};
+    let mut r = rig("color-effects", Page::Color);
+    r.app.color_action("add_node", &r.ctx().clone());
+    r.step(vec![]);
+    let undo = r.app.undo.len();
+    let cst = r.find("Color Space Transform");
+    let at = |r: &mut Rig, pressed| r.step(vec![egui::Event::PointerMoved(cst), egui::Event::PointerButton { pos: cst, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    [true, false, true, false].into_iter().for_each(|p| at(&mut r, p));
+    r.step(vec![]);
+    let fx = |r: &Rig| r.app.grade_of(CLIP).nodes().map(|n| n.fx.iter().map(|f| f.op.label()).collect::<Vec<_>>()).collect::<Vec<_>>();
+    assert_eq!(fx(&r), [vec![], vec!["Color Space Transform"]]);
+    assert!(!r.find_all("Gamut").is_empty(), "its settings show below");
+    // The clip strip, further down, numbers its clips too.
+    let first = |r: &mut Rig| r.find_all("01").into_iter().min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    let tile = first(&mut r);
+    r.drag(cst, tile);
+    assert_eq!((fx(&r), r.app.color_node, r.app.undo.len()), (vec![vec!["Color Space Transform"], vec!["Color Space Transform"]], 0, undo + 2));
+    r.click_text("Remove");
+    assert_eq!(fx(&r)[0].len(), 0);
+
+    // The alpha output, by right-click on the empty grid.
+    let empty = first(&mut r) + vec2(0.0, 60.0);
+    r.drag_with(egui::PointerButton::Secondary, empty, empty);
+    r.click_text("Add Alpha Output");
+    let g = r.app.grade_of(CLIP);
+    assert!(g.alpha && !g.cuts(), "nothing is picked out yet: {}", r.app.status);
+    // The same clip above, with a window: itself inside, the clip below, made redder, outside.
+    let cut = Grade { window: Some(Window::new(true)), alpha: true, ..Grade::default() };
+    let still = |r: &Rig, p| std::thread::spawn({ let fps = r.app.fps(); move || crate::player::still(&p, SEC / 2, (640, 360), fps).unwrap().rgba }).join().unwrap();
+    r.app.set_grade(CLIP, Grade { gain: [0.0, -0.3, -0.3, 0.0], ..Grade::default() });
+    let plain = r.app.output_program();
+    r.app.timeline.add_track(Kind::Video);
+    let mut c = r.app.timeline.video[0].clips[0].clone();
+    (c.grade, c.link) = (Some(cut.into()), 0);
+    r.app.timeline.video[1].clips.push(c);
+    r.step(vec![]);
+    let (below, both) = (still(&r, plain), still(&r, r.app.output_program()));
+    let px = |v: &[u8], x: usize, y: usize| <[u8; 3]>::try_from(&v[(y * 640 + x) * 4..][..3]).unwrap();
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2);
+    assert!(near(px(&both, 20, 20), px(&below, 20, 20)) && px(&below, 20, 20)[0] > px(&below, 20, 20)[2] + 20, "the red one below shows outside the window");
+    assert!(near(px(&both, 320, 180), [255; 3]) && !near(px(&below, 320, 180), [255; 3]));
+    r.app.color_action("alpha_output", &r.ctx().clone());
+    assert!(!r.app.grade_of(ClipRef { track: 1, ..CLIP }).alpha, "and taken away again");
+}
+
 /// Subtitles have no look: they're not in the clip strip, so "the clip before" is never one of them.
 #[test]
 fn subtitles_stay_out_of_the_clip_strip() {
@@ -888,6 +938,8 @@ fn every_look_is_the_same_everywhere() {
     let grades = [
         Grade { contrast: 1.5, mixer: Some(Mixer { rows: [[0.8, 0.3, 0.0], [0.0, 0.9, 0.2], [0.4, 0.0, 0.6]], ..Default::default() }), luma: [0.05, 0.1, -0.1], ..Default::default() },
         Grade { more: vec![Grade { join: Join::Parallel, ..keyed(red()) }, Grade { join: Join::Layer(crate::comp::Blend::Screen), window: Some(Window::new(true)), key_invert: true, ..red() }, Grade { saturation: 0.6, ..red() }], ..keyed(red()) },
+        // Effects, and cut out: over black here, as there's nothing below.
+        Grade { fx: vec![crate::grade::Effect { op: Op::Fx(Fx::named("Halation")), off: false }, crate::grade::Effect { op: Op::Grain { amount: 0.1, size: 2.0 }, off: false }], alpha: true, more: vec![red()], ..keyed(Grade::default()) },
     ];
     let mut comps = vec![Comp::new(), Comp::new()];
     let c = &mut comps[0];
