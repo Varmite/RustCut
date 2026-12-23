@@ -1,0 +1,1478 @@
+//! The timeline's editing commands through the real interface, on media that only exists by name (nothing here
+//! needs its picture or sound).
+
+use eframe::egui::{self, Key, Modifiers};
+
+use super::tests::Rig;
+use super::{Media, Page};
+use crate::mf::Info;
+use crate::timeline::{ClipRef, Kind, SEC};
+
+/// Pool: 0 and 1 have picture and sound (10 s), 2 is a minute of music, 3 a photo.
+fn rig(name: &str) -> Rig {
+    let mut r = Rig::new(&std::env::temp_dir().join("danvinci-test").join(format!("edit-{name}")));
+    for (name, width, secs, has_audio) in [("one", 1920, 10, true), ("two", 1920, 10, true), ("music", 0, 60, true), ("photo", 1920, 3600, false)] {
+        let info = Info { width, height: width * 9 / 16, fps: (30, 1), duration: secs * SEC, has_audio, still: name == "photo" };
+        r.app.media.push(Media { path: format!("no-such-{name}").into(), name: name.into(), bin: 0, info, meta: Default::default(), thumb: None, thumb_px: None, offline: true });
+    }
+    r.app.page = Page::Edit;
+    r.app.prefs.animations = false;
+    r.step(vec![]);
+    r
+}
+
+/// Lay seconds `a..b` of a pool item at `at` on V`v` and A`a`.
+fn put(r: &mut Rig, media: usize, at: i64, src: (i64, i64), v: usize, a: usize) {
+    assert!(r.app.place_media(media, src.0 * SEC, src.1 * SEC, at * SEC, false, Some(v), Some(a)), "{}", r.app.status);
+}
+
+/// A track's clips: pool item, start and end in seconds.
+fn row(r: &Rig, kind: Kind, track: usize) -> Vec<(usize, f64, f64)> {
+    let s = |t: i64| (t as f64 / SEC as f64 * 1000.0).round() / 1000.0;
+    r.app.timeline.tracks(kind)[track].clips.iter().map(|c| (c.media, s(c.start), s(c.end()))).collect()
+}
+
+fn key(r: &mut Rig, key: Key, modifiers: Modifiers) {
+    r.step(vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+    r.step(vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }, egui::Event::ModifiersChanged(Modifiers::NONE)]);
+}
+
+/// Several commits that belong together are one undo step, with an empty history and a full one alike.
+#[test]
+fn grouped_edits_are_one_undo_step() {
+    let mut r = rig("steps");
+    for full in [false, true] {
+        r.app.timeline = Default::default();
+        put(&mut r, 0, 0, (0, 5), 0, 0);
+        put(&mut r, 1, 5, (0, 5), 0, 0);
+        r.app.undo.clear();
+        for i in 0..if full { 250 } else { 0 } {
+            r.app.timeline.mark_in = Some(i);
+            let mut before = r.app.timeline.clone();
+            before.mark_in = None;
+            r.app.commit(before);
+        }
+        r.app.selection.clear();
+        r.app.timeline_mon.playhead = 5 * SEC;
+        let was = r.app.timeline.clone();
+        r.app.add_transition(&[Kind::Video, Kind::Audio]);
+        assert!(r.app.timeline.audio[0].clips[1].trans_in.is_some());
+        r.app.undo();
+        assert_eq!(r.app.timeline, was, "full: {full}");
+    }
+}
+
+/// Marks are undo steps of their own, and don't come back with a later edit's undo.
+#[test]
+fn marks_are_undone_by_themselves() {
+    let mut r = rig("marks");
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    r.app.timeline_mon.playhead = SEC;
+    key(&mut r, Key::I, Modifiers::NONE);
+    r.app.split_at(2 * SEC);
+    r.app.undo();
+    assert_eq!((r.app.timeline.mark_in, row(&r, Kind::Video, 0).len()), (Some(SEC), 1));
+    r.app.undo();
+    assert_eq!(r.app.timeline.mark_in, None);
+}
+
+/// Auto Select: the header's button, and what commands without a selection leave alone.
+#[test]
+fn auto_select_keeps_tracks_out_of_ripples() {
+    let mut r = rig("auto");
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    put(&mut r, 1, 5, (0, 5), 0, 0);
+    put(&mut r, 3, 6, (0, 2), 1, 0);
+    put(&mut r, 2, 0, (0, 20), 0, 1);
+    r.app.selection.clear();
+    r.step(vec![]);
+    // The button is third on the header's line, after the track's number and lock.
+    let at = |r: &mut Rig, name: &str| r.find(name) + egui::vec2(32.0 + 26.0 + 11.0, 0.0);
+    let v2 = at(&mut r, "V2");
+    r.drag(v2, v2);
+    assert!(r.app.timeline.video[1].no_auto && !r.app.timeline.video[0].no_auto);
+    r.app.undo();
+    assert!(!r.app.timeline.video[1].no_auto);
+
+    // Trim to the playhead: the lowest clip, with the title over the next one following.
+    r.app.timeline_mon.playhead = 2 * SEC;
+    key(&mut r, Key::Q, Modifiers::NONE);
+    assert_eq!((row(&r, Kind::Video, 0), row(&r, Kind::Video, 1)), (vec![(0, 0.0, 3.0), (1, 3.0, 8.0)], vec![(3, 4.0, 6.0)]));
+    assert_eq!((row(&r, Kind::Audio, 1), r.app.timeline_mon.playhead), (vec![(2, 0.0, 20.0)], 0), "the music plays on");
+    r.app.undo();
+
+    // Split: everything at the playhead but the track that's off; with a clip selected there, just that.
+    r.app.timeline.audio[1].no_auto = true;
+    r.app.split_at(7 * SEC);
+    assert_eq!([row(&r, Kind::Video, 0).len(), row(&r, Kind::Video, 1).len(), row(&r, Kind::Audio, 1).len()], [3, 2, 1]);
+    r.app.undo();
+    r.app.selection = vec![ClipRef { kind: Kind::Video, track: 1, start: 6 * SEC }];
+    r.app.split_at(7 * SEC);
+    assert_eq!([row(&r, Kind::Video, 0).len(), row(&r, Kind::Video, 1).len()], [2, 2]);
+
+    // It's kept with the project, and older projects have it on.
+    let saved = serde_json::to_string(&r.app.timeline).unwrap();
+    assert_eq!(serde_json::from_str::<crate::timeline::Timeline>(&saved).unwrap(), r.app.timeline);
+    let old = serde_json::from_str::<crate::timeline::Track>(r#"{"clips":[]}"#).unwrap();
+    assert!(old.auto() && !saved.contains(r#""no_auto":false"#));
+}
+
+/// Selecting, marking and moving the playhead from the keyboard.
+#[test]
+fn keys_select_mark_and_move() {
+    const ALT: Modifiers = Modifiers::ALT;
+    const SHIFT: Modifiers = Modifiers::SHIFT;
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let mut r = rig("keys");
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    put(&mut r, 1, 6, (0, 4), 0, 0);
+    put(&mut r, 3, 7, (0, 2), 1, 0);
+    let at = |r: &mut Rig, f: i64| r.app.timeline_mon.playhead = r.app.fps().time_of(f);
+    let now = |r: &Rig| r.app.fps().frame_of(r.app.timeline_mon.playhead);
+    let marks = |r: &Rig| (r.app.timeline.mark_in, r.app.timeline.mark_out);
+
+    key(&mut r, Key::A, ctrl);
+    assert_eq!(r.app.selection.len(), 5);
+    key(&mut r, Key::A, ctrl | SHIFT);
+    assert!(r.app.selection.is_empty());
+    at(&mut r, 240);
+    key(&mut r, Key::V, SHIFT);
+    assert_eq!(r.app.selection, [ClipRef { kind: Kind::Video, track: 1, start: 7 * SEC }], "what's seen there");
+    key(&mut r, Key::A, SHIFT);
+    assert_eq!(marks(&r), (Some(7 * SEC), Some(9 * SEC)));
+    key(&mut r, Key::X, Modifiers::NONE);
+    assert_eq!(marks(&r), (Some(6 * SEC), Some(10 * SEC)), "the lowest clip there");
+    key(&mut r, Key::O, SHIFT);
+    assert_eq!(now(&r), 299);
+    key(&mut r, Key::O, Modifiers::NONE);
+    assert_eq!(marks(&r).1, Some(10 * SEC), "going to Out and marking it changes nothing");
+    key(&mut r, Key::I, SHIFT);
+    assert_eq!(now(&r), 180);
+    key(&mut r, Key::I, ALT);
+    assert_eq!(marks(&r), (None, Some(10 * SEC)));
+    key(&mut r, Key::O, ALT);
+    assert_eq!(marks(&r), (None, None));
+    at(&mut r, 150);
+    key(&mut r, Key::X, Modifiers::NONE);
+    assert_eq!(marks(&r), (Some(4 * SEC), Some(6 * SEC)), "a gap");
+
+    // The playhead: seconds, a clip's ends, and only clips count as edits.
+    key(&mut r, Key::ArrowRight, SHIFT);
+    assert_eq!(now(&r), 180);
+    key(&mut r, Key::ArrowLeft, SHIFT);
+    assert_eq!(now(&r), 150);
+    r.app.timeline.add_marker(5 * SEC + SEC / 2);
+    key(&mut r, Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(now(&r), 180);
+    at(&mut r, 190);
+    key(&mut r, Key::Quote, Modifiers::NONE);
+    assert_eq!(now(&r), 299);
+    r.app.selection.clear();
+    key(&mut r, Key::Semicolon, Modifiers::NONE);
+    assert_eq!(now(&r), 180);
+
+    // Y: this track from the playhead on; Alt+Y: all of them.
+    key(&mut r, Key::Y, Modifiers::NONE);
+    assert_eq!(r.app.selection, [ClipRef { kind: Kind::Video, track: 0, start: 6 * SEC }]);
+    key(&mut r, Key::Y, ALT);
+    assert_eq!(r.app.selection.len(), 3);
+
+    // Five frames, as the key arrives with Shift held, and a track up and down again.
+    r.app.selection = vec![ClipRef { kind: Kind::Video, track: 0, start: 6 * SEC }];
+    key(&mut r, Key::Period, SHIFT);
+    assert_eq!(r.app.timeline.video[0].clips[1].start, r.app.fps().time_of(185));
+    key(&mut r, Key::Comma, SHIFT);
+    let was = r.app.timeline.clone();
+    r.app.timeline.video[1].clips.clear();
+    key(&mut r, Key::ArrowUp, ALT);
+    assert_eq!((row(&r, Kind::Video, 1), row(&r, Kind::Audio, 0).len()), (vec![(1, 6.0, 10.0)], 2), "the picture moves, its sound stays");
+    key(&mut r, Key::ArrowDown, ALT);
+    assert_eq!(row(&r, Kind::Video, 0), row(&r, Kind::Audio, 0));
+    r.app.timeline = was;
+
+    // Zoom keeps the playhead where it is, and the interface its size.
+    (r.app.pps, r.app.scroll) = (40.0, 0.0);
+    at(&mut r, 180);
+    key(&mut r, Key::Equals, ctrl);
+    assert_eq!(r.ctx().zoom_factor(), 1.0);
+    assert!((r.app.pps - 56.0).abs() < 0.01 && ((6.0 - r.app.scroll) * r.app.pps - 240.0).abs() < 0.01, "{} {}", r.app.pps, r.app.scroll);
+    key(&mut r, Key::Minus, ctrl);
+    assert!((r.app.pps - 40.0).abs() < 0.01 && r.app.scroll < 0.01);
+}
+
+/// Play In to Out stops on the last marked frame, Play Around comes back to where it began.
+#[test]
+fn a_range_plays_and_stops() {
+    let mut r = rig("range");
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    let fps = r.app.fps();
+    (r.app.timeline.mark_in, r.app.timeline.mark_out) = (Some(SEC), Some(fps.time_of(36)));
+    let run = |r: &mut Rig| {
+        let t0 = std::time::Instant::now();
+        while r.app.timeline_mon.is_playing() {
+            assert!(t0.elapsed().as_secs() < 15, "it never stopped");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            r.step(vec![]);
+        }
+    };
+    key(&mut r, Key::Slash, Modifiers::ALT);
+    assert!(r.app.timeline_mon.is_playing() || r.app.timeline_mon.playhead == fps.time_of(35));
+    run(&mut r);
+    assert_eq!(fps.frame_of(r.app.timeline_mon.playhead), 35);
+    r.app.timeline_mon.playhead = fps.time_of(1);
+    key(&mut r, Key::Slash, Modifiers::NONE);
+    assert!(r.app.timeline_mon.is_playing());
+    run(&mut r);
+    assert_eq!(fps.frame_of(r.app.timeline_mon.playhead), 1);
+}
+
+/// A click between two clips selects the gap, another lets it go; Delete closes it as one step.
+#[test]
+fn gaps_are_clicked_and_closed() {
+    let mut r = rig("gaps");
+    put(&mut r, 0, 1, (0, 3), 0, 0);
+    put(&mut r, 1, 6, (0, 3), 0, 0);
+    r.app.selection.clear();
+    (r.app.pps, r.app.scroll) = (60.0, 0.0);
+    r.step(vec![]);
+    let at = egui::pos2(super::edit::header_w(1600.0) + 5.0 * 60.0, r.find("V1").y);
+    r.drag(at, at);
+    assert_eq!(r.app.gap(), Some((Kind::Video, 0, 4 * SEC, 6 * SEC)));
+    r.drag(at, at);
+    assert_eq!(r.app.gap(), None);
+    r.drag(at, at + egui::vec2(150.0, 0.0));
+    assert!(r.app.gap().is_none() && r.app.selection.len() == 1, "a box picks clips");
+    r.drag(at, at);
+    key(&mut r, Key::Delete, Modifiers::NONE);
+    assert_eq!((row(&r, Kind::Video, 0), row(&r, Kind::Audio, 0)), (vec![(0, 1.0, 4.0), (1, 4.0, 7.0)], vec![(0, 1.0, 4.0), (1, 4.0, 7.0)]));
+    assert_eq!(r.app.gap(), None);
+    r.app.undo();
+    r.app.timeline_mon.playhead = 5 * SEC;
+    key(&mut r, Key::V, Modifiers::SHIFT);
+    assert_eq!(r.app.gap(), Some((Kind::Video, 0, 4 * SEC, 6 * SEC)));
+    key(&mut r, Key::Semicolon, Modifiers::CTRL | Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(r.app.timeline_mon.playhead, 4 * SEC);
+    let ctx = egui::Context::default();
+    r.app.run_action("close_gaps", &ctx);
+    assert_eq!(row(&r, Kind::Video, 0), [(0, 0.0, 3.0), (1, 3.0, 6.0)]);
+}
+
+/// Where a second of the timeline is on screen, with `pps` 60 and nothing scrolled.
+fn x(secs: f32) -> f32 {
+    super::edit::header_w(1600.0) + secs * 60.0
+}
+
+/// Drag with these keys held from before the press until after the release.
+fn drag_held(r: &mut Rig, m: Modifiers, from: egui::Pos2, to: egui::Pos2) {
+    r.step(vec![egui::Event::ModifiersChanged(m)]);
+    r.drag(from, to);
+    r.step(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+}
+
+#[test]
+fn alt_drag_copies_and_shift_drag_keeps_the_time() {
+    let mut r = rig("copy");
+    (r.app.pps, r.app.scroll, r.app.prefs.snapping) = (60.0, 0.0, false);
+    put(&mut r, 0, 0, (0, 3), 0, 0);
+    put(&mut r, 3, 12, (0, 1), 1, 0);
+    r.app.selection.clear();
+    r.step(vec![]);
+    let (v1, v2) = (egui::pos2(x(1.5), r.find("V1").y), r.find("V2").y);
+    let right = |s: f32| v1 + egui::vec2(s * 60.0, 0.0);
+
+    // Selected with its sound: both are copied, linked to each other and not to the originals. One undo step.
+    r.drag(v1, v1);
+    drag_held(&mut r, Modifiers::ALT, v1, right(5.0));
+    let both = vec![(0, 0.0, 3.0), (0, 5.0, 8.0)];
+    assert_eq!((row(&r, Kind::Video, 0), row(&r, Kind::Audio, 0)), (both.clone(), both.clone()));
+    let link = |k: Kind, i: usize| r.app.timeline.tracks(k)[0].clips[i].link;
+    assert!(link(Kind::Video, 1) == link(Kind::Audio, 1) && link(Kind::Video, 1) != link(Kind::Video, 0) && r.app.selection.len() == 2);
+    r.app.undo();
+    assert_eq!(row(&r, Kind::Video, 0).len(), 1);
+
+    // Alt+click still picks one half; not selected before, only that half is copied.
+    r.drag(v1, v1);
+    drag_held(&mut r, Modifiers::ALT, v1, v1);
+    assert_eq!((r.app.selection.len(), r.app.timeline.solo.0, row(&r, Kind::Video, 0).len()), (1, true, 1));
+    r.app.selection.clear();
+    r.app.timeline.solo.0 = false;
+    drag_held(&mut r, Modifiers::ALT, v1, right(5.0));
+    assert_eq!((row(&r, Kind::Video, 0), row(&r, Kind::Audio, 0).len(), r.app.timeline.video[0].clips[1].link), (both, 1, 0));
+    r.app.undo();
+
+    // Shift: only the track changes. With Alt as well: a copy of the picture right above it, the sound isn't doubled.
+    r.app.selection.clear();
+    r.app.timeline.solo.0 = false;
+    let up = egui::pos2(v1.x + 200.0, v2);
+    drag_held(&mut r, Modifiers::SHIFT, v1, up);
+    assert_eq!((row(&r, Kind::Video, 1), row(&r, Kind::Video, 0).len()), (vec![(0, 0.0, 3.0), (3, 12.0, 13.0)], 0));
+    r.app.undo();
+    r.app.selection = vec![ClipRef { kind: Kind::Video, track: 0, start: 0 }];
+    drag_held(&mut r, Modifiers::ALT | Modifiers::SHIFT, v1, up);
+    assert_eq!((row(&r, Kind::Video, 1).len(), row(&r, Kind::Video, 0).len(), row(&r, Kind::Audio, 0).len()), (2, 1, 1));
+    assert_eq!(r.app.timeline.video[0].clips[0].link, r.app.timeline.audio[0].clips[0].link);
+}
+
+/// Turn the mouse wheel over `p` with these keys held.
+fn wheel(r: &mut Rig, modifiers: Modifiers, p: egui::Pos2, dy: f32) {
+    r.step(vec![egui::Event::PointerMoved(p), egui::Event::ModifiersChanged(modifiers)]);
+    r.step(vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, dy), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers }]);
+    for _ in 0..20 {
+        r.step(vec![]);
+    }
+    r.step(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+}
+
+/// Zoom to Fit goes there and back, Alt+wheel zooms around the pointer, and the selection can follow the playhead.
+#[test]
+fn zooming_and_following_the_playhead() {
+    let mut r = rig("zoom");
+    put(&mut r, 0, 0, (0, 10), 0, 0);
+    put(&mut r, 1, 30, (0, 10), 0, 0);
+    r.app.selection.clear();
+    (r.app.pps, r.app.scroll) = (120.0, 0.0);
+    r.step(vec![]);
+    r.app.timeline_mon.playhead = 35 * SEC;
+    key(&mut r, Key::Z, Modifiers::SHIFT);
+    assert!(r.app.pps < 50.0 && r.app.scroll == 0.0);
+    key(&mut r, Key::Z, Modifiers::SHIFT);
+    let mid = r.app.scroll + r.app.tl_width as f64 / 2.0 / r.app.pps;
+    assert!((r.app.pps - 120.0).abs() < 1e-6 && (mid - 35.0).abs() < 1e-3, "{} {mid}", r.app.pps);
+
+    // Alt+wheel: what's under the pointer stays there.
+    (r.app.pps, r.app.scroll) = (60.0, 10.0);
+    let p = egui::pos2(x(5.0), r.find("V1").y);
+    wheel(&mut r, Modifiers::ALT, p, 80.0);
+    assert!(r.app.pps > 65.0 && (r.app.scroll + 300.0 / r.app.pps - 15.0).abs() < 1e-3, "{} {}", r.app.pps, r.app.scroll);
+
+    let sel = |r: &Rig| r.app.selection.iter().map(|s| s.start / SEC).collect::<Vec<_>>();
+    assert!(sel(&r).is_empty());
+    r.app.prefs.follow_selection = true;
+    r.step(vec![]);
+    assert_eq!(sel(&r), [30]);
+    r.app.timeline_mon.playhead = 20 * SEC;
+    r.step(vec![]);
+    assert!(sel(&r).is_empty());
+    r.app.timeline_mon.playhead = 5 * SEC;
+    r.step(vec![]);
+    assert_eq!(sel(&r), [0]);
+    r.app.selection = vec![ClipRef { kind: Kind::Video, track: 0, start: 30 * SEC }];
+    r.step(vec![]);
+    assert_eq!(sel(&r), [30], "a click elsewhere stays until the playhead moves");
+}
+
+/// Tracks keep their height and scroll when they don't fit; a border sizes one of them.
+#[test]
+fn tracks_are_sized_and_scrolled() {
+    let mut r = rig("heights");
+    (r.app.pps, r.app.scroll) = (60.0, 0.0);
+    r.app.timeline.video.resize_with(12, Default::default);
+    r.app.timeline.audio.resize_with(12, Default::default);
+    put(&mut r, 2, 0, (0, 3), 0, 11);
+    r.app.selection.clear();
+    r.step(vec![]);
+    let (v1, a1) = (r.find("V1"), r.find("A1"));
+    let seen = |r: &mut Rig, p: egui::Pos2| {
+        r.app.selection.clear();
+        r.drag(p, p);
+        r.app.selection.clone()
+    };
+    // Turning the wheel over the audio half moves it alone, down to its last track.
+    wheel(&mut r, Modifiers::NONE, egui::pos2(x(5.0), a1.y), -5000.0);
+    let a12 = r.find("A12");
+    assert!(a12.y < 900.0 && r.find_all("A1").is_empty() && r.find("V1") == v1 && r.app.scroll == 0.0);
+    assert_eq!(seen(&mut r, egui::pos2(x(1.0), a12.y + 8.0)), [ClipRef { kind: Kind::Audio, track: 11, start: 0 }]);
+    // Scrolled behind the video half, a track can't be clicked.
+    let clips = r.app.timeline.audio[11].clips.clone();
+    r.app.timeline.audio.iter_mut().for_each(|t| t.clips = clips.clone());
+    assert!(seen(&mut r, egui::pos2(x(1.0), v1.y + 8.0)).is_empty());
+    // Dropping under the last track still makes a new one.
+    let below = egui::pos2(x(6.0), a12.y - 13.5 + 70.0 * 0.6 + 12.0);
+
+    r.step(vec![egui::Event::PointerMoved(below)]);
+    egui::DragAndDrop::set_payload(r.ctx(), super::DragMedia(vec![2]));
+    r.step(vec![egui::Event::PointerButton { pos: below, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    assert_eq!(r.app.timeline.audio.len(), 13);
+    r.app.undo();
+
+    // One track by its border: one undo step, kept with the project. Shift+wheel sizes all of a kind.
+    let t = &mut r.app.timeline;
+    (t.video, t.audio) = (vec![Default::default(); 2], vec![Default::default(); 2]);
+
+    r.step(vec![]);
+    let k = (r.find("A2").y - r.find("A1").y) / 70.0;
+    assert!((0.6..0.9).contains(&k), "standard heights give a little: {k}");
+    r.app.prefs.track_h = Some([50.0, 40.0]);
+    r.step(vec![]);
+    let (a1, a2) = (r.find("A1"), r.find("A2"));
+    let border = egui::pos2(a2.x + 60.0, a2.y - 13.5);
+    r.drag(border, border + egui::vec2(0.0, 35.0));
+    assert!((r.find("A2").y - a2.y - 35.0).abs() < 1.0 && r.find("A1") == a1, "{:?}", r.app.timeline.audio[0].height);
+    assert!((r.app.timeline.audio[0].height.unwrap() - 75.0 / 40.0).abs() < 0.02);
+    r.app.undo();
+    assert_eq!(r.app.timeline.audio[0].height, None);
+    wheel(&mut r, Modifiers::SHIFT, egui::pos2(x(5.0), a1.y), -100.0);
+    let h = r.app.prefs.track_h.unwrap();
+    assert!(h[0] == 50.0 && h[1] < 32.0, "{h:?}");
+}
+
+/// Right on a cut the normal pointer rolls it, beside it only that clip changes; the trim tool slides by the name.
+#[test]
+fn cuts_roll_and_clips_slide() {
+    let mut r = rig("roll");
+    (r.app.pps, r.app.scroll, r.app.prefs.snapping) = (60.0, 0.0, false);
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    put(&mut r, 1, 4, (3, 7), 0, 0);
+    put(&mut r, 0, 8, (3, 7), 0, 0);
+    r.app.selection.clear();
+    r.step(vec![]);
+    let y = r.find("V1").y + 20.0;
+    let at = |s: f32, px: f32| egui::pos2(x(s) + px, y);
+    r.drag(at(4.0, 1.0), at(5.0, 1.0));
+    assert_eq!(row(&r, Kind::Video, 0), [(0, 0.0, 5.0), (1, 5.0, 8.0), (0, 8.0, 12.0)]);
+    assert_eq!(row(&r, Kind::Audio, 0), row(&r, Kind::Video, 0));
+    r.app.undo();
+    r.drag(at(4.0, 6.0), at(5.0, 6.0));
+    assert_eq!(row(&r, Kind::Video, 0), [(0, 0.0, 4.0), (1, 5.0, 8.0), (0, 8.0, 12.0)]);
+    r.app.undo();
+
+    r.app.tool = super::Tool::Trim;
+    r.step(vec![]);
+    let bottom = r.find("A1").y - 13.5 - 4.0 - 8.0;
+    r.drag(egui::pos2(x(6.0), bottom), egui::pos2(x(7.0), bottom));
+    assert_eq!(row(&r, Kind::Video, 0), [(0, 0.0, 5.0), (1, 5.0, 9.0), (0, 9.0, 12.0)]);
+    assert_eq!(r.app.timeline.video[0].clips[1].src_in, 3 * SEC, "it shows the same");
+    r.app.undo();
+    r.drag(at(6.0, 0.0), at(7.0, 0.0));
+    assert_eq!((row(&r, Kind::Video, 0)[1], r.app.timeline.video[0].clips[1].src_in), ((1, 4.0, 8.0), 2 * SEC), "higher up it slips");
+}
+
+/// With nothing selected, Delete, Cut and Copy work from In to Out; Paste Insert makes room for what it pastes.
+#[test]
+fn a_marked_range_is_deleted_copied_and_pasted() {
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let mut r = rig("range-edit");
+    put(&mut r, 0, 0, (0, 10), 0, 0);
+    put(&mut r, 3, 12, (0, 2), 1, 0);
+    put(&mut r, 2, 0, (0, 20), 0, 1);
+    r.app.timeline.audio[1].no_auto = true;
+    r.app.selection.clear();
+    (r.app.timeline.mark_in, r.app.timeline.mark_out) = (Some(2 * SEC), Some(5 * SEC));
+    let start = r.app.timeline.clone();
+
+    r.step(vec![egui::Event::ModifiersChanged(ctrl), egui::Event::Copy]);
+    r.step(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    assert_eq!((r.app.timeline == start, r.app.clip_board.len()), (true, 2), "copying changes nothing");
+    key(&mut r, Key::Backspace, Modifiers::NONE);
+    let split = |b: f64| vec![(0, 0.0, 2.0), (0, b, b + 5.0)];
+    assert_eq!((row(&r, Kind::Video, 0), row(&r, Kind::Audio, 0)), (split(5.0), split(5.0)));
+    assert_eq!((row(&r, Kind::Video, 1), row(&r, Kind::Audio, 1), r.app.timeline.mark_in), (vec![(3, 12.0, 14.0)], vec![(2, 0.0, 20.0)], None));
+    r.app.undo();
+    assert_eq!(r.app.timeline, start);
+    r.step(vec![egui::Event::ModifiersChanged(ctrl | Modifiers::SHIFT), egui::Event::Cut]);
+    r.step(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    assert_eq!((row(&r, Kind::Video, 0), row(&r, Kind::Audio, 0), row(&r, Kind::Video, 1)), (split(2.0), split(2.0), vec![(3, 9.0, 11.0)]));
+    let v = &r.app.timeline.video[0].clips;
+    assert!(v[0].link != v[1].link && v[1].link == r.app.timeline.audio[0].clips[1].link);
+
+    // Back where it came from: what follows moves along, on the title's track too.
+    r.app.timeline_mon.playhead = 2 * SEC;
+    r.step(vec![egui::Event::ModifiersChanged(ctrl | Modifiers::SHIFT), egui::Event::Paste("x".into())]);
+    r.step(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    let whole = vec![(0, 0.0, 2.0), (0, 2.0, 5.0), (0, 5.0, 10.0)];
+    assert_eq!((row(&r, Kind::Video, 0), row(&r, Kind::Audio, 0), row(&r, Kind::Video, 1)), (whole.clone(), whole, vec![(3, 12.0, 14.0)]));
+    assert_eq!(r.app.timeline.video[0].clips[1].src_in, 2 * SEC);
+    r.app.undo();
+    assert_eq!(row(&r, Kind::Video, 0), split(2.0));
+
+    // Clips that are selected come before the marks.
+    (r.app.timeline.mark_in, r.app.timeline.mark_out) = (Some(0), Some(20 * SEC));
+    r.app.selection = vec![ClipRef { kind: Kind::Video, track: 1, start: 9 * SEC }];
+    key(&mut r, Key::Delete, Modifiers::NONE);
+    assert_eq!((row(&r, Kind::Video, 1).len(), row(&r, Kind::Video, 0).len()), (0, 2));
+}
+
+/// Let a clip from the media pool go over `p` with these keys held.
+fn drop_media(r: &mut Rig, m: Modifiers, media: usize, p: egui::Pos2) {
+    r.step(vec![egui::Event::PointerMoved(p), egui::Event::ModifiersChanged(m)]);
+    egui::DragAndDrop::set_payload(r.ctx(), super::DragMedia(vec![media]));
+    r.step(vec![]);
+    r.step(vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: m }]);
+    r.step(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+}
+
+/// Edits go to the tracks picked in the headers, and either half can be left out, there or while dropping.
+#[test]
+fn edits_go_where_they_are_sent() {
+    let mut r = rig("dest");
+    (r.app.pps, r.app.scroll, r.app.prefs.snapping) = (60.0, 0.0, false);
+    put(&mut r, 1, 0, (0, 2), 0, 0);
+    r.app.timeline.video.resize_with(2, Default::default);
+    r.app.timeline.audio.resize_with(2, Default::default);
+    let rows = |r: &Rig| [row(r, Kind::Video, 0), row(r, Kind::Video, 1), row(r, Kind::Audio, 0), row(r, Kind::Audio, 1)].map(|t| t.len());
+    r.app.source = Some(r.app.media[0].path.clone());
+    r.app.source_marks = (Some(0), Some(SEC));
+    r.step(vec![]);
+    let click = |r: &mut Rig, name: &str| {
+        let p = r.find(name);
+        r.drag(p, p);
+    };
+    // Picture to V2, sound off.
+    click(&mut r, "V2");
+    click(&mut r, "A1");
+    assert_eq!(r.app.destinations(), [Some(1), None]);
+    r.app.timeline_mon.playhead = 4 * SEC;
+    key(&mut r, Key::F10, Modifiers::NONE);
+    assert_eq!((rows(&r), r.app.timeline.video[1].clips[0].link), ([1, 1, 1, 0], 0));
+    r.app.undo();
+    // A locked destination: the lowest track that isn't.
+    r.app.timeline.video[1].locked = true;
+    click(&mut r, "A2");
+    assert_eq!(r.app.destinations(), [Some(0), Some(1)]);
+    r.app.timeline.video[1].locked = false;
+    key(&mut r, Key::F10, Modifiers::NONE);
+    assert_eq!(rows(&r), [1, 1, 1, 1]);
+    r.app.undo();
+    // Both off: nothing happens, and it says why.
+    r.app.dest = [None, None];
+    key(&mut r, Key::F10, Modifiers::NONE);
+    assert_eq!((rows(&r), r.app.status.contains("click a track's number")), ([1, 0, 1, 0], true));
+    key(&mut r, Key::ArrowUp, Modifiers::CTRL | Modifiers::COMMAND | Modifiers::ALT);
+    key(&mut r, Key::ArrowUp, Modifiers::CTRL | Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(r.app.dest, [Some(1), None]);
+
+    // Drops: Shift only the picture, Alt only the sound (a photo still lands), Ctrl+Shift pushes along.
+    let at = |s: f32, y: f32| egui::pos2(x(s), y);
+    let (v1, v2) = (r.find("V1").y, r.find("V2").y);
+    drop_media(&mut r, Modifiers::SHIFT, 0, at(3.0, v2));
+    assert_eq!(rows(&r), [1, 1, 1, 0]);
+    r.app.undo();
+    drop_media(&mut r, Modifiers::ALT, 0, at(3.0, v2));
+    assert_eq!(rows(&r), [1, 0, 2, 0]);
+    r.app.undo();
+    drop_media(&mut r, Modifiers::ALT, 3, at(3.0, v2));
+    assert_eq!(rows(&r), [1, 1, 1, 0]);
+    r.app.undo();
+    drop_media(&mut r, Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT, 0, at(1.0, v1));
+    assert_eq!((row(&r, Kind::Video, 0), row(&r, Kind::Audio, 0).len()), (vec![(1, 0.0, 1.0), (0, 1.0, 11.0), (1, 11.0, 12.0)], 3));
+}
+
+#[test]
+fn replace_on_top_ripple_overwrite_and_fit_to_fill() {
+    let mut r = rig("four-edits");
+    put(&mut r, 1, 0, (0, 2), 0, 0);
+    put(&mut r, 1, 2, (0, 4), 0, 0);
+    put(&mut r, 1, 8, (0, 2), 0, 0);
+    let start = r.app.timeline.clone();
+    r.app.source = Some(r.app.media[0].path.clone());
+    let edit = |r: &mut Rig, k: Key, m: Modifiers, at: i64, marks: (i64, i64)| {
+        r.app.timeline = start.clone();
+        r.app.undo.clear();
+        r.app.timeline_mon.playhead = at * SEC;
+        r.app.source_marks = (Some(marks.0 * SEC), Some(marks.1 * SEC));
+        key(r, k, m);
+    };
+    let both = |r: &Rig| {
+        assert_eq!(row(r, Kind::Video, 0), row(r, Kind::Audio, 0));
+        assert_eq!(r.app.undo.len(), 1);
+        row(r, Kind::Video, 0)
+    };
+    // Replace: second 6 of the source is lined up with second 3 of the timeline, so the clip starts at its second 5.
+    r.app.source_mon.playhead = 6 * SEC;
+    edit(&mut r, Key::F11, Modifiers::NONE, 3, (0, 1));
+    assert_eq!((both(&r), r.app.timeline.video[0].clips[1].src_in), (vec![(1, 0.0, 2.0), (0, 2.0, 6.0), (1, 8.0, 10.0)], 5 * SEC));
+    r.app.source_mon.playhead = SEC / 2;
+    edit(&mut r, Key::F11, Modifiers::NONE, 3, (0, 1));
+    assert!(r.app.undo.is_empty() && r.app.status.contains("too short"));
+
+    // On top: a new video track, and sound under what's there.
+    edit(&mut r, Key::F12, Modifiers::NONE, 1, (0, 3));
+    assert_eq!((both(&r).len(), row(&r, Kind::Video, 1), row(&r, Kind::Audio, 1)), (3, vec![(0, 1.0, 4.0)], vec![(0, 1.0, 4.0)]));
+
+    // Ripple overwrite: one second instead of four.
+    edit(&mut r, Key::F10, Modifiers::SHIFT, 3, (4, 5));
+    assert_eq!(both(&r), [(1, 0.0, 2.0), (0, 2.0, 3.0), (1, 5.0, 7.0)]);
+    // Of a stretch marked over a cut, and longer than it was.
+    r.app.timeline = start.clone();
+    edit(&mut r, Key::F10, Modifiers::SHIFT, 0, (0, 1));
+    let mut marked = start.clone();
+    (marked.mark_in, marked.mark_out) = (Some(SEC), Some(3 * SEC));
+    r.app.timeline = marked;
+    r.app.undo.clear();
+    r.app.source_marks = (Some(0), Some(5 * SEC));
+    key(&mut r, Key::F10, Modifiers::SHIFT);
+    assert_eq!(both(&r), [(1, 0.0, 1.0), (0, 1.0, 6.0), (1, 6.0, 9.0), (1, 11.0, 13.0)]);
+
+    // Fit to fill: six seconds in the two of the gap play three times as fast.
+    edit(&mut r, Key::F11, Modifiers::SHIFT, 7, (3, 9));
+    assert_eq!(both(&r)[2], (0, 6.0, 8.0));
+    let c = &r.app.timeline.video[0].clips[2];
+    assert_eq!((c.rate.speed, c.rate.file(c.src_in), c.rate.file(c.src_out)), (3.0, 3 * SEC, 9 * SEC));
+    r.app.timeline_mon.playhead = 20 * SEC;
+    r.app.undo.clear();
+    key(&mut r, Key::F11, Modifiers::SHIFT);
+    assert!(r.app.undo.is_empty(), "nothing there to fill");
+}
+
+#[test]
+fn swapping_is_one_step_and_keeps_the_selection() {
+    let mut r = rig("swap");
+    put(&mut r, 0, 0, (0, 3), 0, 0);
+    put(&mut r, 1, 3, (0, 5), 0, 0);
+    let steps = r.app.undo.len();
+    let m = Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT;
+    r.app.selection = vec![ClipRef { kind: Kind::Video, track: 0, start: 0 }];
+    key(&mut r, Key::Period, m);
+    assert_eq!((row(&r, Kind::Video, 0), r.app.undo.len()), (vec![(1, 0.0, 5.0), (0, 5.0, 8.0)], steps + 1));
+    key(&mut r, Key::Comma, m);
+    assert_eq!(row(&r, Kind::Video, 0), [(0, 0.0, 3.0), (1, 3.0, 8.0)]);
+    key(&mut r, Key::Comma, m);
+    assert!(r.app.undo.len() == steps + 2 && r.app.status.contains("touches"));
+}
+
+/// M adds a marker and then opens it; markers move, and get a length, by dragging on the ruler.
+#[test]
+fn markers_have_keys_a_length_and_can_be_dragged() {
+    let mut r = rig("markers");
+    (r.app.pps, r.app.scroll, r.app.prefs.snapping) = (60.0, 0.0, false);
+    put(&mut r, 0, 0, (0, 10), 0, 0);
+    r.app.timeline_mon.playhead = 2 * SEC;
+    let marks = |r: &Rig| r.app.timeline.markers.iter().map(|m| (m.t / SEC, m.len / SEC)).collect::<Vec<_>>();
+    key(&mut r, Key::M, Modifiers::NONE);
+    assert!(marks(&r) == [(2, 0)] && r.app.dialog.is_none());
+    key(&mut r, Key::M, Modifiers::NONE);
+    assert!(marks(&r) == [(2, 0)] && matches!(&r.app.dialog, Some(super::Dialog::EditMarker { index: 0, .. })), "it stays, and opens");
+    r.app.dialog = None;
+    r.app.timeline_mon.playhead = 5 * SEC;
+    r.step(vec![]);
+    key(&mut r, Key::M, Modifiers::CTRL | Modifiers::COMMAND);
+    assert!(matches!(&r.app.dialog, Some(super::Dialog::EditMarker { index: 1, .. })));
+    r.app.dialog = None;
+    r.step(vec![]);
+
+    // The first past the second: they stay in order, and it's one undo step.
+    // The playhead's time is in the ruler's corner, in the middle of its 38 points.
+    let corner = r.find_all(&r.app.fps().timecode(5 * SEC)).into_iter().filter(|p| p.x < x(0.0)).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    let y = corner.y - 19.0 + 6.0;
+    let ruler = |s: f32| egui::pos2(x(s), y);
+    let steps = r.app.undo.len();
+    r.drag(ruler(2.0), ruler(7.0));
+    assert_eq!((marks(&r), r.app.undo.len()), (vec![(5, 0), (7, 0)], steps + 1));
+    r.app.undo();
+    drag_held(&mut r, Modifiers::ALT, ruler(5.0), ruler(8.0));
+    assert_eq!(marks(&r), [(2, 0), (5, 3)]);
+    r.drag(ruler(8.0), ruler(6.0));
+    assert_eq!(marks(&r), [(2, 0), (5, 1)], "by its end");
+    let saved = serde_json::to_string(&r.app.timeline).unwrap();
+    assert_eq!(serde_json::from_str::<crate::timeline::Timeline>(&saved).unwrap(), r.app.timeline);
+    // A click goes there and moves nothing; Alt+M removes it.
+    r.drag(ruler(2.0), ruler(2.0));
+    assert_eq!((r.app.timeline_mon.playhead, marks(&r).len()), (2 * SEC, 2));
+    key(&mut r, Key::M, Modifiers::ALT);
+    assert_eq!(marks(&r), [(5, 1)]);
+}
+
+#[test]
+fn a_split_can_be_joined_again() {
+    let mut r = rig("join");
+    put(&mut r, 0, 0, (0, 10), 0, 0);
+    r.app.selection.clear();
+    let whole = r.app.timeline.clone();
+    r.app.timeline_mon.playhead = 4 * SEC;
+    key(&mut r, Key::B, Modifiers::CTRL | Modifiers::COMMAND);
+    r.app.selection.clear();
+    assert_eq!(row(&r, Kind::Audio, 0).len(), 2);
+    key(&mut r, Key::Backslash, Modifiers::ALT);
+    assert_eq!((&r.app.timeline.video, &r.app.timeline.audio), (&whole.video, &whole.audio));
+    r.app.undo();
+    assert_eq!(row(&r, Kind::Video, 0).len(), 2);
+}
+
+/// A drag let go on another page (a page's key pressed while the button was down) doesn't stop the live save.
+#[test]
+fn a_drag_left_on_another_page_doesnt_stop_saving() {
+    let mut r = rig("left-drag");
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    r.app.prefs.live_save = true;
+    r.step(vec![]);
+    let at = r.find("one") + egui::vec2(20.0, 0.0);
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    r.step(vec![egui::Event::PointerMoved(at)]);
+    r.step(vec![press(true)]);
+    r.step(vec![egui::Event::PointerMoved(at + egui::vec2(9.0, 0.0))]);
+    assert!(r.app.drag.is_some());
+    r.app.page = Page::Media;
+    r.step(vec![press(false)]);
+    r.app.bins.push("New".into());
+    r.app.bin_parent.push(0);
+    let t0 = std::time::Instant::now();
+    while r.app.edited() {
+        assert!(t0.elapsed().as_secs() < 10, "never saved");
+        r.step(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Marks left behind the end of a shortened timeline: what's there is rendered, not black or nothing.
+#[test]
+fn marks_past_the_end_dont_spoil_a_render() {
+    let mut r = rig("late-marks");
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    for (a, b, want) in [(1, 3, (1, 3)), (2, 9, (2, 5)), (7, 9, (0, 5))] {
+        (r.app.timeline.mark_in, r.app.timeline.mark_out) = (Some(a * SEC), Some(b * SEC));
+        r.step(vec![]);
+        assert_eq!(r.app.render_span(), (want.0 * SEC, want.1 * SEC), "{a}..{b}");
+    }
+}
+
+/// Files dropped on a timeline that aren't read yet when another one is opened only join the pool.
+#[test]
+fn a_drop_under_way_doesnt_land_on_another_timeline() {
+    let mut r = rig("late-drop");
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    let path = std::env::temp_dir().join("danvinci-test").join("late-drop.wav");
+    crate::clean::tests::write_wav(&path, &[0.1; 48_000], &[0.1; 48_000]);
+    r.app.duplicate_timeline(0);
+    let was = r.app.timeline.clone();
+    r.app.switch_timeline(0);
+    r.app.import(vec![path.clone()], super::Then::Place { at: SEC, v: 0, a: 0, first: std::time::Instant::now() });
+    r.app.switch_timeline(1);
+    let t0 = std::time::Instant::now();
+    while !r.app.media.iter().any(|m| m.path == path) {
+        assert!(t0.elapsed().as_secs() < 20, "{}", r.app.status);
+        r.step(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(r.app.timeline == was, "{:?}", row(&r, Kind::Audio, 0));
+}
+
+/// A pool item's new file is used wherever the old one was: in compositions with it as a second Media In too, on every
+/// timeline, and after an undo.
+#[test]
+fn compositions_follow_a_relinked_file() {
+    use crate::comp::{Comp, Op};
+    let mut r = rig("relink-comp");
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    let clip = ClipRef { kind: Kind::Video, track: 0, start: 0 };
+    let mut comp = Comp::new();
+    comp.add(Op::Clip { path: r.app.media[1].path.clone(), shift: 0 }, [0.0; 2]);
+    r.app.set_comp(clip, comp);
+    r.step(vec![]);
+    r.app.duplicate_timeline(0);
+    r.app.split_at(2 * SEC);
+    let new = std::path::PathBuf::from("no-such-folder/two");
+    r.app.replace_file(1, new.clone());
+    r.app.undo();
+    let tl = r.app.timeline.clone();
+    r.app.switch_timeline(0);
+    for t in [&tl, &r.app.timeline] {
+        let paths: Vec<_> = t.video[0].clips.iter().flat_map(|c| c.comp.as_ref().unwrap().clips()).map(|c| c.1.clone()).collect();
+        assert_eq!(paths, [new.clone()]);
+    }
+}
+
+/// A chord that means nothing on the open page isn't taken for the key without Shift or Alt.
+#[test]
+fn chords_of_other_pages_do_nothing() {
+    let mut r = rig("chords");
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    let clip = ClipRef { kind: Kind::Video, track: 0, start: 0 };
+    r.app.selection = vec![clip];
+    r.app.timeline_mon.playhead = 2 * SEC;
+    let was = r.app.timeline.clone();
+    // Bypass Grades, Highlight, an added node and stills: all for the Color page.
+    for (k, m) in [(Key::D, Modifiers::SHIFT), (Key::D, Modifiers::ALT), (Key::Q, Modifiers::ALT), (Key::W, Modifiers::ALT | Modifiers::SHIFT), (Key::P, Modifiers::COMMAND | Modifiers::ALT), (Key::B, Modifiers::ALT)] {
+        key(&mut r, k, m);
+        assert!(r.app.timeline == was && r.app.tool == super::Tool::Select, "{m:?} {k:?}");
+    }
+    key(&mut r, Key::L, Modifiers::ALT);
+    assert!(!r.app.timeline_mon.is_playing());
+    key(&mut r, Key::D, Modifiers::NONE);
+    assert!(r.app.timeline != was);
+}
+
+/// Pick an item of a menu in the menu bar.
+fn menu(r: &mut Rig, name: &str, item: &str) {
+    let top = r.find_all(name).into_iter().min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    r.drag(top, top);
+    let at = r.find_all(item).into_iter().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+    r.drag(at, at);
+}
+
+/// Edit ▸ Delete does what the key does on the page that's open.
+#[test]
+fn the_edit_menu_acts_on_the_open_page() {
+    let mut r = rig("edit-menu");
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    let clip = ClipRef { kind: Kind::Video, track: 0, start: 0 };
+    r.app.selection = vec![clip];
+    r.app.page = Page::Color;
+    r.app.set_grade(clip, crate::grade::Grade { more: vec![Default::default()], ..Default::default() });
+    r.step(vec![]);
+    let len = |r: &Rig| r.app.timeline.video[0].clips.len();
+    menu(&mut r, "Edit", "Delete");
+    assert_eq!((len(&r), r.app.grade_of(clip).more.len()), (1, 0));
+    r.app.page = Page::Media;
+    r.app.selected_media = Some(2);
+    r.step(vec![]);
+    menu(&mut r, "Edit", "Ripple Delete");
+    assert!(len(&r) == 1 && matches!(&r.app.dialog, Some(super::Dialog::RemoveMedia(m)) if m == &[2]));
+}
+
+/// The menu on a transition is the transition's, and the one on a marker that marker's.
+#[test]
+fn right_click_acts_on_what_is_under_it() {
+    let mut r = rig("right-click");
+    (r.app.pps, r.app.scroll, r.app.prefs.snapping) = (60.0, 0.0, false);
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    put(&mut r, 1, 5, (2, 7), 0, 0);
+    r.app.selection.clear();
+    r.app.timeline_mon.playhead = 5 * SEC;
+    r.app.add_transition(&[Kind::Video]);
+    let trans = |r: &Rig| r.app.timeline.video[0].clips.iter().filter(|c| c.trans_in.is_some()).count();
+    assert_eq!(trans(&r), 1);
+    r.app.cut_sel = None;
+    r.step(vec![]);
+    let at = egui::pos2(x(5.1), r.find("V1").y + 60.0);
+    r.drag_with(egui::PointerButton::Secondary, at, at);
+    r.click_text("Delete Transition");
+    assert_eq!((trans(&r), row(&r, Kind::Video, 0).len()), (0, 2));
+
+    r.app.timeline_mon.playhead = 3 * SEC;
+    r.app.add_marker(false);
+    r.app.timeline_mon.playhead = 7 * SEC;
+    r.step(vec![]);
+    let corner = r.find_all(&r.app.fps().timecode(7 * SEC)).into_iter().filter(|p| p.x < x(0.0)).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    let at = egui::pos2(x(3.0), corner.y - 13.0);
+    r.drag_with(egui::PointerButton::Secondary, at, at);
+    r.click_text("Edit Marker…");
+    assert!(matches!(&r.app.dialog, Some(super::Dialog::EditMarker { index: 0, .. })) && r.app.timeline.markers.len() == 1);
+}
+
+/// Clips the search hides aren't picked any more.
+#[test]
+fn delete_leaves_clips_the_search_hides() {
+    let mut r = rig("pool-search");
+    let ctrl = |r: &mut Rig, name: &str| {
+        let at = r.find(name);
+        drag_held(r, Modifiers::COMMAND | Modifiers::CTRL, at, at);
+    };
+    r.click_text("one");
+    ctrl(&mut r, "two");
+    assert_eq!(r.app.pool_selected(), [0, 1]);
+    r.app.pool_search = "mus".into();
+    r.step(vec![]);
+    ctrl(&mut r, "music");
+    key(&mut r, Key::Delete, Modifiers::NONE);
+    assert!(matches!(&r.app.dialog, Some(super::Dialog::RemoveMedia(m)) if m == &[2]), "{:?}", r.app.pool_sel);
+}
+
+/// Y picks clips, so Delete is for them and not for the volume key or the transition picked before.
+#[test]
+fn delete_follows_the_last_selection() {
+    let mut r = rig("last-picked");
+    put(&mut r, 0, 1, (0, 5), 0, 0);
+    let sound = ClipRef { kind: Kind::Audio, track: 0, start: SEC };
+    r.app.timeline.get_mut(sound).unwrap().volume_keys.set(2 * SEC, -6.0);
+    (r.app.selection, r.app.vol_key) = (vec![sound], Some((sound, 2 * SEC)));
+    r.app.timeline_mon.playhead = 0;
+    key(&mut r, Key::Y, Modifiers::NONE);
+    assert_eq!(r.app.selection, [sound]);
+    key(&mut r, Key::Backspace, Modifiers::NONE);
+    assert_eq!(row(&r, Kind::Audio, 0), []);
+}
+
+/// The gear closes Settings also while its Keyboard page waits for a key; the keys then work again.
+#[test]
+fn keys_work_after_settings_close_while_waiting() {
+    let mut r = rig("capture");
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    r.app.selection = vec![ClipRef { kind: Kind::Video, track: 0, start: 0 }];
+    r.app.settings_page = Some(super::settings::Page::Keyboard);
+    r.step(vec![]);
+    r.app.keymap_ed.capturing = Some("split".into());
+    r.app.settings_page = None; // what the gear does
+    r.step(vec![]);
+    key(&mut r, Key::D, Modifiers::NONE);
+    assert!(r.app.timeline.video[0].clips[0].disabled);
+}
+
+/// Undo pressed in the middle of a drag would take a step out of the history for good.
+#[test]
+fn undo_waits_for_the_drag_to_end() {
+    let mut r = rig("undo-drag");
+    (r.app.pps, r.app.scroll, r.app.prefs.snapping) = (60.0, 0.0, false);
+    put(&mut r, 0, 0, (0, 3), 0, 0);
+    put(&mut r, 1, 8, (0, 3), 0, 0);
+    r.app.selection.clear();
+    r.step(vec![]);
+    let at = egui::pos2(x(9.0), r.find("V1").y);
+    let press = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    r.step(vec![egui::Event::PointerMoved(at)]);
+    r.step(vec![press(true, at)]);
+    r.step(vec![egui::Event::PointerMoved(at + egui::vec2(60.0, 0.0))]);
+    key(&mut r, Key::Z, Modifiers::COMMAND | Modifiers::CTRL);
+    r.step(vec![egui::Event::PointerMoved(at + egui::vec2(120.0, 0.0))]);
+    r.step(vec![press(false, at + egui::vec2(120.0, 0.0))]);
+    r.step(vec![]);
+    let clips = |r: &Rig| row(r, Kind::Video, 0).iter().map(|c| c.1).collect::<Vec<_>>();
+    assert_eq!(clips(&r), [0.0, 10.0]);
+    for left in [vec![0.0, 8.0], vec![0.0], vec![]] {
+        r.app.undo();
+        assert_eq!(clips(&r), left);
+    }
+}
+
+/// A press in the pool that picks nothing leaves Delete nothing to do: not the gap or the In to Out range on the
+/// timeline. Shift+V turns Delete to the timeline again.
+#[test]
+fn delete_after_a_press_in_the_pool_spares_the_timeline() {
+    let mut r = rig("pool-empty");
+    put(&mut r, 0, 1, (0, 5), 0, 0);
+    r.app.selection.clear();
+    (r.app.timeline.mark_in, r.app.timeline.mark_out) = (Some(2 * SEC), Some(3 * SEC));
+    r.step(vec![]);
+    let was = r.app.timeline.clone();
+    r.click_text("two");
+    let empty = r.find("photo") + egui::vec2(0.0, 90.0);
+    r.drag(empty, empty);
+    assert!(r.app.pool_focus == Some(Page::Edit) && r.app.pool_selected().is_empty());
+    key(&mut r, Key::Delete, Modifiers::NONE);
+    assert!(r.app.timeline == was && r.app.dialog.is_none());
+    r.click_text("two");
+    r.app.timeline_mon.playhead = 0;
+    key(&mut r, Key::V, Modifiers::SHIFT);
+    assert!(r.app.gap().is_some());
+    key(&mut r, Key::Delete, Modifiers::NONE);
+    assert!(r.app.dialog.is_none() && row(&r, Kind::Video, 0) == [(0, 0.0, 5.0)]);
+    // The menu lies over the pool, but isn't a press in it.
+    r.app.undo();
+    r.app.gap_sel = Some((Kind::Video, 0, 0, SEC));
+    menu(&mut r, "Edit", "Ripple Delete");
+    assert!(r.app.dialog.is_none() && row(&r, Kind::Video, 0) == [(0, 0.0, 5.0)]);
+}
+
+fn vid(track: usize, start: i64) -> ClipRef {
+    ClipRef { kind: Kind::Video, track, start: start * SEC }
+}
+
+/// A subtitle track on top, with captions over seconds 0..2 and 3..5.
+fn captions(r: &mut Rig) -> usize {
+    r.app.add_subtitle_track();
+    let track = r.app.timeline.video.len() - 1;
+    for at in [0, 3] {
+        r.app.timeline_mon.playhead = at * SEC;
+        r.app.add_caption(track);
+        r.app.timeline.video[track].clips.last_mut().unwrap().src_out = 2 * SEC;
+    }
+    r.app.selection.clear();
+    track
+}
+
+/// Place on Top, and drops above every track, make tracks under the subtitles.
+#[test]
+fn new_tracks_go_under_the_subtitles() {
+    let mut r = rig("under-subtitles");
+    (r.app.pps, r.app.scroll, r.app.prefs.snapping) = (60.0, 0.0, false);
+    r.app.prefs.track_h = Some([40.0; 2]); // room above them
+    put(&mut r, 1, 0, (0, 8), 0, 0);
+    captions(&mut r);
+    r.app.source = Some(r.app.media[0].path.clone());
+    r.app.source_marks = (Some(0), Some(3 * SEC));
+    r.app.timeline_mon.playhead = SEC;
+    let start = r.app.timeline.clone();
+    key(&mut r, Key::F12, Modifiers::NONE);
+    let layout = |r: &Rig| r.app.timeline.video.iter().map(|t| (t.subtitle.is_some(), t.clips.len())).collect::<Vec<_>>();
+    assert_eq!(layout(&r), [(false, 1), (false, 1), (true, 2)], "{}", r.app.status);
+    r.app.undo();
+    assert_eq!(r.app.timeline, start);
+
+    // Two clips let go above it all: both land on one new track.
+    for empty in [false, true] {
+        r.app.timeline = start.clone();
+        if empty {
+            r.app.timeline.video[1].clips.clear();
+        }
+        r.step(vec![]);
+        let top = r.find("ST").y - 20.0;
+        r.app.pool_sel = vec![0, 3];
+        r.step(vec![egui::Event::PointerMoved(egui::pos2(x(1.0), top))]);
+        egui::DragAndDrop::set_payload(r.ctx(), super::DragMedia(vec![0, 3]));
+        r.step(vec![egui::Event::PointerMoved(egui::pos2(x(1.0), top))]);
+        r.step(vec![egui::Event::PointerButton { pos: egui::pos2(x(1.0), top), button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        assert_eq!(layout(&r), [(false, 1), (false, 2), (true, if empty { 0 } else { 2 })], "{}", r.app.status);
+    }
+}
+
+/// Copied captions go back among the subtitles, and pictures under them, whatever tracks there are by then.
+#[test]
+fn pasted_captions_find_their_track() {
+    let mut r = rig("paste-captions");
+    put(&mut r, 1, 0, (0, 8), 0, 0);
+    let st = captions(&mut r);
+    r.app.selection = vec![vid(st, 0)];
+    let ctx = r.ctx().clone();
+    r.app.copy_clips(&ctx);
+    r.app.add_track(Kind::Video);
+    put(&mut r, 0, 0, (0, 10), 1, 1);
+    r.app.timeline_mon.playhead = 6 * SEC;
+    r.app.paste_clips(false);
+    assert_eq!((row(&r, Kind::Video, 1).len(), row(&r, Kind::Video, 2).len()), (1, 3), "not over the picture on V2");
+    r.app.undo();
+    // On a timeline without any, on a subtitle track of its own.
+    r.app.new_timeline("Other");
+    r.app.paste_clips(true);
+    assert!(r.app.timeline.video.len() == 2 && r.app.timeline.video[1].subtitle.is_some() && r.app.timeline.video[1].clips.len() == 1);
+
+    // A picture from V2 on a timeline whose second track has the subtitles, locked.
+    r.app.switch_timeline(0);
+    r.app.selection = vec![vid(1, 0)];
+    r.app.timeline.solo.0 = true;
+    r.app.copy_clips(&ctx);
+    r.app.switch_timeline(1);
+    for (locked, no_auto) in [(true, false), (false, true)] {
+        let before = r.app.timeline.clone();
+        let st = r.app.timeline.video.last_mut().unwrap();
+        (st.locked, st.no_auto) = (locked, no_auto);
+        r.app.paste_clips(false);
+        assert_eq!((r.app.timeline.video.len(), row(&r, Kind::Video, 1).len(), r.app.timeline.video[2].subtitle.is_some()), (3, 1, true), "{}", r.app.status);
+        r.app.timeline = before;
+    }
+}
+
+/// A locked clip that's still selected isn't trimmed, and nothing else moves as if it had been.
+#[test]
+fn trimming_a_locked_clip_moves_nothing() {
+    let mut r = rig("locked-trim");
+    put(&mut r, 3, 0, (0, 6), 0, 0);
+    put(&mut r, 3, 7, (0, 2), 1, 0);
+    r.app.selection = vec![vid(0, 0)];
+    r.app.timeline.video[0].locked = true;
+    let was = r.app.timeline.clone();
+    r.app.timeline_mon.playhead = 5 * SEC;
+    for k in [Key::W, Key::Q] {
+        key(&mut r, k, Modifiers::NONE);
+        assert_eq!(r.app.timeline, was);
+    }
+}
+
+/// Paste Insert onto a locked track opens no room for what can't be pasted.
+#[test]
+fn paste_insert_on_a_locked_track_does_nothing() {
+    let mut r = rig("locked-insert");
+    put(&mut r, 3, 0, (0, 4), 0, 0);
+    put(&mut r, 2, 5, (0, 4), 0, 0);
+    r.app.selection = vec![vid(0, 0)];
+    let ctx = r.ctx().clone();
+    r.app.copy_clips(&ctx);
+    r.app.timeline.video[0].locked = true;
+    let was = r.app.timeline.clone();
+    r.app.timeline_mon.playhead = 4 * SEC;
+    r.app.paste_clips(true);
+    assert_eq!(r.app.timeline, was);
+}
+
+/// Ripple Overwrite with a clip that only has sound leaves the picture alone.
+#[test]
+fn ripple_overwrite_with_sound_keeps_the_picture() {
+    let mut r = rig("ripple-sound");
+    put(&mut r, 1, 0, (0, 4), 0, 0);
+    r.app.source = Some(r.app.media[2].path.clone());
+    r.app.source_marks = (Some(0), Some(4 * SEC));
+    r.app.timeline_mon.playhead = SEC;
+    key(&mut r, Key::F10, Modifiers::SHIFT);
+    assert_eq!((row(&r, Kind::Video, 0), row(&r, Kind::Audio, 0)), (vec![(1, 0.0, 4.0)], vec![(2, 0.0, 4.0)]));
+}
+
+/// Source edits keep going to the same track when one below it is deleted, and stepping up stops at the top one.
+#[test]
+fn the_destination_stays_on_its_track() {
+    let mut r = rig("dest");
+    r.app.add_track(Kind::Video);
+    r.app.add_track(Kind::Video);
+    r.app.timeline.video[1].name = "Mine".into();
+    r.app.dest = [Some(1), Some(0)];
+    r.step(vec![]);
+    let v1 = r.find("Video 1");
+    let press = |pressed| egui::Event::PointerButton { pos: v1, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    r.step(vec![egui::Event::PointerMoved(v1)]);
+    r.step(vec![press(true)]);
+    r.step(vec![press(false)]);
+    r.step(vec![]);
+    r.click_text("Delete Track");
+    assert_eq!((r.app.timeline.video.len(), r.app.timeline.video[0].name.as_str()), (2, "Mine"));
+    assert_eq!(r.app.destinations()[0], Some(0));
+    r.app.add_subtitle_track();
+    let ctx = r.ctx().clone();
+    for want in [1, 1] {
+        r.app.run_action("dest_up", &ctx);
+        assert_eq!(r.app.destinations()[0], Some(want));
+    }
+    r.app.timeline.video[0].locked = true;
+    r.app.run_action("dest_down", &ctx);
+    assert_eq!(r.app.destinations()[0], Some(1));
+}
+
+/// After undoing a transition, Delete works on In to Out the first time.
+#[test]
+fn an_undone_transition_isnt_selected() {
+    let mut r = rig("stale-cut");
+    r.app.show_inspector = false;
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    put(&mut r, 1, 4, (0, 4), 0, 0);
+    r.app.selection.clear();
+    r.app.timeline_mon.playhead = 4 * SEC;
+    key(&mut r, Key::T, Modifiers::CTRL | Modifiers::COMMAND);
+    assert!(r.app.cut_sel.is_some());
+    r.app.undo();
+    (r.app.timeline.mark_in, r.app.timeline.mark_out) = (Some(SEC), Some(2 * SEC));
+    r.step(vec![]);
+    key(&mut r, Key::Backspace, Modifiers::NONE);
+    assert_eq!(row(&r, Kind::Video, 0), [(0, 0.0, 1.0), (0, 2.0, 4.0), (1, 4.0, 8.0)]);
+}
+
+/// Match Frame finds the picture under a caption.
+#[test]
+fn match_frame_looks_under_captions() {
+    let mut r = rig("match-caption");
+    put(&mut r, 1, 0, (2, 8), 0, 0);
+    captions(&mut r);
+    r.app.timeline_mon.playhead = SEC;
+    key(&mut r, Key::F, Modifiers::NONE);
+    assert_eq!((r.app.source.clone(), r.app.source_mon.playhead), (Some(r.app.media[1].path.clone()), 3 * SEC), "{}", r.app.status);
+}
+
+/// Moving clips up takes no caption off its subtitle track.
+#[test]
+fn captions_stay_among_the_subtitles() {
+    let mut r = rig("captions-stay");
+    put(&mut r, 3, 0, (0, 4), 0, 0);
+    r.app.add_track(Kind::Video);
+    let st = captions(&mut r);
+    let was = r.app.timeline.clone();
+    let ctx = r.ctx().clone();
+    r.app.selection = vec![vid(st, 0)];
+    r.app.run_action("move_up", &ctx);
+    assert_eq!(r.app.timeline, was);
+    r.app.selection = vec![vid(st, 0), vid(0, 0)];
+    r.app.run_action("move_up", &ctx);
+    assert!(r.app.timeline.video.iter().all(|t| t.clips.iter().all(|c| c.caption == t.subtitle.is_some())), "{:?}", r.app.timeline.video.iter().map(|t| t.clips.len()).collect::<Vec<_>>());
+}
+
+/// A gap selected on a track that's then locked stays open.
+#[test]
+fn a_gap_on_a_locked_track_stays() {
+    let mut r = rig("locked-gap");
+    put(&mut r, 3, 2, (0, 4), 0, 0);
+    r.app.selection.clear();
+    r.app.gap_sel = Some((Kind::Video, 0, 0, 2 * SEC));
+    r.app.timeline.video[0].locked = true;
+    let was = r.app.timeline.clone();
+    key(&mut r, Key::Delete, Modifiers::NONE);
+    assert!(r.app.timeline == was);
+}
+
+/// A right-click selects clips on locked tracks too; Freeze Frame and Link Clips leave those as they are.
+#[test]
+fn freezing_and_linking_leave_locked_clips() {
+    let mut r = rig("locked-freeze");
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    put(&mut r, 1, 5, (0, 4), 0, 0);
+    r.app.timeline.video[0].locked = true;
+    let was = r.app.timeline.video.clone();
+    r.app.selection = vec![vid(0, 0), vid(0, 5)];
+    r.app.timeline_mon.playhead = SEC;
+    let ctx = r.ctx().clone();
+    r.app.run_action("freeze", &ctx);
+    r.app.link_selected(true);
+    assert!(r.app.timeline.video == was);
+}
+
+/// Clips, captions and transitions narrower than a pixel are drawn without a crash.
+#[test]
+fn tiny_clips_are_drawn() {
+    let mut r = rig("tiny");
+    let frame = r.app.fps().time_of(1);
+    for i in 0..3 {
+        assert!(r.app.place_media(0, 0, frame, i * frame, false, Some(0), Some(0)), "{}", r.app.status);
+    }
+    r.app.timeline_mon.playhead = frame;
+    r.app.add_transition(&[Kind::Video, Kind::Audio]);
+    let ctx = r.ctx().clone();
+    r.app.run_action("select_all", &ctx);
+    for pps in [2.0, 10.0, 20.0, 30.0, 45.0] {
+        r.app.pps = pps;
+        r.step(vec![]);
+    }
+}
+
+/// With only an In, past the length a photo usually has (as when a long one was cut), dragging it out of the source
+/// viewer does nothing instead of crashing.
+#[test]
+fn a_photo_marked_late_can_be_dragged() {
+    let mut r = rig("late-photo");
+    r.app.source = Some(r.app.media[3].path.clone());
+    r.app.source_marks = (Some(10 * SEC), None);
+    let was = r.app.timeline.clone();
+    r.step(vec![]);
+    let to = egui::pos2(x(1.0), r.find("V1").y);
+    for from in [500.0, 700.0] {
+        r.drag(egui::pos2(from, 250.0), to);
+    }
+    assert!(r.app.timeline == was && r.app.status.contains("no known duration"), "{}", r.app.status);
+}
+
+/// Pictures from two tracks and the captions over them, pasted where there's one track: the new one pushes the subtitles
+/// up, and the captions go along.
+#[test]
+fn captions_pasted_with_pictures_stay_on_their_track() {
+    let mut r = rig("paste-both");
+    put(&mut r, 0, 0, (0, 2), 0, 0);
+    put(&mut r, 1, 0, (0, 2), 1, 1);
+    let top = captions(&mut r);
+    let all = [vid(0, 0), vid(1, 0), ClipRef { kind: Kind::Video, track: top, start: 0 }];
+    r.app.clip_board = r.app.timeline.copy(&all);
+    r.app.timeline = Default::default();
+    put(&mut r, 0, 0, (0, 2), 0, 0);
+    r.app.add_subtitle_track();
+    r.app.timeline_mon.playhead = 4 * SEC;
+    r.app.paste_clips(false);
+    let t = &r.app.timeline;
+    assert_eq!(t.video.iter().map(|t| (t.subtitle.is_some(), t.clips.iter().filter(|c| c.caption).count(), t.clips.len())).collect::<Vec<_>>(), [(false, 0, 2), (false, 0, 1), (true, 1, 1)]);
+}
+
+/// Effects and Ctrl+T are for the clips under the subtitles, and one undo takes them back.
+#[test]
+fn subtitles_stay_out_of_effects_and_transitions() {
+    let mut r = rig("subtitle-effects");
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    let top = captions(&mut r);
+    let cap = r.app.timeline.video[top].clips[0].clone();
+    let caption = ClipRef { kind: Kind::Video, track: top, start: cap.start };
+    let was = r.app.timeline.clone();
+    r.app.selection = vec![vid(0, 0), caption];
+    r.app.undo.clear();
+    r.app.apply_effect(super::effects::library().iter().position(|i| i.name == "Sharpen").unwrap());
+    assert!(r.app.timeline != was && r.app.undo.len() == 1);
+    assert!(r.app.timeline.video[top].clips[0] == cap);
+    r.app.selection.clear();
+    let edge = r.app.nearest_edge(Kind::Video, cap.end()).unwrap();
+    assert_eq!(edge.0.track, 0);
+}
+
+/// A name being typed and picked keys belong to the timeline they were on.
+#[test]
+fn another_timeline_starts_with_nothing_picked() {
+    let mut r = rig("switch-clean");
+    r.app.timelines.push(crate::project::NamedTimeline::new("Other", 0));
+    r.app.tl_undo.push(Default::default());
+    r.app.renaming = Some((Kind::Audio, 0, "Voices".into()));
+    r.app.node_rename = Some((1, "Sky".into()));
+    r.app.key_sel = vec![(1, vec![], 0)];
+    r.app.switch_timeline(1);
+    assert!(r.app.renaming.is_none() && r.app.node_rename.is_none() && r.app.key_sel.is_empty());
+}
+
+/// Locking a track lets go of the clips and the transition picked on it, so Delete can't take them.
+#[test]
+fn locking_lets_go_of_what_was_picked() {
+    let mut r = rig("lock-picked");
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    r.app.timeline_mon.playhead = 5 * SEC;
+    r.app.selection.clear();
+    r.app.add_transition(&[Kind::Video]);
+    assert!(r.app.cut_sel.is_some());
+    r.app.timeline.video[0].locked = true;
+    let was = r.app.timeline.clone();
+    r.step(vec![]);
+    assert!(r.app.cut_sel.is_none());
+    r.app.delete_selected(false);
+    assert!(r.app.timeline == was);
+}
+
+/// Rows drawn for a track that has just gone: the first sound track deleted, a group dragged up to a new track and back.
+#[test]
+fn tracks_can_go_while_they_are_drawn() {
+    let mut r = rig("fewer");
+    r.app.add_track(Kind::Audio);
+    r.step(vec![]);
+    let a1 = r.find("Audio 1");
+    r.step(vec![egui::Event::PointerMoved(a1)]);
+    for pressed in [true, false] {
+        r.step(vec![egui::Event::PointerButton { pos: a1, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    r.step(vec![]);
+    r.click_text("Delete Track");
+    assert_eq!(r.app.timeline.audio.len(), 1);
+}
+
+#[test]
+fn a_group_goes_up_to_a_new_track_and_back() {
+    let mut r = rig("up-and-back");
+    (r.app.pps, r.app.scroll, r.app.prefs.snapping) = (60.0, 0.0, false);
+    put(&mut r, 3, 0, (0, 3), 0, 0);
+    put(&mut r, 3, 0, (0, 3), 1, 0);
+    r.step(vec![]);
+    r.app.selection = vec![vid(0, 0), vid(1, 0)];
+    let (v1, v2) = (egui::pos2(x(1.5), r.find("V1").y), egui::pos2(x(1.5), r.find("V2").y));
+    let press = |pressed| egui::Event::PointerButton { pos: v1, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    r.step(vec![egui::Event::PointerMoved(v1)]);
+    r.step(vec![press(true)]);
+    r.step(vec![egui::Event::PointerMoved(v2)]);
+    // It stays there while the pointer does.
+    for _ in 0..4 {
+        r.step(vec![]);
+        assert_eq!(r.app.timeline.video.len(), 3);
+    }
+    let v1 = egui::pos2(v1.x, r.find("V1").y); // the new track moved it
+    r.step(vec![egui::Event::PointerMoved(v1)]);
+    r.step(vec![egui::Event::PointerMoved(v1)]);
+    r.step(vec![press(false)]);
+    r.step(vec![]);
+    assert_eq!(r.app.timeline.video.len(), 2);
+}
+
+/// Every timeline command at random, on a timeline with subtitles, linked and locked clips, speeds and transitions: none
+/// changes a locked track, and Undo and Redo give back exactly what was there, one step for each.
+#[test]
+fn random_commands_undo_and_redo_exactly() {
+    let mut r = rig("random");
+    r.app.show_inspector = false;
+    let ctx = r.ctx().clone();
+    let mut seed = 0x9E3779B97F4A7C15u64;
+    let mut rnd = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n.max(1) as u64) as usize
+    };
+    const ACTIONS: [&str; 46] = [
+        "split", "clear_marks", "mark_in", "mark_out", "mark_clip", "mark_selection", "insert", "overwrite", "append", "replace", "on_top", "ripple_overwrite", "fit_to_fill", "delete", "ripple_delete", "close_gaps",
+        "marker", "select_all", "select_forward", "select_backward", "select_at", "select_forward_track", "toggle_clip", "add_transition", "add_transition_video", "add_transition_audio", "copy", "cut", "ripple_cut", "paste",
+        "paste_insert", "paste_attributes", "trim_start", "trim_end", "nudge_left_5", "nudge_right", "join", "swap_left", "swap_right", "dest_up", "dest_down", "move_up", "move_down", "freeze", "match_frame", "deselect",
+    ];
+    let n: usize = std::env::var("FUZZ").map_or(150, |v| v.parse().unwrap());
+    let (mut moved, mut tried) = (0, 0);
+    for round in 0..n {
+        r.app.timeline = Default::default();
+        (r.app.undo, r.app.redo) = Default::default();
+        (r.app.selection, r.app.cut_sel, r.app.gap_sel, r.app.dest) = (Vec::new(), None, None, [Some(0); 2]);
+        r.app.source = Some(r.app.media[0].path.clone());
+        put(&mut r, 0, 0, (0, 5), 0, 0);
+        put(&mut r, 1, 5, (2, 8), 0, 0);
+        put(&mut r, 2, 0, (0, 20), 0, 1);
+        if round % 3 > 0 {
+            captions(&mut r);
+        }
+        r.app.undo.clear();
+        let mut log: Vec<String> = Vec::new();
+        let mut states = vec![r.app.timeline.clone()];
+        for _ in 0..30 {
+            let mut all: Vec<ClipRef> = Vec::new();
+            for kind in [Kind::Video, Kind::Audio] {
+                for (track, t) in r.app.timeline.tracks(kind).iter().enumerate() {
+                    all.extend(t.clips.iter().map(|c| ClipRef { kind, track, start: c.start }));
+                }
+            }
+            match rnd(6) {
+                0 => r.app.selection.clear(),
+                1 | 2 if !all.is_empty() => {
+                    r.app.selection = (0..1 + rnd(2)).map(|_| all[rnd(all.len())]).collect();
+                    r.app.selection.dedup();
+                    r.app.timeline.solo.0 = rnd(4) == 0;
+                }
+                _ => {}
+            }
+            r.app.timeline_mon.playhead = r.app.fps().time_of(rnd(500) as i64);
+            let (a, b) = (rnd(8) as i64, 1 + rnd(3) as i64);
+            r.app.source_marks = (Some(a * SEC), (rnd(3) > 0).then_some((a + b).min(10) * SEC));
+            r.app.source = Some(r.app.media[rnd(4)].path.clone());
+            r.app.source_focus = false;
+            let was = r.app.timeline.clone();
+            let id = match rnd(17) {
+                0 => {
+                    let kind = if rnd(2) == 0 { Kind::Video } else { Kind::Audio };
+                    let i = rnd(r.app.timeline.tracks(kind).len());
+                    let t = &mut r.app.timeline.tracks_mut(kind)[i];
+                    if rnd(2) == 0 { t.locked = !t.locked } else { t.no_auto = !t.no_auto }
+                    r.app.commit(was.clone());
+                    r.step(vec![]); // lets go of what was picked on it
+                    "lock"
+                }
+                1 => {
+                    let speed = [0.5, 2.0, -1.0, 1.0][rnd(4)];
+                    r.app.prefs.ripple_speed = rnd(2) == 0;
+                    let refs = r.app.selection.clone();
+                    r.app.change_speed(&refs, speed);
+                    "speed"
+                }
+                2 => {
+                    let i = super::effects::library().iter().position(|i| i.name == "Lower Third").unwrap();
+                    let at = r.app.timeline_mon.playhead;
+                    r.app.place_generated(i, at, None);
+                    "title"
+                }
+                3 => {
+                    r.app.add_track(if rnd(2) == 0 { Kind::Video } else { Kind::Audio });
+                    "add track"
+                }
+                4 => {
+                    r.app.link_selected(rnd(2) == 0);
+                    "link"
+                }
+                5..=7 => {
+                    // The pointer, with any tool and keys, from anywhere on the tracks to anywhere else.
+                    (r.app.pps, r.app.scroll, r.app.tl_glide) = (40.0, 0.0, None);
+                    r.app.tool = [super::Tool::Select, super::Tool::Trim, super::Tool::Blade][rnd(3)];
+                    let mut at = || egui::pos2(x(rnd(20) as f32), 500.0 + rnd(340) as f32);
+                    let (from, to) = (at(), at());
+                    let keys = Modifiers { alt: rnd(3) == 0, shift: rnd(4) == 0, ..Modifiers::NONE };
+                    drag_held(&mut r, keys, from, if rnd(3) == 0 { egui::pos2(to.x, from.y) } else { to });
+                    r.app.tool = super::Tool::Select;
+                    "drag"
+                }
+                _ => {
+                    let id = ACTIONS[rnd(ACTIONS.len())];
+                    r.app.run_action(id, &ctx);
+                    id
+                }
+            };
+            log.push(format!("{id} at {:.2}, selected {:?}: {}", r.app.timeline_mon.playhead as f64 / SEC as f64, r.app.selection, r.app.status));
+            let why = || format!("round {round}\n{}", log.join("\n"));
+            r.app.dialog = None;
+            if rnd(6) == 0 {
+                r.step(vec![]);
+            }
+            let now = r.app.timeline.clone();
+            if id == "drag" { tried += 1; moved += (now != was) as usize; }
+            assert_eq!(r.app.undo.len(), states.len() - 1 + (now != was) as usize, "steps for {id}: {}", why());
+            if now != was {
+                states.push(now.clone());
+            }
+            if id != "lock" {
+                for old in was.video.iter().chain(&was.audio).filter(|t| t.locked) {
+                    // Whose halves belong together isn't theirs alone.
+                    let bare = |t: &crate::timeline::Track| t.clips.iter().map(|c| crate::timeline::Clip { link: 0, ..c.clone() }).collect::<Vec<_>>();
+                    assert!(now.video.iter().chain(&now.audio).any(|t| bare(t) == bare(old)), "a locked track changed: {}", why());
+                }
+            }
+            let top = now.video.iter().rposition(|t| t.subtitle.is_none());
+            let first = now.video.iter().position(|t| t.subtitle.is_some());
+            assert!(first.is_none() || first > top, "a track over the subtitles: {}", why());
+            for t in now.video.iter().chain(&now.audio) {
+                assert!(t.clips.windows(2).all(|w| w[0].end() <= w[1].start), "clips overlap: {}", why());
+                assert!(t.clips.iter().all(|c| c.len() > 0 && c.start >= 0 && c.src_in >= 0), "an impossible clip: {}", why());
+                assert!(t.subtitle.is_none() || t.clips.iter().all(|c| c.caption), "a picture among the subtitles: {}", why());
+            }
+        }
+        for s in states.iter().rev().skip(1) {
+            r.app.undo();
+            assert!(r.app.timeline == *s, "undo, round {round}\n{}", log.join("\n"));
+        }
+        for s in &states[1..] {
+            r.app.redo();
+            assert!(r.app.timeline == *s, "redo, round {round}\n{}", log.join("\n"));
+        }
+    }
+    println!("{moved} of {tried} drags did something");
+}

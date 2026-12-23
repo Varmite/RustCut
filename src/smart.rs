@@ -1,0 +1,680 @@
+//! Smart Mask: picks out a person or thing from a few strokes and follows it through a clip.
+//! The model is SAM 2.1 Tiny (Meta, Apache 2.0) with its video memory, run by the AI runtime that comes with
+//! Windows (Windows ML), on the graphics card where possible. Nothing leaves the computer.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use windows::AI::MachineLearning::*;
+use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference};
+use windows::Win32::Foundation::E_FAIL;
+use windows::core::{Error, HSTRING, IInspectable, Interface, Result};
+
+use crate::comp::{Img, smoothstep};
+use crate::timeline::SEC;
+
+/// Masks are `N`×`N` whatever the picture's shape, as the model makes them.
+pub const N: usize = 256;
+/// The model's picture size.
+const SIDE: usize = 1024;
+/// How many earlier frames it compares each frame with. It was made for 7; 4 follow as well in half the time.
+const FRAMES: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stroke {
+    /// Source time of the frame it was drawn on.
+    pub t: i64,
+    /// 0..1 of the picture.
+    pub points: Vec<[f32; 2]>,
+    /// Part of the object, or not.
+    pub add: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmartMask {
+    pub strokes: Vec<Stroke>,
+    /// The object's outline by source time (see `pack`).
+    pub masks: BTreeMap<i64, Arc<str>>,
+    /// Follow the picture's own edges, 0..1.
+    pub refine: f32,
+    /// Outwards or (negative) inwards, in picture heights.
+    pub grow: f32,
+    /// Blur, in pixels at 1080p.
+    pub soft: f32,
+    pub invert: bool,
+}
+
+impl Default for SmartMask {
+    fn default() -> Self {
+        Self { strokes: Vec::new(), masks: BTreeMap::new(), refine: 1.0, grow: 0.0, soft: 0.0, invert: false }
+    }
+}
+
+/// The model's certainty (-7..7: outside .. inside) as text: runs of a letter, a = -7 .. o = 7.
+fn pack(logits: &[f32]) -> Arc<str> {
+    let mut s = String::new();
+    let level = |v: &f32| (v.clamp(-7.0, 7.0) + 7.0).round() as u8;
+    for run in logits.chunk_by(|a, b| level(a) == level(b)) {
+        if run.len() > 1 {
+            s += &run.len().to_string();
+        }
+        s.push((b'a' + level(&run[0])) as char);
+    }
+    s.into()
+}
+
+pub fn unpack(s: &str) -> Vec<f32> {
+    let (mut out, mut n) = (Vec::with_capacity(N * N), 0usize);
+    for c in s.bytes() {
+        match c {
+            b'0'..=b'9' => n = (n * 10 + (c - b'0') as usize).min(N * N),
+            b'a'..=b'o' => {
+                let run = n.max(1).min(N * N - out.len());
+                out.extend(std::iter::repeat_n((c - b'a') as f32 - 7.0, run));
+                n = 0;
+            }
+            _ => {}
+        }
+    }
+    out.resize(N * N, -7.0);
+    out
+}
+
+impl SmartMask {
+    /// The mask of the frame at `t`; frames not tracked yet use the nearest one.
+    pub fn at(&self, t: i64) -> Option<&Arc<str>> {
+        let before = self.masks.range(..=t + SEC / 1000).next_back();
+        let after = self.masks.range(t..).next();
+        match (before, after) {
+            (Some(b), Some(a)) => Some(if t - b.0 <= a.0 - t { b.1 } else { a.1 }),
+            (b, a) => b.or(a).map(|m| m.1),
+        }
+    }
+
+    /// How much of each pixel of a `w`×`h` picture is selected; None selects everything (nothing picked yet).
+    /// `luma` is the picture's brightness by pixel index.
+    pub fn coverage(&self, t: i64, w: usize, h: usize, luma: impl Fn(usize) -> f32 + Sync) -> Option<Vec<f32>> {
+        // Where the model isn't sure its answer is speckled, cell by cell: even that out.
+        let mut m = box_mean(&unpack(self.at(t)?), N, N, 1);
+        if self.grow != 0.0 {
+            let r = self.grow.abs() * N as f32;
+            m = spread(&spread(&m, r * h as f32 / w.max(1) as f32, 1, self.grow > 0.0), r, N, self.grow > 0.0);
+        }
+        let mut k = resize(&m, N, N, w, h);
+        crate::comp::par_chunks(&mut k, w.max(1), |_, row| row.iter_mut().for_each(|v| *v = smoothstep(-1.5, 1.5, *v)));
+        if self.refine > 0.0 {
+            let fine = guided(&k, w, h, &luma);
+            k.iter_mut().zip(fine).for_each(|(a, b)| *a += (b - *a) * self.refine);
+        }
+        if self.soft > 0.0 {
+            let r = (self.soft * h as f32 / 1080.0).round() as usize;
+            let img = crate::comp::blur(&Img { w, h, px: k.iter().map(|&v| [v; 4]).collect() }, r, r);
+            k = img.px.iter().map(|p| p[3]).collect();
+        }
+        if self.invert {
+            k.iter_mut().for_each(|v| *v = 1.0 - *v);
+        }
+        Some(k)
+    }
+
+    /// Points to ask the model with for the strokes on the frame lasting `span`: (x, y in the model's pixels, add).
+    pub fn points(&self, span: (i64, i64)) -> Vec<([f32; 2], bool)> {
+        const PER: usize = 4;
+        let mut all: Vec<_> = self
+            .strokes
+            .iter()
+            .filter(|s| (span.0..span.1).contains(&s.t))
+            .flat_map(|s| {
+                let n = s.points.len().min(PER);
+                (0..n).map(move |i| (s.points[if n < 2 { 0 } else { i * (s.points.len() - 1) / (n - 1) }].map(|v| v.clamp(0.0, 1.0) * SIDE as f32), s.add))
+            })
+            .collect();
+        all.drain(..all.len().saturating_sub(24)); // the latest say the most
+        all
+    }
+
+    /// Before a correction on a frame that was tracked: points well inside what's selected there, so the model
+    /// changes that selection instead of starting a new one.
+    pub fn anchor(&mut self, t: i64) {
+        let Some(m) = self.masks.get(&t).filter(|_| self.strokes.iter().all(|s| s.t != t)).map(|m| unpack(m)) else { return };
+        // Distance to the outline, by repeatedly peeling cells (city-block).
+        let mut d: Vec<i32> = m.iter().map(|v| if *v > 0.0 { N as i32 } else { 0 }).collect();
+        for y in 0..N {
+            for x in 0..N {
+                let near = [(x > 0).then(|| d[y * N + x - 1]), (y > 0).then(|| d[(y - 1) * N + x])].map(|v| v.unwrap_or(0) + 1);
+                d[y * N + x] = d[y * N + x].min(near[0]).min(near[1]);
+            }
+        }
+        for i in (0..N * N).rev() {
+            let near = [if i % N < N - 1 { d[i + 1] } else { 0 }, if i + N < N * N { d[i + N] } else { 0 }];
+            d[i] = d[i].min(near[0] + 1).min(near[1] + 1);
+        }
+        for _ in 0..3 {
+            let Some((i, &r)) = d.iter().enumerate().max_by_key(|v| v.1).filter(|v| *v.1 > 1) else { break };
+            let (x, y) = ((i % N) as i32, (i / N) as i32);
+            self.strokes.push(Stroke { t, points: vec![[(x as f32 + 0.5) / N as f32, (y as f32 + 0.5) / N as f32]], add: true });
+            d.iter_mut().enumerate().filter(|(j, _)| ((j % N) as i32 - x).abs() + ((j / N) as i32 - y).abs() <= r).for_each(|(_, v)| *v = 0);
+        }
+    }
+}
+
+/// Bilinear resize of a grid, sampled at pixel centres.
+fn resize(m: &[f32], mw: usize, mh: usize, w: usize, h: usize) -> Vec<f32> {
+    let mut out = vec![0.0; w * h];
+    let at = |i: usize, n: usize, m: usize| {
+        let p = ((i as f32 + 0.5) * m as f32 / n as f32 - 0.5).clamp(0.0, (m - 1) as f32);
+        (p as usize, (p as usize + 1).min(m - 1), p.fract())
+    };
+    let xs: Vec<_> = (0..w).map(|x| at(x, w, mw)).collect();
+    crate::comp::par_chunks(&mut out, w, |y, row| {
+        let (y0, y1, fy) = at(y, h, mh);
+        for (o, &(x0, x1, fx)) in row.iter_mut().zip(&xs) {
+            let line = |y: usize| m[y * mw + x0] + (m[y * mw + x1] - m[y * mw + x0]) * fx;
+            *o = line(y0) + (line(y1) - line(y0)) * fy;
+        }
+    });
+    out
+}
+
+/// The largest (or smallest) value within `r` cells along one axis (`step` 1: rows, N: columns).
+fn spread(m: &[f32], r: f32, step: usize, out: bool) -> Vec<f32> {
+    let (whole, part) = (r as isize, r.fract());
+    let pick = |a: f32, b: f32| if out { a.max(b) } else { a.min(b) };
+    (0..N * N)
+        .map(|i| {
+            let p = if step == 1 { i % N } else { i / N } as isize;
+            let get = |k: isize| m[(i as isize + ((p + k).clamp(0, N as isize - 1) - p) * step as isize) as usize];
+            let near = (-whole..=whole).map(get).reduce(pick).unwrap_or(m[i]);
+            near + (pick(near, pick(get(-whole - 1), get(whole + 1))) - near) * part
+        })
+        .collect()
+}
+
+/// A guided filter: the mask reshaped to follow edges in the picture's brightness. Worked out small, applied in full.
+fn guided(k: &[f32], w: usize, h: usize, luma: &(impl Fn(usize) -> f32 + Sync)) -> Vec<f32> {
+    let step = (h / 270).max(1);
+    let (sw, sh) = (w.div_ceil(step), h.div_ceil(step));
+    let small = |f: &(dyn Fn(usize) -> f32 + Sync)| {
+        let mut v = vec![0.0f32; sw * sh];
+        crate::comp::par_chunks(&mut v, sw, |y, row| {
+            for (x, o) in row.iter_mut().enumerate() {
+                let (mut sum, mut n) = (0.0, 0.0);
+                for yy in (y * step..(y + 1) * step).filter(|v| *v < h) {
+                    for xx in (x * step..(x + 1) * step).filter(|v| *v < w) {
+                        sum += f(yy * w + xx);
+                        n += 1.0;
+                    }
+                }
+                *o = sum / n;
+            }
+        });
+        v
+    };
+    let (i, p) = (small(luma), small(&|j| k[j]));
+    let r = (sh / 45).max(1);
+    let mean = |v: &[f32]| box_mean(v, sw, sh, r);
+    let by = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).collect::<Vec<f32>>();
+    let (mi, mp, mip, mii) = (mean(&i), mean(&p), mean(&by(&i, &p)), mean(&by(&i, &i)));
+    let a: Vec<f32> = (0..i.len()).map(|j| (mip[j] - mi[j] * mp[j]) / (mii[j] - mi[j] * mi[j] + 4e-4)).collect();
+    let b: Vec<f32> = (0..i.len()).map(|j| mp[j] - a[j] * mi[j]).collect();
+    let (a, b) = (resize(&mean(&a), sw, sh, w, h), resize(&mean(&b), sw, sh, w, h));
+    let mut out = vec![0.0; w * h];
+    crate::comp::par_chunks(&mut out, w, |y, row| {
+        for (x, o) in row.iter_mut().enumerate() {
+            let j = y * w + x;
+            // Averaging leaves a haze on both sides of the outline: stretch it away.
+            *o = smoothstep(0.15, 0.85, a[j] * luma(j) + b[j]);
+        }
+    });
+    out
+}
+
+fn box_mean(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    // A summed table; f64 keeps it exact enough.
+    let mut s = vec![0f64; (w + 1) * (h + 1)];
+    for y in 0..h {
+        let mut line = 0.0;
+        for x in 0..w {
+            line += v[y * w + x] as f64;
+            s[(y + 1) * (w + 1) + x + 1] = s[y * (w + 1) + x + 1] + line;
+        }
+    }
+    let at = |x: usize, y: usize| s[y * (w + 1) + x];
+    (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let (x0, x1, y0, y1) = (x.saturating_sub(r), (x + r + 1).min(w), y.saturating_sub(r), (y + r + 1).min(h));
+            ((at(x1, y1) - at(x0, y1) - at(x1, y0) + at(x0, y0)) / ((x1 - x0) * (y1 - y0)) as f64) as f32
+        })
+        .collect()
+}
+
+// ---- the model ---------------------------------------------------------------------------------
+
+/// Where the model's files live (`DANVINCI_MODEL`: another folder).
+pub fn dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("DANVINCI_MODEL") {
+        return d.into();
+    }
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+    base.join("Danvinci Dissolve").join("models").join("sam2.1-tiny-video")
+}
+
+/// The files, their sizes and SHA-256, as published at `SOURCE`.
+const FILES: [(&str, u64, &str); 6] = [
+    ("onnx/vision_encoder.onnx", 134_335_567, "aa7a8542942f042e235a993a1ab0ccf5f049918500577802a7f10ec1b39bb873"),
+    ("onnx/mask_decoder.onnx", 17_794_355, "0461896de3db00936fe1643506f129d71cb6d5d2ae15754811756b7ea1b070c6"),
+    ("onnx/memory_attention.onnx", 32_259_165, "791e648ce8f5ef91ad00ba06e83066ff261ae5a645f0b042b4f46a89fd054baf"),
+    ("onnx/memory_encoder.onnx", 5_616_496, "580d246c109de88838f600ba7c1c0d03d1fe267f7641b06f8c88c5f0dc5834cd"),
+    ("onnx/pointer_tpos.onnx", 67_289, "7e71df1d75dba09bc18dd4ae745c2a2cceebdd14d84eadea2fe65d0205f101fc"),
+    ("constants.json", 9_922, "172edc70e892aab0aef6caedf97b8e4091fbf6c5d26dac5fd9ea69d093d927d3"),
+];
+/// Pinned to one version, so what arrives is what was tested.
+const SOURCE: &str = "https://huggingface.co/square-zero-labs/sam2.1-tiny-video-onnx/resolve/3b2984dd865f6e9d2cc6aed0be6a5a5c2eb352ce";
+
+fn place(file: &str) -> PathBuf {
+    dir().join(file.rsplit('/').next().unwrap())
+}
+
+pub fn installed() -> bool {
+    FILES.iter().all(|f| std::fs::metadata(place(f.0)).is_ok_and(|m| m.len() == f.1))
+}
+
+pub fn sha256(data: &[u8]) -> String {
+    use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+    let mut h = [0u8; 32];
+    let _ = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut h) };
+    h.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Download `url` to `to`, going on from what's there already; `report` gets the bytes so far. False: it didn't all come.
+pub fn fetch(url: &str, to: &std::path::Path, stop: &AtomicBool, report: impl Fn(u64)) -> std::io::Result<bool> {
+    use std::os::windows::process::CommandExt;
+    // curl comes with Windows.
+    let mut curl = std::process::Command::new("curl.exe").args(["-sfL", "-C", "-", "-o"]).arg(to).arg(url).creation_flags(0x0800_0000).spawn()?;
+    loop {
+        if let Some(s) = curl.try_wait()? {
+            return Ok(s.success());
+        }
+        if stop.load(Ordering::Relaxed) {
+            curl.kill()?;
+            curl.wait()?;
+            return Ok(false);
+        }
+        report(std::fs::metadata(to).map_or(0, |m| m.len()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// A model download: how much of it is here (0..1), or why it stopped.
+pub static DOWNLOAD: Mutex<Option<std::result::Result<f32, String>>> = Mutex::new(None);
+
+/// Fetch the model's files (only ever because the user pressed the button). Runs until done.
+pub fn download() {
+    let set = |v| *DOWNLOAD.lock().unwrap() = v;
+    set(Some(Ok(0.0)));
+    let total: u64 = FILES.iter().map(|f| f.1).sum();
+    let mut before = 0;
+    let mut one = |(file, size, hash): (&str, u64, &str)| -> std::io::Result<()> {
+        let (to, part) = (place(file), place(file).with_extension("part"));
+        if !std::fs::read(&to).is_ok_and(|d| sha256(&d) == hash) {
+            std::fs::create_dir_all(dir())?;
+            let _ = std::fs::remove_file(&part);
+            let ok = fetch(&format!("{SOURCE}/{file}"), &part, &AtomicBool::new(false), |here| set(Some(Ok((before + here) as f32 / total as f32))))?;
+            let good = ok && sha256(&std::fs::read(&part)?) == hash;
+            if !good {
+                let _ = std::fs::remove_file(&part);
+                return Err(std::io::Error::other(if ok { "a file arrived damaged, try again" } else { "the download stopped; check the internet connection" }));
+            }
+            std::fs::rename(&part, &to)?;
+        }
+        before += size;
+        Ok(())
+    };
+    let r = FILES.into_iter().try_for_each(&mut one);
+    set(r.err().map(|e| Err(e.to_string())));
+}
+
+/// A loaded network, and whether it works in half precision (its numbers go in and out as f32 either way).
+pub struct Net(LearningModelSession, bool);
+pub type Outputs = Result<HashMap<&'static str, IInspectable>>;
+
+pub enum In<'a> {
+    /// Another network's output, still on the graphics card.
+    Of(&'a IInspectable),
+    Data(&'a [i64], &'a [f32]),
+    Labels(&'a [i32]),
+}
+
+impl Net {
+    fn load(name: &str, device: &LearningModelDevice, half: bool) -> Result<Self> {
+        let damaged = || Error::new(E_FAIL, format!("{name} is damaged"));
+        let mut file = std::fs::read(dir().join(name)).map_err(|e| Error::new(E_FAIL, e.to_string()))?;
+        if name.contains("attention") {
+            crate::onnx::shorten(&mut file, FRAMES as u64).ok_or_else(damaged)?;
+        }
+        if half {
+            file = crate::onnx::to_half(&file).ok_or_else(damaged)?;
+        }
+        Self::new(&file, device, half)
+    }
+
+    /// From an ONNX file's bytes; `half`: they are in half precision.
+    pub fn new(file: &[u8], device: &LearningModelDevice, half: bool) -> Result<Self> {
+        let stream = InMemoryRandomAccessStream::new()?;
+        let writer = DataWriter::CreateDataWriter(&stream)?;
+        writer.WriteBytes(file)?;
+        writer.StoreAsync()?.join()?;
+        writer.DetachStream()?;
+        let model = LearningModel::LoadFromStream(&RandomAccessStreamReference::CreateFromStream(&stream)?)?;
+        Ok(Self(LearningModelSession::CreateFromModelOnDevice(&model, device)?, half))
+    }
+
+    pub fn run(&self, inputs: &[(&str, In)], outputs: &[&'static str]) -> Outputs {
+        let b = LearningModelBinding::CreateFromSession(&self.0)?;
+        for (name, v) in inputs {
+            let v: IInspectable = match v {
+                In::Of(v) => (*v).clone(),
+                In::Data(shape, v) if self.1 => TensorFloat16Bit::CreateFromShapeArrayAndDataArray(shape, v)?.cast()?,
+                In::Data(shape, v) => TensorFloat::CreateFromShapeArrayAndDataArray(shape, v)?.cast()?,
+                In::Labels(v) => TensorInt32Bit::CreateFromShapeArrayAndDataArray(&[1, 1, v.len() as i64], v)?.cast()?,
+            };
+            b.Bind(&HSTRING::from(*name), &v)?;
+        }
+        let r = self.0.Evaluate(&b, &HSTRING::new())?.Outputs()?;
+        outputs.iter().map(|n| Ok((*n, r.Lookup(&HSTRING::from(*n))?))).collect()
+    }
+}
+
+pub fn read(t: &IInspectable) -> Result<Vec<f32>> {
+    let view = match t.cast::<TensorFloat>() {
+        Ok(t) => t.GetAsVectorView()?,
+        Err(_) => t.cast::<TensorFloat16Bit>()?.GetAsVectorView()?,
+    };
+    let mut v = vec![0f32; view.Size()? as usize];
+    view.GetMany(0, &mut v)?;
+    Ok(v)
+}
+
+/// [1, 256, 64, 64] as the [4096, 1, 256] the memory works on.
+fn tokens(v: &[f32]) -> Vec<f32> {
+    let mut out = vec![0.0; v.len()];
+    crate::comp::par_chunks(&mut out, 256, |i, row| row.iter_mut().enumerate().for_each(|(c, o)| *o = v[c * 4096 + i]));
+    out
+}
+
+pub struct Model {
+    encoder: Net,
+    decoder: Net,
+    remember: Net,
+    recall: Net,
+    when: Net,
+    /// The picture's position encoding (always the same), once known.
+    places: Option<Vec<f32>>,
+    /// Position encodings by age: 7 rows of 64.
+    ages: Vec<f32>,
+}
+
+/// The loaded model, kept for the next stroke. shortcut: it holds graphics memory until the app closes, drop it
+/// after a while if that gets in the way.
+pub static MODEL: Mutex<Option<Model>> = Mutex::new(None);
+
+impl Model {
+    pub fn load() -> Result<Self> {
+        let json = std::fs::read(dir().join("constants.json")).map_err(|e| Error::new(E_FAIL, e.to_string()))?;
+        let json: serde_json::Value = serde_json::from_slice(&json).map_err(|e| Error::new(E_FAIL, e.to_string()))?;
+        let ages: Vec<f32> = json["memory_temporal_positional_encoding"].as_array().into_iter().flatten().flat_map(|r| r.as_array().into_iter().flatten()).filter_map(|v| v.as_f64()).map(|v| v as f32).collect();
+        if ages.len() != 7 * 64 {
+            return Err(Error::new(E_FAIL, "the model's settings file is damaged"));
+        }
+        let cpu = LearningModelDevice::Create(LearningModelDeviceKind::Cpu)?;
+        // Half precision is much faster on a graphics card; processors have no use for it.
+        let load = |device: &LearningModelDevice, half: bool| -> Result<[Net; 4]> {
+            Ok([Net::load("vision_encoder.onnx", device, half)?, Net::load("mask_decoder.onnx", device, half)?, Net::load("memory_encoder.onnx", device, half)?, Net::load("memory_attention.onnx", device, half)?])
+        };
+        let gpu = LearningModelDevice::Create(LearningModelDeviceKind::DirectXHighPerformance).and_then(|d| load(&d, true));
+        let [encoder, decoder, remember, recall] = gpu.or_else(|_| load(&cpu, false))?;
+        Ok(Self { encoder, decoder, remember, recall, when: Net::load("pointer_tpos.onnx", &cpu, false)?, places: None, ages })
+    }
+}
+
+struct Memory {
+    index: i64,
+    tokens: Vec<f32>,
+    places: Vec<f32>,
+    /// What the object looked like, in the model's words.
+    pointer: Vec<f32>,
+}
+
+/// Follows one object through frames handed over in order (forwards or backwards).
+#[derive(Default)]
+pub struct Tracker {
+    /// Frames with strokes, then the latest others.
+    drawn: Vec<Memory>,
+    recent: VecDeque<Memory>,
+    index: i64,
+}
+
+impl Tracker {
+    /// Start again from another frame. What the strokes picked out stays known; the frames just seen don't matter there.
+    pub fn restart(&mut self) {
+        self.recent.clear();
+    }
+
+    pub fn knows_something(&self) -> bool {
+        !self.drawn.is_empty()
+    }
+
+    /// The object on the next frame, as packed certainty. `points`: strokes on this frame (needed on the first).
+    /// `picture`: the frame, from `picture()`.
+    pub fn next(&mut self, m: &mut Model, picture: &[f32], points: &[([f32; 2], bool)]) -> Result<Arc<str>> {
+        let seen = m.encoder.run(&[("pixel_values", In::Data(&[1, 3, SIDE as i64, SIDE as i64], picture))], &["feats0", "feats1", "feats2", "feats2_no_mem", "vision_pos_embed"])?;
+        if m.places.is_none() {
+            m.places = Some(tokens(&read(&seen["vision_pos_embed"])?));
+        }
+        let feats = if self.drawn.is_empty() { seen["feats2_no_mem"].clone() } else { self.recall(m, &seen["feats2"])? };
+
+        let (mut at, mut labels): (Vec<f32>, Vec<i32>) = (points.iter().flat_map(|p| p.0).collect(), points.iter().map(|p| p.1 as i32).collect());
+        if points.is_empty() {
+            (at, labels) = (vec![0.0; 2], vec![-1]);
+        }
+        let n = labels.len() as i64;
+        let found = m.decoder.run(
+            &[("feats0", In::Of(&seen["feats0"])), ("feats1", In::Of(&seen["feats1"])), ("feats2_cond", In::Of(&feats)), ("input_points", In::Data(&[1, 1, n, 2], &at)), ("input_labels", In::Labels(&labels))],
+            &["low_res_mask", "high_res_mask", "object_score_logits", "object_pointer"],
+        )?;
+        let score = read(&found["object_score_logits"])?;
+        let drawn = !points.is_empty();
+        let kept = m.remember.run(
+            &[("feats2", In::Of(&seen["feats2"])), ("high_res_mask", In::Of(&found["high_res_mask"])), ("object_score_logits", In::Data(&[1, 1], &score)), ("binarize", In::Data(&[], &[drawn as i32 as f32]))],
+            &["memory_tokens", "memory_pos"],
+        )?;
+        let memory = Memory { index: self.index, tokens: read(&kept["memory_tokens"])?, places: read(&kept["memory_pos"])?, pointer: read(&found["object_pointer"])? };
+        self.index += 1;
+        if drawn {
+            self.drawn.push(memory);
+        } else {
+            self.recent.push_front(memory);
+            self.recent.truncate(15);
+        }
+        Ok(pack(&read(&found["low_res_mask"])?))
+    }
+
+    /// This frame's features, informed by the frames before it.
+    fn recall(&self, m: &mut Model, feats: &IInspectable) -> Result<IInspectable> {
+        // The last two frames with strokes, and the latest others.
+        let drawn = &self.drawn[self.drawn.len().saturating_sub(2)..];
+        let recent: Vec<&Memory> = self.recent.iter().filter(|r| self.index - r.index <= 6).take(FRAMES - drawn.len()).collect();
+        let mut frames: Vec<(&Memory, usize)> = drawn.iter().map(|d| (d, 6)).chain(recent.into_iter().rev().map(|r| (r, (self.index - r.index) as usize - 1))).collect();
+        while frames.len() < FRAMES {
+            frames.push(*frames.last().unwrap());
+        }
+        let all = FRAMES * 4096 + 64;
+        let (mut memory, mut places) = (Vec::with_capacity(all * 64), Vec::with_capacity(all * 64));
+        for (f, age) in frames {
+            memory.extend_from_slice(&f.tokens);
+            let row = &m.ages[age * 64..][..64];
+            places.extend(f.places.chunks_exact(64).flat_map(|p| p.iter().zip(row).map(|(a, b)| a + b)));
+        }
+        // And up to 16 summaries of what the object looked like, four tokens each.
+        let mut looks: Vec<&Memory> = self.drawn.iter().rev().take(4).chain(&self.recent).take(16).collect();
+        while looks.len() < 16 {
+            looks.push(looks[looks.len() - 1]);
+        }
+        let ages: Vec<f32> = looks.iter().map(|l| (self.index - l.index).min(15) as f32 / 15.0).collect();
+        let when = read(&m.when.run(&[("normalized_diffs", In::Data(&[16], &ages))], &["pointer_pos"])?["pointer_pos"])?;
+        for (l, p) in looks.iter().zip(when.chunks_exact(64)) {
+            memory.extend_from_slice(&l.pointer);
+            (0..4).for_each(|_| places.extend_from_slice(p));
+        }
+        let size = [all as i64, 1, 64];
+        let mut r = m.recall.run(
+            &[
+                ("current_vision_features", In::Data(&[4096, 1, 256], &tokens(&read(feats)?))),
+                ("current_vision_position_embeddings", In::Data(&[4096, 1, 256], m.places.as_ref().unwrap())),
+                ("memory", In::Data(&size, &memory)),
+                ("memory_pos", In::Data(&size, &places)),
+            ],
+            &["conditioned_feats"],
+        )?;
+        Ok(r.remove("conditioned_feats").unwrap())
+    }
+}
+
+/// A picture as the model wants it: squeezed to a square, colours normalised, one plane per channel.
+pub fn picture(rgba: &[u8], w: usize, h: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(3 * SIDE * SIDE);
+    for (c, (mean, std)) in [(0.485, 0.229), (0.456, 0.224), (0.406, 0.225)].into_iter().enumerate() {
+        let level: Vec<f32> = (0..256).map(|v| (v as f32 / 255.0 - mean) / std).collect();
+        let mut plane = vec![0.0; w * h];
+        crate::comp::par_chunks(&mut plane, w.max(1), |y, row| row.iter_mut().zip(rgba[y * w * 4..].chunks_exact(4)).for_each(|(o, p)| *o = level[p[c] as usize]));
+        out.extend(resize(&plane, w, h, SIDE, SIDE));
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// `scene` as a video, 30 fps.
+    pub(crate) fn clip(path: &std::path::Path, w: usize, h: usize, frames: usize) {
+        use crate::mf;
+        mf::init_thread().unwrap();
+        let set = mf::EncodeSettings { width: w as u32, height: h as u32, fps: (30, 1), bitrate: 12_000_000, ..Default::default() };
+        let enc = mf::Encoder::create(path, None, &set).unwrap();
+        for f in 0..frames {
+            let nv12 = crate::comp::rgba_to_nv12(&scene(w, h, f).0, w, h);
+            enc.write(enc.video, &mf::sample_from_bytes(&nv12).unwrap(), f as i64 * SEC / 30, SEC / 30).unwrap();
+        }
+        enc.finish().unwrap();
+    }
+
+    #[test]
+    fn masks_pack_grow_soften_and_invert() {
+        // A 64-cell square in the middle.
+        let m: Vec<f32> = (0..N * N).map(|i| if (96..160).contains(&(i % N)) && (96..160).contains(&(i / N)) { 9.0 } else { -20.0 }).collect();
+        let text = pack(&m);
+        assert!(text.len() < 1000, "{}", text.len());
+        assert_eq!(unpack(&text), m.iter().map(|v| v.clamp(-7.0, 7.0)).collect::<Vec<_>>());
+        assert_eq!(unpack("damaged 99999999999999o").len(), N * N);
+        let s = SmartMask { refine: 0.0, masks: [(0, text.clone()), (100 * SEC, pack(&[-9.0; N * N]))].into(), ..Default::default() };
+        let area = |s: &SmartMask, t| s.coverage(t, 512, 256, |i| (i % 2) as f32).unwrap().iter().sum::<f32>() / (512.0 * 256.0);
+        assert!((area(&s, SEC) - 0.0625).abs() < 0.002, "{}", area(&s, SEC));
+        assert_eq!(area(&s, 99 * SEC), 0.0, "the nearest frame's");
+        // Grown by a tenth of the height each way: as many pixels sideways as up.
+        let big = area(&SmartMask { grow: 0.05, ..s.clone() }, 0);
+        assert!((big - 0.35 * 0.3).abs() < 0.004, "{big}");
+        assert!(area(&SmartMask { grow: -0.05, ..s.clone() }, 0) < 0.04);
+        assert!((area(&SmartMask { invert: true, soft: 20.0, ..s.clone() }, 0) - 0.9375).abs() < 0.004);
+        let fine = area(&SmartMask { refine: 1.0, ..s.clone() }, 0);
+        assert!((fine - 0.0625).abs() < 0.01, "{fine}");
+        assert!(SmartMask::default().coverage(0, 8, 8, |_| 0.0).is_none());
+        // A correction keeps what's selected: points inside it are added first.
+        let mut c = s;
+        c.anchor(0);
+        assert!(c.strokes.len() == 3 && c.strokes.iter().all(|s| s.add && s.points[0].iter().all(|v| (0.375..0.625).contains(v))), "{:?}", c.strokes);
+    }
+
+    /// A scene with a known answer: a striped ball crossing a busy background. Returns the picture and its centre.
+    pub(crate) fn scene(w: usize, h: usize, f: usize) -> (Vec<u8>, [f32; 2], f32) {
+        let (cx, cy, r) = (w as f32 * (0.25 + 0.012 * f as f32), h as f32 * (0.5 + 0.1 * (f as f32 * 0.3).sin()), h as f32 * 0.16);
+        let mut v = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+                let p = if dx * dx + dy * dy < r * r {
+                    let shade = 1.0 - ((dx + r * 0.4).hypot(dy + r * 0.4) / r) * 0.45;
+                    if (dy / r * 4.0).rem_euclid(2.0) < 1.0 { [230.0 * shade, 60.0 * shade, 40.0 * shade] } else { [240.0 * shade, 230.0 * shade, 220.0 * shade] }
+                } else {
+                    let n = crate::comp::noise(x as u32 / 12, y as u32 / 12, 3) * 25.0;
+                    [70.0 + n, 110.0 + n + y as f32 * 0.08, 80.0 + n]
+                };
+                v.extend(p.map(|c| c as u8));
+                v.push(255);
+            }
+        }
+        (v, [cx, cy], r)
+    }
+
+    pub(crate) fn overlap(k: &[f32], w: usize, c: [f32; 2], r: f32) -> f32 {
+        let (mut both, mut any) = (0.0, 0.0);
+        for (i, k) in k.iter().enumerate() {
+            let inside = ((i % w) as f32 - c[0]).hypot((i / w) as f32 - c[1]) < r;
+            both += (inside && *k > 0.5) as i32 as f32;
+            any += (inside || *k > 0.5) as i32 as f32;
+        }
+        both / any
+    }
+
+    #[test]
+    fn model_follows_an_object() {
+        if !dir().join("vision_encoder.onnx").exists() {
+            return eprintln!("the model isn't installed: skipped");
+        }
+        crate::mf::init_thread().unwrap();
+        let t = std::time::Instant::now();
+        let mut m = Model::load().unwrap_or_else(|e| panic!("{} {:?}", e.message(), e.code()));
+        println!("loaded in {:.1} s", t.elapsed().as_secs_f32());
+        let (w, h) = (960, 540);
+        let mut tracker = Tracker::default();
+        let mut worst = 1.0f32;
+        for f in 0..12 {
+            let (px, c, r) = scene(w, h, f);
+            let t = std::time::Instant::now();
+            let points: Vec<_> = if f == 0 { [-0.7, 0.0, 0.7].map(|d| ([c[0] / w as f32 * 1024.0, (c[1] + d * r) / h as f32 * 1024.0], true)).into() } else { vec![] };
+            let mask = tracker.next(&mut m, &picture(&px, w, h), &points).unwrap_or_else(|e| panic!("frame {f}: {} {:?}", e.message(), e.code()));
+            let took = t.elapsed().as_millis();
+            let s = SmartMask { masks: [(0, mask.clone())].into(), refine: 0.0, ..Default::default() };
+            let k = s.coverage(0, w, h, |_| 0.0).unwrap();
+            let iou = overlap(&k, w, c, r);
+            if f == 11 {
+                let fine = SmartMask { refine: 1.0, ..s.clone() }.coverage(0, w, h, |i| px[i * 4 + 1] as f32 / 255.0).unwrap();
+                let mut out = format!("P6 {} {h} 255\n", w * 2).into_bytes();
+                for y in 0..h {
+                    for k in [&k, &fine] {
+                        (0..w).for_each(|x| (0..3).for_each(|c| out.push((px[(y * w + x) * 4 + c] as f32 * (0.15 + 0.85 * k[y * w + x])) as u8)));
+                    }
+                }
+                std::fs::write(std::env::temp_dir().join("danvinci-test").join("smart.ppm"), out).unwrap();
+            }
+            println!("frame {f}: overlap {iou:.3}, {took} ms, {} bytes", mask.len());
+            worst = worst.min(iou);
+        }
+        assert!(worst > 0.9, "{worst}");
+    }
+
+    /// Fetches what's missing in `DANVINCI_MODEL` from the internet, so it only runs when asked.
+    #[test]
+    #[ignore]
+    fn download_fills_in_missing_files() {
+        assert!(std::env::var_os("DANVINCI_MODEL").is_some() && !installed());
+        download();
+        assert_eq!(*DOWNLOAD.lock().unwrap(), None);
+        assert!(installed() && FILES.iter().all(|f| sha256(&std::fs::read(place(f.0)).unwrap()) == f.2));
+    }
+}

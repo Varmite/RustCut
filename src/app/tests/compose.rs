@@ -1,0 +1,959 @@
+//! The Compose page, transitions, titles and keyframes through the real interface (no window, no input devices).
+
+use eframe::egui::{self, Key, Modifiers, Pos2, vec2};
+
+use super::Rig;
+use crate::app::{Page, Then};
+use crate::comp::{Comp, Op};
+use crate::timeline::{ClipRef, Kind, SEC};
+
+const CLIP: ClipRef = ClipRef { kind: Kind::Video, track: 0, start: 0 };
+
+/// The app on `page` with one 2 s clip on the timeline and its picture showing.
+fn rig(name: &str, page: Page) -> Rig {
+    let dir = std::env::temp_dir().join("danvinci-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.mp4"));
+    crate::export::tests::make_clip(&path, 2);
+    let mut r = Rig::new(&dir.join(format!("{name}-library")));
+    r.app.import(vec![path], Then::Append);
+    r.app.page = page;
+    wait(&mut r, |r| r.app.timeline_mon.frame.is_some());
+    r.app.page = page;
+    r.step(vec![]);
+    r.step(vec![]);
+    r
+}
+
+fn wait(r: &mut Rig, done: impl Fn(&Rig) -> bool) {
+    let t0 = std::time::Instant::now();
+    while !done(r) {
+        assert!(t0.elapsed().as_secs() < 30, "waited too long: {}", r.app.status);
+        r.step(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn press(r: &mut Rig, modifiers: Modifiers, key: Key) {
+    r.step(vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+    r.step(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+}
+
+/// Ctrl+C, Ctrl+X and Ctrl+V as Windows sends them.
+fn clipboard(r: &mut Rig, event: egui::Event) {
+    r.step(vec![egui::Event::ModifiersChanged(Modifiers::COMMAND), event]);
+    r.step(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+}
+
+fn click(r: &mut Rig, at: Pos2) {
+    r.drag(at, at);
+}
+
+/// A node's tile: its name is in the inspector too, further right.
+fn node(r: &mut Rig, name: &str) -> Pos2 {
+    r.find_all(name).into_iter().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap_or_else(|| panic!("no node {name}"))
+}
+
+fn comp(r: &Rig) -> Comp {
+    r.app.comp_of(CLIP)
+}
+
+fn id(c: &Comp, name: &str) -> u32 {
+    c.nodes.iter().find(|n| n.name == name).unwrap_or_else(|| panic!("no node {name}")).id
+}
+
+/// Delete goes to what was pressed last: a key in the panels, else the node. The last key leaves its value.
+#[test]
+fn delete_takes_the_key_or_the_node() {
+    let mut r = rig("compose-delete", Page::Compose);
+    let mut c = Comp::new();
+    let blur = c.add_effect(Op::Blur { size: [10.0; 2], lock: true });
+    c.node_mut(blur).unwrap().anim.entry("Size".into()).or_default().set(SEC, 40.0);
+    r.app.set_comp(CLIP, c);
+    (r.app.comp_sel, r.app.show_keys) = (Some(blur), true);
+    r.step(vec![]);
+    r.step(vec![]);
+    let row = r.find_all("Size").into_iter().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+    click(&mut r, row);
+    r.app.key_sel = vec![(blur, vec!["Size".into()], SEC)];
+    press(&mut r, Modifiers::NONE, Key::Delete);
+    let c = comp(&r);
+    assert!(c.node(blur).is_some_and(|n| n.anim.is_empty() && n.op == Op::Blur { size: [40.0, 10.0], lock: true }), "{:?}", c.nodes);
+    let tile = node(&mut r, "Blur1");
+    click(&mut r, tile);
+    press(&mut r, Modifiers::NONE, Key::Delete);
+    assert!(comp(&r).node(blur).is_none());
+}
+
+/// A render started on the Color page is the timeline, not the page's highlight or bypass.
+#[test]
+fn renders_leave_out_the_color_pages_viewing_aids() {
+    let mut r = rig("compose-output", Page::Color);
+    r.app.set_grade(CLIP, crate::grade::Grade { saturation: 0.2, ..Default::default() });
+    r.step(vec![]);
+    let plain = r.app.output_program();
+    assert_eq!(plain, r.app.timeline_program());
+    for aid in [|a: &mut crate::app::App, on| a.color_highlight = on, |a: &mut crate::app::App, on| a.grade_bypass = on] {
+        aid(&mut r.app, true);
+        assert!(r.app.timeline_program() != plain && r.app.output_program() == plain);
+        aid(&mut r.app, false);
+    }
+}
+
+/// New nodes are wired to the selected one, and an output let go on another output makes a Merge; one undo step each.
+#[test]
+fn added_nodes_wire_themselves_up() {
+    let mut r = rig("compose-wire", Page::Compose);
+    let inputs = |c: &Comp, name: &str| c.node(id(c, name)).unwrap().inputs.clone();
+    let media = node(&mut r, "MediaIn");
+    click(&mut r, media);
+    let undo = r.app.undo.len();
+    let add = |r: &mut Rig, what: &str| {
+        let op = Op::catalog().into_iter().find(|(_, op)| op.label() == what).unwrap().1;
+        let mut c = comp(r);
+        let new = crate::app::compose::add_node(&mut c, op, r.app.comp_sel, [0.0; 2]);
+        r.app.comp_sel = Some(new);
+        r.app.set_comp(CLIP, c);
+        r.step(vec![]);
+    };
+    add(&mut r, "Text");
+    let c = comp(&r);
+    assert_eq!(inputs(&c, "Merge1"), [Some(id(&c, "MediaIn")), Some(id(&c, "Text1")), None]);
+    assert_eq!(inputs(&c, "MediaOut"), [Some(id(&c, "Merge1"))]);
+    assert_eq!((r.app.undo.len(), r.app.comp_sel), (undo + 1, Some(id(&c, "Text1"))));
+    // Media Out stands for what feeds it; a mask goes to the free mask input, a second one stays loose.
+    r.app.comp_sel = Some(id(&c, "MediaOut"));
+    add(&mut r, "Glow");
+    add(&mut r, "Ellipse");
+    r.app.comp_sel = Some(id(&comp(&r), "Glow1"));
+    add(&mut r, "Rectangle");
+    let c = comp(&r);
+    assert_eq!(inputs(&c, "Glow1"), [Some(id(&c, "Merge1")), Some(id(&c, "Ellipse1"))]);
+    assert_eq!(inputs(&c, "MediaOut"), [Some(id(&c, "Glow1"))]);
+    assert!(!c.nodes.iter().any(|n| n.inputs.contains(&Some(id(&c, "Rectangle1")))));
+    for a in &c.nodes {
+        assert!(c.nodes.iter().all(|b| a.id == b.id || (a.pos[0] - b.pos[0]).abs() >= 144.0 || (a.pos[1] - b.pos[1]).abs() >= 24.0), "{} lies on another node", a.name);
+    }
+    // By hand: a loose Background's output onto Text's output.
+    let mut c = comp(&r);
+    c.add(Op::Background { color: [1.0; 4] }, [600.0, 240.0]);
+    r.app.set_comp(CLIP, c);
+    r.step(vec![]);
+    let half = vec2(72.0, 0.0);
+    let (a, b) = (node(&mut r, "Background1") + half, node(&mut r, "Text1") + half);
+    r.drag(a, b);
+    let c = comp(&r);
+    assert_eq!(inputs(&c, "Merge2"), [Some(id(&c, "Text1")), Some(id(&c, "Background1")), None]);
+    assert_eq!(inputs(&c, "Merge1")[1], Some(id(&c, "Merge2")));
+}
+
+/// Bypass, rename, copy, cut and paste nodes with the keyboard, one undo step each, also into another clip.
+#[test]
+fn node_keys_work() {
+    let mut r = rig("compose-keys", Page::Compose);
+    let mut c = Comp::new();
+    let blur = c.add_effect(Op::Blur { size: [10.0; 2], lock: true });
+    c.node_mut(blur).unwrap().toggle_key("Size", SEC);
+    r.app.set_comp(CLIP, c);
+    r.app.comp_sel = Some(blur);
+    r.step(vec![]);
+    r.step(vec![]);
+    let undo = r.app.undo.len();
+    press(&mut r, Modifiers::COMMAND, Key::P);
+    assert!(comp(&r).node(blur).unwrap().off && r.app.undo.len() == undo + 1);
+    press(&mut r, Modifiers::COMMAND, Key::P);
+    assert!(!comp(&r).node(blur).unwrap().off);
+
+    let name = |r: &Rig| comp(r).node(blur).unwrap().name.clone();
+    for (end, want) in [(Key::Escape, "Blur1"), (Key::Enter, "Soft")] {
+        press(&mut r, Modifiers::NONE, Key::F2);
+        r.step(vec![]);
+        r.step(vec![egui::Event::Text("Soft".into())]);
+        press(&mut r, Modifiers::NONE, end);
+        r.step(vec![]);
+        assert_eq!((name(&r).as_str(), r.app.node_rename.is_some()), (want, false));
+    }
+
+    // Pasted with a node selected it goes after it; the clip's half after a split keeps the key's place in the clip.
+    clipboard(&mut r, egui::Event::Copy);
+    clipboard(&mut r, egui::Event::Paste("x".into()));
+    let c = comp(&r);
+    assert_eq!(c.node(id(&c, "Soft1")).unwrap().inputs[0], Some(blur));
+    assert_eq!(r.app.comp_sel, Some(id(&c, "Soft1")));
+    clipboard(&mut r, egui::Event::Cut);
+    let c = comp(&r);
+    assert_eq!((c.nodes.len(), c.node(c.output().unwrap()).unwrap().inputs[0]), (3, Some(blur)));
+    r.app.split_at(SEC);
+    r.app.timeline_mon.playhead = SEC + SEC / 2;
+    r.step(vec![]);
+    press(&mut r, Modifiers::COMMAND, Key::A);
+    assert_eq!(r.app.comp_multi.len(), 3);
+    r.app.comp_sel = None;
+    r.app.comp_multi.clear();
+    let undo = r.app.undo.len();
+    clipboard(&mut r, egui::Event::Paste("x".into()));
+    let c = r.app.comp_of(ClipRef { start: SEC, ..CLIP });
+    let new = c.node(id(&c, "Soft1")).unwrap();
+    let from = r.app.timeline.get(ClipRef { start: SEC, ..CLIP }).unwrap().file_range().0;
+    assert_eq!((new.inputs[0], new.anim["Size"].keys[0].t, r.app.undo.len()), (None, SEC + from, undo + 1));
+    // The menu on a node does the same to the node it's opened on.
+    let tile = node(&mut r, "Soft");
+    r.drag_with(egui::PointerButton::Secondary, tile, tile);
+    let item = r.find("Bypass");
+    click(&mut r, item);
+    let c = r.app.comp_of(ClipRef { start: SEC, ..CLIP });
+    assert!(c.node(blur).unwrap().off && !c.node(id(&c, "Soft1")).unwrap().off);
+}
+
+/// Shift+Space, a few letters, Enter: the node is added after the selected one. Enter alone adds it again.
+#[test]
+fn nodes_are_found_by_typing() {
+    let mut r = rig("compose-find", Page::Compose);
+    r.app.comp_sel = Some(id(&comp(&r), "MediaIn"));
+    r.step(vec![]);
+    let undo = r.app.undo.len();
+    press(&mut r, Modifiers::SHIFT, Key::Space);
+    assert!(r.app.node_menu.is_some() && !r.app.timeline_mon.is_playing());
+    r.step(vec![egui::Event::Text("Blu".into())]);
+    r.step(vec![]);
+    r.find("Lens Blur");
+    press(&mut r, Modifiers::NONE, Key::Enter);
+    let c = comp(&r);
+    assert_eq!(c.node(id(&c, "Blur1")).unwrap().inputs[0], Some(id(&c, "MediaIn")), "the name that starts with it comes first");
+    assert_eq!((r.app.node_menu, r.app.undo.len(), r.app.comp_sel), (None, undo + 1, Some(id(&c, "Blur1"))));
+    press(&mut r, Modifiers::SHIFT, Key::Space);
+    press(&mut r, Modifiers::NONE, Key::Enter);
+    let c = comp(&r);
+    assert_eq!(c.node(id(&c, "Blur2")).unwrap().inputs[0], Some(id(&c, "Blur1")));
+    // Down picks the next one; Escape closes without adding.
+    press(&mut r, Modifiers::SHIFT, Key::Space);
+    r.step(vec![egui::Event::Text("mask".into())]);
+    press(&mut r, Modifiers::NONE, Key::Escape);
+    assert_eq!((r.app.node_menu, comp(&r).nodes.len()), (None, 4));
+    press(&mut r, Modifiers::SHIFT, Key::Space);
+    r.step(vec![egui::Event::Text("tracker".into())]);
+    press(&mut r, Modifiers::NONE, Key::ArrowDown);
+    press(&mut r, Modifiers::NONE, Key::Enter);
+    let c = comp(&r);
+    assert!(c.nodes.iter().any(|n| n.op.label() == "Planar Tracker") && c.nodes.len() == 5);
+}
+
+/// 1 and 2 show the selected node on the left and on the right; renders and other clips don't notice.
+#[test]
+fn number_keys_pick_what_the_viewers_show() {
+    let mut r = rig("compose-view", Page::Compose);
+    let mut c = Comp::new();
+    let blur = c.add_effect(Op::Blur { size: [10.0; 2], lock: true });
+    let media = id(&c, "MediaIn");
+    r.app.set_comp(CLIP, c);
+    r.app.comp_sel = Some(media);
+    r.step(vec![]);
+    r.step(vec![]);
+    let output = r.app.output_program();
+    assert_eq!(r.app.timeline_program(), output);
+    press(&mut r, Modifiers::NONE, Key::Num1);
+    press(&mut r, Modifiers::NONE, Key::Num2);
+    assert_eq!((r.app.comp_view, r.app.right_node()), (Some(media), Some(media)));
+    assert!(r.app.timeline_program().video[0].view == Some(media) && r.app.output_program() == output);
+    r.find("MediaIn  ×");
+    press(&mut r, Modifiers::NONE, Key::Num1);
+    press(&mut r, Modifiers::NONE, Key::Num2);
+    assert_eq!((r.app.comp_view, r.app.timeline_program() == output), (None, true));
+    // The dots at a tile's corner do the same; Media Out on the right is the output.
+    let dot = node(&mut r, "Blur1") + vec2(-72.0, 0.0);
+    click(&mut r, dot + vec2(12.0, 17.0));
+    assert_eq!((r.app.comp_view, r.app.comp_right), (Some(blur), None));
+    click(&mut r, dot + vec2(21.0, 17.0));
+    assert_eq!(r.app.right_node(), Some(blur));
+    r.app.page = Page::Edit;
+    r.step(vec![]);
+    assert_eq!(r.app.timeline_program(), r.app.output_program());
+    r.app.page = Page::Compose;
+    r.app.split_at(SEC);
+    r.app.timeline_mon.playhead = SEC + SEC / 2;
+    r.step(vec![]);
+    assert_eq!(r.app.right_node(), None, "it's for the clip it was picked in");
+}
+
+/// Ctrl+wheel zooms the nodes around the pointer; dragging them, their wires and Fit go by what's drawn.
+#[test]
+fn the_node_editor_zooms() {
+    let mut r = rig("compose-zoom", Page::Compose);
+    let mut c = Comp::new();
+    let blur = c.add_effect(Op::Blur { size: [10.0; 2], lock: true });
+    c.node_mut(blur).unwrap().pos = [1200.0, 480.0];
+    r.app.set_comp(CLIP, c);
+    r.step(vec![]);
+    r.step(vec![]);
+    let before = node(&mut r, "MediaIn");
+    r.step(vec![egui::Event::PointerMoved(before)]);
+    for _ in 0..3 {
+        r.step(vec![egui::Event::Zoom(0.8)]);
+    }
+    let zoom = r.app.comp_zoom;
+    assert!((zoom - 0.512).abs() < 0.01, "{zoom}");
+    assert!(node(&mut r, "MediaIn").distance(before) < 2.0, "it zooms around the pointer");
+    let pos = |r: &Rig, n| { let c = comp(r); let p = c.node(id(&c, n)).unwrap().pos; p };
+    let (was, by) = (pos(&r, "MediaIn"), vec2(96.0, 48.0) * zoom);
+    r.drag(before, before + by);
+    let now = pos(&r, "MediaIn");
+    assert!((now[0] - was[0] - 96.0).abs() <= 12.0 && (now[1] - was[1] - 48.0).abs() <= 12.0 && now[0] % 24.0 == 0.0, "{was:?} {now:?}");
+    press(&mut r, Modifiers::SHIFT, Key::Z);
+    r.step(vec![]);
+    let (a, b) = (node(&mut r, "MediaIn"), node(&mut r, "Blur1"));
+    let scale = r.app.comp_zoom;
+    let d = pos(&r, "Blur1")[0] - pos(&r, "MediaIn")[0];
+    assert!(scale <= 1.0 && ((b.x - a.x) - d * scale).abs() < 3.0 && b.x < 1600.0 && b.y < 900.0, "{a:?} {b:?} {scale}");
+}
+
+/// The box in the viewer moves, sizes and turns a clip on the Edit page, and a title's text; one undo step a drag.
+#[test]
+fn a_box_in_the_viewer_moves_clips_and_titles() {
+    let mut r = rig("compose-box", Page::Edit);
+    r.app.selection = vec![CLIP];
+    press(&mut r, Modifiers::SHIFT, Key::Backtick);
+    assert!(r.app.panels.transform);
+    r.step(vec![]);
+    let fx = |r: &Rig| comp(r).nodes.iter().find_map(|n| if let Op::Inspector(f) = &n.op { Some(f.xform.clone()) } else { None });
+    let pic = r.picture();
+    let undo = r.app.undo.len();
+    r.drag(pic.center() + vec2(30.0, 20.0), pic.center() + vec2(30.0, 20.0) + pic.size() * 0.1);
+    let x = fx(&r).unwrap();
+    assert!((x.center[0] - 0.6).abs() < 0.01 && (x.center[1] - 0.6).abs() < 0.01 && x.size == 1.0, "{x:?}");
+    // The lower right corner is outside the picture now; the upper left one half as far from the middle halves it.
+    let c = pic.min + pic.size() * 0.6;
+    let corner = pic.min + pic.size() * 0.1;
+    r.drag(corner, c + (corner - c) * 0.5);
+    let x = fx(&r).unwrap();
+    assert!((x.size - 0.5).abs() < 0.02, "{x:?}");
+    let knob = c - vec2(0.0, 44.0);
+    r.drag(knob, c - vec2(44.0, 0.0));
+    let x = fx(&r).unwrap();
+    assert!((x.angle - 90.0).abs() < 1.0 && (x.size - 0.5).abs() < 0.02, "a quarter turn to the left: {x:?}");
+    assert_eq!(r.app.undo.len(), undo + 3);
+    (0..3).for_each(|_| r.app.undo());
+    assert_eq!(fx(&r), None);
+
+    // A title: its text, not the picture.
+    let mut c = Comp::new();
+    let text = c.add(Op::Text(crate::text::Text { text: "Hello there".into(), ..Default::default() }), [0.0; 2]);
+    let out = c.output().unwrap();
+    c.connect(text, out, 0);
+    r.app.set_comp(CLIP, c);
+    r.step(vec![]);
+    r.step(vec![]);
+    let pic = r.picture();
+    r.drag(pic.center(), pic.center() + vec2(0.0, pic.height() * 0.25));
+    let title = |r: &Rig| if let Op::Text(t) = &comp(r).node(text).unwrap().op { (t.center, t.size) } else { unreachable!() };
+    assert!((title(&r).0[1] - 0.75).abs() < 0.01 && fx(&r).is_none(), "{:?}", title(&r));
+    let was = comp(&r);
+    r.app.timeline.video[0].locked = true;
+    r.step(vec![]);
+    r.drag(pic.center() + vec2(0.0, pic.height() * 0.25), pic.center());
+    assert_eq!(comp(&r), was);
+}
+
+/// Ctrl+T, Alt+T and Shift+T: both ends of the selected clips, or the nearest edit, in one undo step.
+#[test]
+fn transitions_go_on_every_selected_clip() {
+    use crate::timeline::Kind;
+    let mut r = rig("compose-trans", Page::Edit);
+    r.app.split_at(SEC);
+    r.step(vec![]);
+    let ends = |r: &Rig, k| r.app.timeline.tracks(k)[0].clips.iter().map(|c| (c.trans_in.is_some(), c.trans_out.is_some())).collect::<Vec<_>>();
+    r.app.selection = vec![CLIP, ClipRef { start: SEC, ..CLIP }];
+    // A full history doesn't grow, and it's still one step.
+    r.app.undo = vec![r.app.timeline.clone(); 200].into();
+    press(&mut r, Modifiers::COMMAND, Key::T);
+    let all = vec![(true, false), (true, true)];
+    assert_eq!((ends(&r, Kind::Video), ends(&r, Kind::Audio), r.app.selection.len()), (all.clone(), all.clone(), 2), "the shared cut has one");
+    r.app.undo();
+    let none = vec![(false, false); 2];
+    assert_eq!((ends(&r, Kind::Video), ends(&r, Kind::Audio)), (none.clone(), none.clone()));
+    press(&mut r, Modifiers::ALT, Key::T);
+    assert_eq!((ends(&r, Kind::Video), ends(&r, Kind::Audio)), (all.clone(), none.clone()));
+    r.app.undo();
+    r.app.timeline.audio[0].locked = true;
+    press(&mut r, Modifiers::COMMAND, Key::T);
+    assert_eq!((ends(&r, Kind::Video), ends(&r, Kind::Audio)), (all, none.clone()));
+    r.app.undo();
+    r.app.timeline.audio[0].locked = false;
+    // Nothing selected: the nearest edit, with the transition set as the standard one.
+    r.app.selection.clear();
+    r.app.timeline_mon.playhead = SEC + SEC / 10;
+    r.app.prefs.std_audio = "Linear Fade".into();
+    press(&mut r, Modifiers::SHIFT, Key::T);
+    assert_eq!((ends(&r, Kind::Video), ends(&r, Kind::Audio)), (none, vec![(false, false), (true, false)]));
+    let t = r.app.timeline.audio[0].clips[1].trans_in.clone().unwrap();
+    assert_eq!((t.fx.name.as_str(), r.app.cut_sel), (crate::fx::SPECS.iter().find(|s| s.name == "Linear Fade").map_or("Equal Power Fade", |s| s.name), Some((ClipRef { kind: Kind::Audio, track: 0, start: SEC }, false))));
+    // Its alignment is in the inspector.
+    let end = r.find("End");
+    click(&mut r, end);
+    assert_eq!(r.app.timeline.audio[0].clips[1].trans_in.as_ref().unwrap().align, -1);
+}
+
+/// [ and ] go through the clip's keys, its volume's too, also on a clip with a speed; the inspector's arrows do as well.
+#[test]
+fn brackets_go_from_key_to_key() {
+    use crate::timeline::Kind;
+    let mut r = rig("compose-keyjump", Page::Edit);
+    let fps = r.app.clip_fps(CLIP);
+    let mut c = Comp::new();
+    let i = c.inspector();
+    for f in [10, 40] {
+        c.node_mut(i).unwrap().toggle_key("Opacity", fps.time_of(f));
+    }
+    c.node_mut(i).unwrap().toggle_key("Size", fps.time_of(25));
+    r.app.set_comp(CLIP, c);
+    let sound = ClipRef { kind: Kind::Audio, track: 0, start: 0 };
+    r.app.timeline.get_mut(sound).unwrap().add_volume_key(fps.time_of(30));
+    r.app.selection = vec![CLIP];
+    r.app.timeline_mon.playhead = 0;
+    r.step(vec![]);
+    let went = |r: &mut Rig, key| { press(r, Modifiers::NONE, key); fps.frame_of(r.app.timeline_mon.playhead) };
+    assert_eq!([Key::CloseBracket; 5].map(|k| went(&mut r, k)), [10, 25, 30, 40, 40]);
+    assert_eq!([Key::OpenBracket; 5].map(|k| went(&mut r, k)), [30, 25, 10, 10, 10]);
+    // The arrow beside the diamond goes to that value's next key.
+    r.app.timeline_mon.playhead = 0;
+    r.step(vec![]);
+    let y = r.find("Zoom").y;
+    let diamond = r.find_all("◇").into_iter().min_by(|a, b| (a.y - y).abs().total_cmp(&(b.y - y).abs())).unwrap();
+    click(&mut r, diamond + vec2(15.0, 0.0));
+    assert_eq!(fps.frame_of(r.app.timeline_mon.playhead), 25);
+    // At half the speed the keys are twice as far apart.
+    r.app.timeline.set_speed(CLIP, 0.5, true, |_| 2 * SEC, |t| fps.snap(t));
+    r.app.timeline_mon.playhead = 0;
+    assert_eq!([Key::CloseBracket; 2].map(|k| went(&mut r, k)), [20, 50]);
+}
+
+/// Clips dropped from the pool onto the nodes: over a wire they're merged there, elsewhere loose. Viewer, export
+/// and a saved project show them.
+#[test]
+fn pool_clips_drop_into_the_composition() {
+    let mut r = rig("compose-drop", Page::Compose);
+    // A purple picture, as a bitmap.
+    let photo = std::env::temp_dir().join("danvinci-test").join("compose-purple.bmp");
+    let (w, h) = (320u32, 180u32);
+    let mut bmp = b"BM".to_vec();
+    for v in [54 + w * h * 3, 0, 54, 40, w, h, 1 | 24 << 16, 0, w * h * 3, 0, 0, 0, 0] {
+        bmp.extend(v.to_le_bytes());
+    }
+    bmp.extend([200u8, 0, 200].repeat((w * h) as usize));
+    std::fs::write(&photo, bmp).unwrap();
+    r.app.import(vec![photo.clone()], Then::Pool);
+    wait(&mut r, |r| r.app.media.len() == 2);
+    r.step(vec![]);
+    r.step(vec![]);
+    let undo = r.app.undo.len();
+    let (from, a, b) = (r.find("compose-purple.bmp"), node(&mut r, "MediaIn"), node(&mut r, "MediaOut"));
+    r.drag(from, a + (b - a) * 0.5);
+    let c = comp(&r);
+    let (purple, merge) = (id(&c, "compose-purple"), id(&c, "Merge1"));
+    assert_eq!(c.node(merge).unwrap().inputs, [Some(id(&c, "MediaIn")), Some(purple), None]);
+    assert_eq!((c.node(c.output().unwrap()).unwrap().inputs[0], r.app.undo.len(), r.app.comp_sel), (Some(merge), undo + 1, Some(purple)));
+    let is_purple = |rgba: &[u8], w: usize, h: usize| { let p = &rgba[(h / 2 * w + w / 2) * 4..][..3]; p[0].abs_diff(200) < 12 && p[1] < 12 && p[2].abs_diff(200) < 12 };
+    wait(&mut r, |r| r.app.timeline_mon.frame.as_ref().is_some_and(|f| is_purple(&f.rgba, f.width, f.height)));
+
+    // The clip itself once more, dropped beside the nodes: loose, and starting with the composition.
+    r.app.split_at(SEC);
+    r.app.timeline.video[0].clips.remove(0);
+    r.app.timeline_mon.playhead = SEC + SEC / 2;
+    r.app.comp_sel = None;
+    let late = ClipRef { start: SEC, ..CLIP };
+    r.step(vec![]);
+    r.step(vec![]);
+    let (from, out) = (r.find("compose-drop.mp4"), node(&mut r, "MediaOut"));
+    r.drag(from, out + vec2(60.0, 110.0));
+    let c = r.app.comp_of(late);
+    let own = c.node(id(&c, "compose-drop")).unwrap().clone();
+    assert!(c.nodes.iter().all(|n| !n.inputs.contains(&Some(own.id))));
+    let Op::Clip { shift, .. } = own.op else { unreachable!() };
+    let at = r.app.timeline.get(late).unwrap().file_range().0;
+    assert_eq!(shift, -at);
+    let program = r.app.output_program();
+    let stack = program.video.iter().find_map(|s| s.stack.clone()).expect("several files make a stack");
+    crate::mf::init_thread().unwrap();
+    let mut reels = crate::player::Reels::new(None, 640);
+    let times: Vec<i64> = stack.fetch(&mut reels, SEC / 2).unwrap().iter().map(|f| f.1).collect();
+    assert!((times[0] - at - SEC / 2).abs() < SEC / 20 && (times[2] - SEC / 2).abs() < SEC / 20, "{times:?}");
+    assert!(program.paths().any(|p| *p == photo), "a render mustn't overwrite it");
+
+    let made = std::env::temp_dir().join("danvinci-test").join("compose-drop-out.mp4");
+    let (progress, stop) = Default::default();
+    crate::export::export(&program, &made, &Default::default(), &progress, &stop).unwrap();
+    let f = crate::player::Reels::new(None, 640).present(&made, SEC + SEC / 2).unwrap().0.unwrap();
+    assert!(is_purple(&f.rgba, f.width, f.height));
+    let saved: Comp = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+    assert_eq!(saved, c);
+}
+
+/// Keys in the panels: a box selects several, dragging one moves them all as one undo step, Delete removes them, and
+/// zooming in keeps what's under the pointer.
+#[test]
+fn keys_are_moved_together() {
+    let mut r = rig("compose-keys-box", Page::Compose);
+    let fps = r.app.clip_fps(CLIP);
+    let mut c = Comp::new();
+    let blur = c.add_effect(Op::Blur { size: [10.0; 2], lock: true });
+    for (f, v) in [(10, 10.0), (20, 30.0), (50, 20.0)] {
+        c.node_mut(blur).unwrap().anim.entry("Size".into()).or_default().set(fps.time_of(f), v);
+    }
+    r.app.set_comp(CLIP, c);
+    (r.app.comp_sel, r.app.show_keys) = (Some(blur), true);
+    r.step(vec![]);
+    r.step(vec![]);
+    let keys = |r: &Rig| comp(r).node(blur).unwrap().anim["Size"].keys.iter().map(|k| (fps.frame_of(k.t), k.v)).collect::<Vec<_>>();
+    // Where a frame is in the panel: a click on an empty row goes to it.
+    let row = node(&mut r, "Size");
+    let mut at = std::collections::HashMap::new();
+    for i in 0..230 {
+        let x = row.x + 145.0 + i as f32;
+        click(&mut r, egui::pos2(x, row.y + 30.0));
+        at.entry(fps.frame_of(r.app.timeline_mon.playhead)).or_insert(x + 1.0);
+    }
+    let x = |f: i64| at[&f];
+    let undo = r.app.undo.len();
+    r.drag(egui::pos2(x(5), row.y - 8.0), egui::pos2(x(25), row.y + 8.0));
+    assert_eq!(r.app.key_sel.len(), 2, "{:?}", r.app.key_sel);
+    r.drag(egui::pos2(x(20), row.y), egui::pos2(x(30), row.y));
+    assert_eq!((keys(&r), r.app.undo.len()), (vec![(20, 10.0), (30, 30.0), (50, 20.0)], undo + 1));
+    // Not onto the third key, nor out of the clip.
+    r.drag(egui::pos2(x(30), row.y), egui::pos2(x(50), row.y));
+    assert_eq!(keys(&r)[2], (50, 20.0));
+    assert!(keys(&r)[1].0 < 50, "{:?}", keys(&r));
+    r.app.undo();
+    r.app.key_sel = vec![(blur, vec!["Size".into()], fps.time_of(20)), (blur, vec!["Size".into()], fps.time_of(30))];
+    press(&mut r, Modifiers::SHIFT, Key::L);
+    assert!(comp(&r).node(blur).unwrap().anim["Size"].keys[..2].iter().all(|k| k.interp == crate::anim::Interp::Linear));
+    r.step(vec![egui::Event::PointerMoved(egui::pos2(x(40), row.y))]);
+    for _ in 0..4 {
+        r.step(vec![egui::Event::Zoom(1.5)]);
+    }
+    let (_, a, b) = r.app.key_view.unwrap();
+    assert!(((40.0 / 60.0 - a) / (b - a) - 40.0 / 60.0).abs() < 0.03 && b - a < 0.25, "{a} {b}");
+    r.app.key_view = None;
+    r.app.key_focus = true;
+    press(&mut r, Modifiers::NONE, Key::Delete);
+    assert_eq!(keys(&r), [(50, 20.0)]);
+
+    // The Spline panel: the same keys, and their values go along. Its value labels say where a value is.
+    r.app.undo();
+    (r.app.show_keys, r.app.show_spline) = (false, true);
+    r.step(vec![]);
+    r.step(vec![]);
+    let was = keys(&r);
+    let (twenty, up) = (r.find("20.00").y, r.find("26.00").y);
+    let mut at = std::collections::HashMap::new();
+    for i in 0..300 {
+        let x = r.find("20.00").x + 30.0 + i as f32;
+        click(&mut r, egui::pos2(x, up - 3.0));
+        at.entry(fps.frame_of(r.app.timeline_mon.playhead)).or_insert(x + 1.0);
+    }
+    r.app.key_sel = [was[0].0, was[2].0].map(|f| (blur, vec!["Size".into()], fps.time_of(f))).into();
+    r.drag(egui::pos2(at[&50], twenty), egui::pos2(at[&53], up));
+    let now = keys(&r);
+    assert!(now[0].0 == was[0].0 + 3 && now[1] == was[1] && now[2].0 == 53, "{was:?} {now:?}");
+    assert!((now[2].1 - 26.0).abs() < 0.3 && (now[0].1 - 16.0).abs() < 0.3, "{now:?}");
+}
+
+/// A polygon closed in the viewer has a key there; moving a point on another frame adds one, and the panels know them.
+#[test]
+fn polygon_points_get_keys() {
+    let mut r = rig("compose-shape", Page::Compose);
+    let fps = r.app.clip_fps(CLIP);
+    let mut c = comp(&r);
+    let mask = c.add(Op::Polygon(Default::default()), [240.0, 240.0]);
+    r.app.set_comp(CLIP, c);
+    (r.app.comp_sel, r.app.show_keys) = (Some(mask), true);
+    r.app.timeline_mon.playhead = 0;
+    (0..4).for_each(|_| r.step(vec![]));
+    let img = r.picture();
+    let spot = |x: f32, y: f32| egui::pos2(img.left() + x * img.width(), img.top() + y * img.height());
+    for (x, y) in [(0.3, 0.3), (0.7, 0.3), (0.7, 0.7), (0.3, 0.3)] {
+        click(&mut r, spot(x, y));
+    }
+    let shape = |r: &Rig, f: i64| if let Op::Polygon(p) = &*comp(r).node(mask).unwrap().op_at(fps.time_of(f)) { p.clone() } else { unreachable!() };
+    assert_eq!(shape(&r, 0).keys.len(), 1);
+    r.app.timeline_mon.playhead = fps.time_of(20);
+    r.step(vec![]);
+    let undo = r.app.undo.len();
+    r.drag(spot(0.7, 0.7), spot(0.5, 0.9));
+    let (p, half) = (shape(&r, 20), shape(&r, 10));
+    assert!(p.keys.len() == 2 && (p.points[2][1] - 0.9).abs() < 0.02 && (half.points[2][1] - 0.8).abs() < 0.02, "{p:?}");
+    assert_eq!(r.app.undo.len(), undo + 1);
+    press(&mut r, Modifiers::NONE, Key::OpenBracket);
+    assert_eq!(r.app.timeline_mon.playhead, 0);
+    // Its lane in the Keyframes panel, deleted as any key.
+    r.app.key_sel = vec![(mask, vec!["Shape".into()], fps.time_of(20))];
+    r.app.key_focus = true;
+    press(&mut r, Modifiers::NONE, Key::Delete);
+    assert_eq!(shape(&r, 20).keys.len(), 1);
+    r.app.undo();
+    r.step(vec![]);
+    let hold = r.find("Hold");
+    click(&mut r, hold);
+    let p = shape(&r, 20);
+    assert!(p.keys.is_empty() && (p.points[2][1] - 0.7).abs() < 0.02, "{p:?}");
+}
+
+/// The star on an effect keeps it in the Favorites folder; a click on it doesn't apply the effect.
+#[test]
+fn starred_effects_are_in_favorites() {
+    let mut r = rig("compose-stars", Page::Edit);
+    r.app.effects.on = true;
+    r.app.effects.show("twirl");
+    (0..3).for_each(|_| r.step(vec![]));
+    // The star is in the picture's corner, over the name.
+    let name = r.find("Twirl");
+    let (undo, prefs) = (r.app.undo.len(), r.app.prefs.favorites.len());
+    let star = name + vec2(12.0 - crate::app::effects::TILE.x / 2.0, 12.0 - 9.0 - crate::app::effects::TILE.y);
+    click(&mut r, star);
+    click(&mut r, star);
+    click(&mut r, star);
+    assert_eq!((r.app.prefs.favorites.len(), r.app.undo.len()), (prefs + 1, undo));
+    let folder = r.find("Favorites");
+    click(&mut r, folder);
+    r.step(vec![]);
+    r.find("Twirl");
+    assert!(r.find_all("Cross Dissolve").is_empty());
+}
+
+/// A shape added to a selected shape goes into its mask input, where the inspector says how they combine.
+#[test]
+fn a_second_mask_joins_the_first() {
+    let mut r = rig("compose-masks", Page::Compose);
+    let mut c = comp(&r);
+    let blur = c.add_effect(Op::Blur { size: [10.0; 2], lock: true });
+    let first = super::super::compose::add_node(&mut c, Op::Rectangle(Default::default()), Some(blur), [0.0; 2]);
+    let second = super::super::compose::add_node(&mut c, Op::Ellipse(Default::default()), Some(first), [0.0; 2]);
+    assert_eq!((c.node(blur).unwrap().inputs[1], c.node(first).unwrap().inputs[0]), (Some(first), Some(second)));
+    r.app.set_comp(CLIP, c);
+    r.app.comp_sel = Some(first);
+    (0..3).for_each(|_| r.step(vec![]));
+    let undo = r.app.undo.len();
+    let subtract = r.find("Subtract");
+    click(&mut r, subtract);
+    assert_eq!((comp(&r).node(first).unwrap().combine, r.app.undo.len()), (crate::comp::Combine::Subtract, undo + 1));
+
+    // Saved and read again; a project from when shapes had no input gets one.
+    let mut p = r.app.to_project();
+    let saved = serde_json::to_string(&p).unwrap();
+    let nodes = |p: &mut crate::project::Project| std::sync::Arc::make_mut(p.timeline.video[0].clips[0].comp.as_mut().unwrap()).nodes.clone();
+    let back = &mut serde_json::from_str(&saved).unwrap();
+    assert_eq!(nodes(back), nodes(&mut p));
+    std::sync::Arc::make_mut(p.timeline.video[0].clips[0].comp.as_mut().unwrap()).nodes.iter_mut().filter(|n| n.id >= first).for_each(|n| n.inputs.clear());
+    p.normalize();
+    assert!(nodes(&mut p).iter().filter(|n| n.id >= first).all(|n| n.inputs == [None]));
+}
+
+/// Corner Pin's corners are dragged in the viewer, and each then lies where it was let go.
+#[test]
+fn corner_pin_corners_drag() {
+    let mut r = rig("compose-corners", Page::Compose);
+    let mut c = comp(&r);
+    let pin = c.add_effect(Op::Fx(crate::fx::Fx::named("Corner Pin")));
+    r.app.set_comp(CLIP, c);
+    r.app.comp_sel = Some(pin);
+    (0..4).for_each(|_| r.step(vec![]));
+    let img = r.picture();
+    let spot = |x: f32, y: f32| egui::pos2(img.left() + x * img.width(), img.top() + y * img.height());
+    let undo = r.app.undo.len();
+    r.drag(spot(0.9, 0.8), spot(0.8, 0.7));
+    r.drag(spot(0.1, 0.1), spot(0.2, 0.15));
+    let c = comp(&r);
+    let Op::Fx(f) = &c.node(pin).unwrap().op else { unreachable!() };
+    let at = crate::fx::corners(f);
+    let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 0.03;
+    assert!(near(at[0], [0.2, 0.15]) && at[1] == [0.9, 0.2] && near(at[2], [0.8, 0.7]) && at[3] == [0.1, 0.9] && r.app.undo.len() == undo + 2, "{at:?}");
+    let m = crate::fx::placement(f, 0, 16.0 / 9.0).unwrap().0;
+    let q = crate::track::apply(&m, [1.0, 1.0]).map(|v| v as f32);
+    assert!(near(q, at[2]), "{q:?}");
+}
+
+/// Edit ▸ Select All, Deselect All and Ctrl+Shift+A are for the nodes here, not for the timeline that isn't shown.
+#[test]
+fn select_all_and_none_are_for_nodes() {
+    let mut r = rig("compose-select", Page::Compose);
+    r.app.selection.clear();
+    let menu = |r: &mut Rig, item: &str| {
+        let top = r.find_all("Edit").into_iter().min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        click(r, top);
+        let at = r.find(item);
+        click(r, at);
+    };
+    menu(&mut r, "Select All");
+    assert_eq!((r.app.comp_multi.len(), r.app.selection.len()), (2, 0));
+    menu(&mut r, "Deselect All");
+    assert_eq!((r.app.comp_multi.len(), r.app.comp_sel), (0, None));
+    press(&mut r, Modifiers::COMMAND, Key::A);
+    assert_eq!(r.app.comp_multi.len(), 2);
+    press(&mut r, Modifiers::COMMAND | Modifiers::SHIFT, Key::A);
+    assert_eq!((r.app.comp_multi.len(), r.app.comp_sel), (0, None));
+}
+
+/// A middle-drag that starts on a node, or on its ports, pans like anywhere else.
+#[test]
+fn middle_drag_on_a_node_pans() {
+    let mut r = rig("compose-middle", Page::Compose);
+    let was = comp(&r);
+    for by in [vec2(0.0, 0.0), vec2(72.0, 0.0)] {
+        let (at, pan) = (node(&mut r, "MediaIn") + by, r.app.comp_pan);
+        r.drag_with(egui::PointerButton::Middle, at, at + vec2(60.0, 30.0));
+        assert!(comp(&r) == was && r.app.comp_wire.is_none() && r.app.comp_sel.is_none(), "{by:?}");
+        assert!((r.app.comp_pan - pan - vec2(60.0, 30.0)).length() < 1.0, "{:?}", r.app.comp_pan - pan);
+    }
+    // On the Color page too.
+    r.app.page = Page::Color;
+    r.step(vec![]);
+    r.step(vec![]);
+    let (tile, pan) = (r.find_all("01").into_iter().find(|p| p.x > 1000.0 && p.y < 400.0).unwrap(), r.app.color_pan);
+    let at = tile + vec2(35.0, -27.0);
+    r.drag_with(egui::PointerButton::Middle, at, at + vec2(48.0, 24.0));
+    assert!(r.app.grade_of(CLIP) == Default::default() && (r.app.color_pan - pan - vec2(48.0, 24.0)).length() < 1.0, "{:?}", r.app.color_pan - pan);
+}
+
+/// Keys picked in one clip aren't picked in its other half, which has the same nodes.
+#[test]
+fn picked_keys_stay_with_their_clip() {
+    let mut r = rig("compose-halves", Page::Compose);
+    let mut c = Comp::new();
+    let blur = c.add_effect(Op::Blur { size: [10.0; 2], lock: true });
+    let sizes = c.node_mut(blur).unwrap().anim.entry("Size".into()).or_default();
+    sizes.set(SEC / 2, 40.0);
+    sizes.set(SEC * 3 / 2, 10.0);
+    r.app.set_comp(CLIP, c);
+    r.step(vec![]);
+    r.app.split_at(SEC);
+    (r.app.comp_sel, r.app.show_keys) = (Some(blur), true);
+    r.app.timeline_mon.playhead = SEC / 2;
+    r.step(vec![]);
+    r.step(vec![]);
+    let row = r.find_all("Size").into_iter().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+    click(&mut r, row);
+    r.app.key_sel = vec![(blur, vec!["Size".into()], SEC / 2)];
+    r.app.timeline_mon.playhead = SEC * 3 / 2;
+    r.step(vec![]);
+    let half = r.app.comp_of(ClipRef { start: SEC, ..CLIP });
+    press(&mut r, Modifiers::NONE, Key::Delete);
+    assert!(r.app.comp_of(ClipRef { start: SEC, ..CLIP }) == half && r.app.key_sel.is_empty());
+}
+
+/// F2 brings the nodes back to show the name being typed.
+#[test]
+fn renaming_shows_the_nodes() {
+    let mut r = rig("compose-f2", Page::Compose);
+    r.app.comp_sel = Some(id(&comp(&r), "MediaIn"));
+    r.app.panels.comp_nodes = false;
+    r.step(vec![]);
+    press(&mut r, Modifiers::NONE, Key::F2);
+    r.step(vec![egui::Event::Text("Shot".into())]);
+    press(&mut r, Modifiers::NONE, Key::Enter);
+    r.step(vec![]);
+    assert_eq!(comp(&r).nodes[0].name, "Shot");
+}
+
+/// Delete after a click on a still doesn't take the colour node.
+#[test]
+fn delete_on_a_still_spares_the_nodes() {
+    let mut r = rig("color-still", Page::Color);
+    r.app.set_grade(CLIP, crate::grade::Grade { more: vec![Default::default()], ..Default::default() });
+    r.step(vec![]);
+    r.app.grab_still(&Default::default());
+    r.step(vec![]);
+    r.click_text("Still 1");
+    press(&mut r, Modifiers::NONE, Key::Delete);
+    assert_eq!((r.app.grade_of(CLIP).more.len(), r.app.stills.len()), (1, 1));
+    let tile = r.find_all("02").into_iter().find(|p| p.x > 1000.0 && p.y < 400.0).unwrap();
+    click(&mut r, tile + vec2(35.0, -27.0));
+    press(&mut r, Modifiers::NONE, Key::Delete);
+    assert_eq!(r.app.grade_of(CLIP).more.len(), 0);
+}
+
+/// A file used inside compositions moves: relinking reaches it there too, in every timeline, undo step and copy.
+#[test]
+fn relinking_reaches_clips_inside_compositions() {
+    let mut r = rig("compose-relink", Page::Compose);
+    let dir = std::env::temp_dir().join("danvinci-test").join("compose-relink");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("now")).unwrap();
+    let (was, now) = (dir.join("over.mp4"), dir.join("now").join("over.mp4"));
+    crate::export::tests::make_clip(&was, 1);
+    r.app.import(vec![was.clone()], Then::Pool);
+    wait(&mut r, |r| r.app.media.len() == 2);
+    let mut c = Comp::new();
+    let (media, out) = (c.nodes[0].id, c.output().unwrap());
+    let file = c.add(Op::Clip { path: was.clone(), shift: 0 }, [0.0; 2]);
+    c.merge_into(file, media, out, 0);
+    r.app.set_comp(CLIP, c);
+    r.step(vec![]);
+    (r.app.comp_sel, r.app.comp_multi) = (Some(file), vec![file]);
+    clipboard(&mut r, egui::Event::Copy);
+    r.app.set_grade(CLIP, crate::grade::Grade { saturation: 0.5, ..Default::default() });
+    r.step(vec![]);
+    r.app.duplicate_timeline(0);
+    r.app.undo(); // this one has no history: nothing happens
+    std::fs::rename(&was, &now).unwrap();
+    r.app.media[1].offline = true;
+    r.app.page = Page::Edit;
+    r.step(vec![]);
+    assert!(!r.find_all("Media Offline").is_empty() && r.app.timeline_mon.offline, "the viewer says a file of the picture is missing");
+
+    r.app.relink(&[1], dir.join("now"));
+    wait(&mut r, |r| r.app.relinking.is_empty());
+    let files = |r: &Rig| r.app.output_program().paths().filter(|p| p.ends_with("over.mp4")).cloned().collect::<Vec<_>>();
+    assert_eq!(files(&r), [now.clone()]);
+    assert!(!r.app.offline_shown());
+    r.app.switch_timeline(0);
+    assert_eq!(files(&r), [now.clone()], "in the timeline that wasn't open");
+    r.app.undo();
+    assert_eq!(files(&r), [now.clone()], "in the undo history");
+    let Op::Clip { path, .. } = &r.app.node_board.0[0].op else { unreachable!() };
+    assert_eq!(*path, now, "in copied nodes");
+}
+
+/// Stills, kept or saved to a file, show the timeline as it renders: no highlight, bypass or single node.
+#[test]
+fn stills_leave_out_viewing_aids() {
+    let mut r = rig("compose-stills", Page::Color);
+    r.app.set_grade(CLIP, crate::grade::Grade { saturation: 0.0, window: Some(crate::grade::Window::new(true)), key_gain: 0.5, ..Default::default() });
+    let frame = |r: &mut Rig| {
+        r.app.timeline_mon.frame = None;
+        r.step(vec![]);
+        wait(r, |r| r.app.timeline_mon.frame.is_some());
+    };
+    r.app.timeline_mon.playhead = SEC;
+    r.step(vec![]);
+    frame(&mut r);
+    let g = r.app.grade_of(CLIP);
+    r.app.grab_still(&g);
+    let out = std::env::temp_dir().join("danvinci-test").join("compose-still.png");
+    let save = |r: &mut Rig| {
+        let _ = std::fs::remove_file(&out);
+        let ctx = r.ctx().clone();
+        r.app.save_still(out.clone(), &ctx);
+        wait(r, |r| r.app.status.starts_with("Saved") || r.app.status.starts_with("Couldn't"));
+        std::fs::read(&out).unwrap()
+    };
+    let plain = save(&mut r);
+    let far = |a: &str, b: &str| (0..a.len() / 2).map(|i| u8::from_str_radix(&a[i * 2..i * 2 + 2], 16).unwrap().abs_diff(u8::from_str_radix(&b[i * 2..i * 2 + 2], 16).unwrap())).max().unwrap();
+    for aid in [|a: &mut crate::app::App, on| a.color_highlight = on, |a: &mut crate::app::App, on| a.grade_bypass = on] {
+        aid(&mut r.app, true);
+        frame(&mut r);
+        r.app.grab_still(&g);
+        let [first, .., last] = &r.app.stills[..] else { unreachable!() };
+        assert_eq!(first.size, last.size);
+        assert!(far(&first.picture, &last.picture) <= 3, "{} levels off", far(&first.picture, &last.picture));
+        assert!(save(&mut r) == plain, "a saved still");
+        aid(&mut r.app, false);
+    }
+    // One node in the Compose page's right viewer.
+    let mut c = Comp::new();
+    let bg = c.add(Op::Background { color: [1.0, 0.0, 0.0, 1.0] }, [0.0; 2]);
+    r.app.set_comp(CLIP, c);
+    r.app.page = Page::Compose;
+    r.app.view_node(bg, true);
+    r.step(vec![]);
+    assert!(r.app.timeline_program() != r.app.output_program() && save(&mut r) == plain);
+}
+
+/// Subtitles have no look: they're not in the clip strip, so "the clip before" is never one of them.
+#[test]
+fn subtitles_stay_out_of_the_clip_strip() {
+    let mut r = rig("compose-strip", Page::Color);
+    r.app.split_at(SEC);
+    let late = ClipRef { start: SEC, ..CLIP };
+    r.app.set_grade(CLIP, crate::grade::Grade { saturation: 0.3, ..Default::default() });
+    r.app.add_subtitle_track();
+    let track = r.app.timeline.video.len() - 1;
+    r.app.timeline_mon.playhead = SEC / 2;
+    r.app.add_caption(track);
+    r.app.timeline_mon.playhead = SEC + SEC / 2;
+    r.step(vec![]);
+    assert_eq!(r.app.look_clip(), Some(late));
+    let ctx = r.ctx().clone();
+    r.app.color_action("grade_prior1", &ctx);
+    assert_eq!(r.app.grade_of(late).saturation, 0.3, "from the picture before, not the caption");
+    assert_eq!(r.app.strip_clips().len(), 2);
+}
+
+/// The viewer, a still, the render and the project opened again all show the same picture, whatever the look.
+#[test]
+fn every_look_is_the_same_everywhere() {
+    use crate::comp::{Polygon, Shape};
+    use crate::fx::Fx;
+    use crate::grade::{Grade, Join, Mixer, Qualifier, Window};
+    let mut r = rig("compose-same", Page::Edit);
+    let keyed = |g: Grade| Grade { key_gain: 0.7, qualifier: Some(Qualifier { lum: [0.3, 0.7], softs: Some([0.1, 0.2, 0.1]), blur: 12.0, ratio: 0.4, clean: [0.2, 0.1], ..Default::default() }), ..g };
+    let red = || Grade { gain: [0.3, -0.1, -0.2, 0.0], ..Default::default() };
+    let grades = [
+        Grade { contrast: 1.5, mixer: Some(Mixer { rows: [[0.8, 0.3, 0.0], [0.0, 0.9, 0.2], [0.4, 0.0, 0.6]], ..Default::default() }), luma: [0.05, 0.1, -0.1], ..Default::default() },
+        Grade { more: vec![Grade { join: Join::Parallel, ..keyed(red()) }, Grade { join: Join::Layer(crate::comp::Blend::Screen), window: Some(Window::new(true)), key_invert: true, ..red() }, Grade { saturation: 0.6, ..red() }], ..keyed(red()) },
+    ];
+    let mut comps = vec![Comp::new(), Comp::new()];
+    let c = &mut comps[0];
+    let pin = c.add_effect(Op::Fx(Fx::named("Corner Pin")));
+    c.node_mut(pin).unwrap().shutter = SEC / 48;
+    let c = &mut comps[1];
+    let (media, out) = (c.nodes[0].id, c.output().unwrap());
+    let file = c.add(Op::Clip { path: r.app.media[0].path.clone(), shift: SEC / 2 }, [0.0; 2]);
+    let shape = [[0.2, 0.2], [0.8, 0.3], [0.5, 0.9]];
+    let keys = [(0, shape.to_vec()), (SEC, shape.map(|p| [p[0], p[1] * 0.6]).to_vec())].into();
+    let poly = c.add(Op::Polygon(Polygon { points: shape.to_vec(), keys, open: false, smooth: true, softness: 0.05, ..Default::default() }), [0.0; 2]);
+    let ring = c.add(Op::Ellipse(Shape { size: [0.5, 0.5], ..Default::default() }), [0.0; 2]);
+    let glow = c.add(Op::Invert, [0.0; 2]);
+    c.connect(poly, ring, 0);
+    c.connect(file, glow, 0);
+    c.connect(ring, glow, 1);
+    c.merge_into(glow, media, out, 0);
+    r.app.timeline_mon.playhead = SEC / 2;
+    r.app.add_subtitle_track();
+    r.app.add_caption(1);
+    let (dir, mut seen) = (std::env::temp_dir().join("danvinci-test"), Vec::<Vec<u8>>::new());
+    for (n, (g, c)) in grades.iter().flat_map(|g| comps.iter().map(move |c| (g, c))).enumerate() {
+        r.app.timeline.video[1].off = n == 1; // once without the caption
+        r.app.set_grade(CLIP, g.clone());
+        r.app.set_comp(CLIP, c.clone());
+        r.step(vec![]);
+        r.app.timeline_mon.playhead = SEC / 2;
+        let (p, fps) = (r.app.output_program(), r.app.fps());
+        let still = std::thread::spawn({ let p = p.clone(); move || crate::player::still(&p, SEC / 2, (1280, 720), fps).unwrap().rgba }).join().unwrap();
+        let far = |a: &[u8], b: &[u8]| (a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap(), a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64);
+        // The viewer gets there when its decoder does.
+        wait(&mut r, |r| r.app.timeline_mon.frame.as_ref().is_some_and(|f| f.rgba.len() == still.len() && far(&f.rgba, &still).0 <= 3));
+        let file = dir.join("compose-same-out.mp4");
+        let (progress, stop) = Default::default();
+        crate::mf::init_thread().unwrap();
+        crate::export::export(&p, &file, &Default::default(), &progress, &stop).unwrap();
+        let made = crate::player::Reels::new(None, 1280).present(&file, SEC / 2 + SEC / 1000).unwrap().0.unwrap().rgba;
+        assert!(far(&made, &still).1 < 3.0, "look {n}, render and still: {:?}", far(&made, &still));
+        assert!(seen.iter().all(|s| far(s, &still).1 > 1.0), "look {n} is a picture of its own");
+        seen.push(still);
+    }
+    let (before, ctx) = (r.app.output_program(), r.ctx().clone());
+    let id = r.app.open.clone().unwrap();
+    assert!(r.app.close_project(&ctx));
+    let packed = dir.join("compose-same.ddproj");
+    r.app.library.export(&id, &packed).unwrap();
+    let id = r.app.library.import(&packed).unwrap();
+    r.app.open_project(&id, &ctx);
+    assert!(r.app.output_program() == before, "exported, imported and opened");
+}
+
+/// The clip strip's graded pictures follow the clip's own when that changes (another poster frame, another file).
+#[test]
+fn strip_pictures_follow_their_clip() {
+    let mut r = rig("compose-poster", Page::Color);
+    r.app.set_grade(CLIP, crate::grade::Grade { saturation: 0.0, gain: [0.0, 0.0, 0.0, 0.3], ..Default::default() });
+    r.step(vec![]);
+    let ctx = r.ctx().clone();
+    let picture = |r: &mut Rig| r.app.strip_picture(&ctx, CLIP, &mut 9).unwrap().id();
+    let old = picture(&mut r);
+    assert_eq!(picture(&mut r), old, "kept while nothing changes");
+    let path = r.app.media[0].path.clone();
+    r.app.media[0].meta.poster = Some(SEC * 3 / 2);
+    r.app.probes.remove(&path);
+    r.app.request_probe(&path);
+    wait(&mut r, |r| matches!(r.app.probes.get(&path), Some(crate::app::Probe::Ok { .. })));
+    r.step(vec![]);
+    assert!(picture(&mut r) != old, "the old poster frame, graded");
+}

@@ -1,0 +1,1268 @@
+//! A clip's colour grade: offset/lift/gamma/gain wheels (colour balance plus master), contrast and pivot,
+//! saturation, hue, temperature, tint, and custom curves (master, R, G, B). Applied after the composition,
+//! in playback and in export.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::comp::{Blend, Img, Shape};
+use crate::track::{IDENTITY, Mat3, apply, invert};
+
+/// Which colours a node works on: a band each of hue, saturation and luma, with soft edges.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Qualifier {
+    /// Middle and full width of the hue band, in degrees (width 360: every hue).
+    pub hue: f32,
+    pub width: f32,
+    pub sat: [f32; 2],
+    pub lum: [f32; 2],
+    /// How gently every band ends, unless `softs` has a value for each.
+    pub soft: f32,
+    pub softs: Option<[f32; 3]>,
+    pub invert: bool,
+    /// Finishing touches: how much of the dark greys goes to black and of the light ones to white, 0..1.
+    pub clean: [f32; 2],
+    /// In pixels at 1080p.
+    pub blur: f32,
+    /// -1..1: the soft edge lies inside the selection's edge, on it (0), or outside.
+    pub ratio: f32,
+}
+
+impl Default for Qualifier {
+    fn default() -> Self {
+        Self { hue: 0.0, width: 360.0, sat: [0.0, 1.0], lum: [0.0, 1.0], soft: 0.1, softs: None, invert: false, clean: [0.0; 2], blur: 0.0, ratio: 0.0 }
+    }
+}
+
+/// Hue (degrees), saturation and luma of a colour.
+pub fn hsl([r, g, b]: [f32; 3]) -> [f32; 3] {
+    let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+    let d = hi - lo;
+    let h = match d {
+        d if d <= 0.0 => 0.0,
+        d if hi == r => ((g - b) / d).rem_euclid(6.0),
+        d if hi == g => (b - r) / d + 2.0,
+        d => (r - g) / d + 4.0,
+    };
+    [h * 60.0, if hi > 0.0 { d / hi } else { 0.0 }, 0.2126 * r + 0.7152 * g + 0.0722 * b]
+}
+
+/// Degrees from hue `from` to `h`, the short way round.
+fn turn(h: f32, from: f32) -> f32 {
+    (h - from + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// The lowest and highest, leaving out the odd stray at either end.
+fn extent(v: impl Iterator<Item = f32>) -> [f32; 2] {
+    let mut v: Vec<f32> = v.collect();
+    v.sort_by(f32::total_cmp);
+    let n = v.len().max(1) - 1;
+    let odd = n / 50;
+    [odd, n - odd].map(|i| v.get(i).copied().unwrap_or(0.0))
+}
+
+fn spread(v: impl Iterator<Item = f32>, room: f32) -> [f32; 2] {
+    let [lo, hi] = extent(v);
+    [(lo - room).max(0.0), (hi + room).min(1.0)]
+}
+
+impl Qualifier {
+    /// Bands around a picked colour, wide enough for its light and shade.
+    pub fn around(rgb: [f32; 3]) -> Self {
+        let [h, s, l] = hsl(rgb);
+        let grey = s < 0.08; // no hue to speak of
+        Self {
+            hue: h.round(),
+            width: if grey { 360.0 } else { 40.0 },
+            sat: if grey { [0.0, 0.15] } else { [(s - 0.3).max(0.05), (s + 0.3).min(1.0)] },
+            lum: [(l - 0.25).max(0.0), (l + 0.25).min(1.0)],
+            ..Self::default()
+        }
+    }
+
+    /// Bands that just hold the colours dragged over.
+    pub fn over(colours: &[[f32; 3]]) -> Self {
+        let Some(first) = colours.iter().map(|c| hsl(*c)).find(|c| c[1] >= 0.08) else {
+            return Self { lum: spread(colours.iter().map(|c| hsl(*c)[2]), 0.03), ..Self::around([0.5; 3]) };
+        };
+        // Hues from the first one, either way round the circle; greys have none.
+        let turns = colours.iter().map(|c| hsl(*c)).filter(|c| c[1] >= 0.08).map(|c| turn(c[0], first[0]) / 180.0);
+        let [lo, hi] = extent(turns).map(|v| v * 180.0);
+        Self {
+            hue: (first[0] + (lo + hi) / 2.0).rem_euclid(360.0),
+            width: (hi - lo + 8.0).min(360.0),
+            sat: spread(colours.iter().map(|c| hsl(*c)[1]), 0.03),
+            lum: spread(colours.iter().map(|c| hsl(*c)[2]), 0.03),
+            ..Self::default()
+        }
+    }
+
+    /// Hue (as half turns from the middle), saturation and luma of the band's ends.
+    fn bands(&self) -> [[f32; 2]; 3] {
+        [[-self.width / 360.0, self.width / 360.0], self.sat, self.lum]
+    }
+
+    fn set_bands(&mut self, [[a, b], sat, lum]: [[f32; 2]; 3]) {
+        self.hue = (self.hue + (a + b) * 90.0).rem_euclid(360.0);
+        self.width = ((b - a) * 180.0).clamp(0.0, 360.0);
+        (self.sat, self.lum) = (sat, lum);
+    }
+
+    /// How far colours go in each band.
+    fn extents(&self, colours: &[[f32; 3]]) -> [[f32; 2]; 3] {
+        let all = |f: &dyn Fn([f32; 3]) -> f32| extent(colours.iter().map(|c| f(hsl(*c))));
+        [all(&|c| turn(c[0], self.hue) / 180.0), all(&|c| c[1]), all(&|c| c[2])]
+    }
+
+    /// Widen the bands to take these colours in.
+    pub fn include(&mut self, colours: &[[f32; 3]]) {
+        let (mut bands, more) = (self.bands(), self.extents(colours));
+        for (b, m) in bands.iter_mut().zip(more) {
+            *b = [b[0].min(m[0]), b[1].max(m[1])];
+        }
+        self.set_bands(bands);
+    }
+
+    /// Leave these colours out, by moving the one end of a band that gives up least. False: nothing would be left.
+    pub fn exclude(&mut self, colours: &[[f32; 3]]) -> bool {
+        let (bands, less, softs) = (self.bands(), self.extents(colours), self.softness());
+        let mut best = (1.0, bands);
+        for i in 0..3 {
+            let [lo, hi] = bands[i];
+            // Past them by the soft edge, or they'd stay half in.
+            for (at, cut) in [([(less[i][1] + softs[i]).max(lo), hi]), ([lo, (less[i][0] - softs[i]).min(hi)])].map(|to| (to, (to[0] - lo + hi - to[1]) / (hi - lo).max(0.001))) {
+                if cut < best.0 {
+                    best = (cut, bands);
+                    best.1[i] = at;
+                }
+            }
+        }
+        self.set_bands(best.1);
+        best.0 < 1.0
+    }
+
+    /// Hue, saturation and luma: how gently the band ends.
+    pub fn softness(&self) -> [f32; 3] {
+        self.softs.unwrap_or([self.soft; 3])
+    }
+
+    /// Make the soft edges reach these colours, or stop short of them.
+    pub fn soften(&mut self, colours: &[[f32; 3]], more: bool) {
+        let (bands, at, mut softs) = (self.bands(), self.extents(colours), self.softness());
+        let out: [f32; 3] = std::array::from_fn(|i| (bands[i][0] - at[i][0]).max(at[i][1] - bands[i][1]).max(0.0));
+        let near: [f32; 3] = std::array::from_fn(|i| (bands[i][0] - at[i][1]).max(at[i][0] - bands[i][1]).max(0.0));
+        if more {
+            (0..3).for_each(|i| softs[i] = softs[i].max(out[i] * 1.5).min(0.5));
+        } else if let Some(i) = (0..3).filter(|&i| near[i] > 0.0).max_by(|&a, &b| near[a].total_cmp(&near[b])) {
+            softs[i] = softs[i].min(near[i]); // one band is enough to drop them
+        }
+        self.softs = Some(softs);
+    }
+
+    pub fn matte(&self, rgb: [f32; 3]) -> f32 {
+        let [h, s, l] = hsl(rgb);
+        let soft = self.softness();
+        // 1 inside the band, falling to 0 over `soft` outside it.
+        let band = |v: f32, [lo, hi]: [f32; 2], soft: f32| (1.0 - (lo - v).max(v - hi).max(0.0) / soft.max(0.001)).clamp(0.0, 1.0);
+        let k = band(turn(h, self.hue).abs() / 180.0, [0.0, self.width / 360.0], soft[0]) * band(s, self.sat, soft[1]) * band(l, self.lum, soft[2]);
+        if self.invert { 1.0 - k } else { k }
+    }
+
+    /// The matte of a whole picture with its finishing touches, by pixel. None: it has none.
+    fn finished(&self, rgba: &[u8], w: usize, h: usize) -> Option<impl Fn(usize, usize) -> f32 + Sync + use<>> {
+        if self.clean == [0.0; 2] && self.blur <= 0.0 && self.ratio == 0.0 || w == 0 || h == 0 {
+            return None;
+        }
+        let (lo, hi) = (self.clean[0], 1.0 - self.clean[1]);
+        let r = self.blur * h as f32 / 1080.0;
+        // A wide blur looks the same made on a smaller matte, and costs far less.
+        let n = (r / 6.0).ceil().clamp(1.0, 16.0) as usize;
+        let mut small = Img::new(w.div_ceil(n), h.div_ceil(n));
+        let sw = small.w;
+        crate::comp::par_rows(&mut small.px, sw, |y, row| {
+            for (x, o) in row.iter_mut().enumerate() {
+                let (mut sum, mut count) = (0.0, 0.0f32);
+                for y in y * n..(y * n + n).min(h) {
+                    for p in rgba[(y * w + x * n) * 4..(y * w + (x * n + n).min(w)) * 4].chunks_exact(4) {
+                        let k = self.matte([p[0], p[1], p[2]].map(|v| v as f32 / 255.0));
+                        sum += ((k - lo) / (hi - lo).max(0.001)).clamp(0.0, 1.0);
+                        count += 1.0;
+                    }
+                }
+                *o = [sum / count; 4];
+            }
+        });
+        let r = (r / n as f32).round() as usize;
+        let small = if r > 0 { crate::comp::blur(&small, r, r) } else { small };
+        let shift = self.ratio.clamp(-1.0, 1.0);
+        Some(move |x: usize, y: usize| {
+            let at = |v: usize, max: usize| ((v as f32 + 0.5) / n as f32 - 0.5).clamp(0.0, (max - 1) as f32);
+            let k = small.sample(at(x, small.w), at(y, small.h))[0];
+            (k * (1.0 + shift.abs()) + shift.min(0.0)).clamp(0.0, 1.0)
+        })
+    }
+}
+
+/// Where in the picture a node works: a soft-edged shape.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Window {
+    pub shape: Shape,
+    pub ellipse: bool,
+    /// Once tracked: how the picture under it moved, by source time (normalised coordinates).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub track: BTreeMap<i64, Mat3>,
+}
+
+impl Window {
+    pub fn new(ellipse: bool) -> Self {
+        Self { shape: Shape { softness: 0.1, squircle: true, ..Shape::default() }, ellipse, track: Default::default() }
+    }
+
+    /// Where the shape has moved to at `t`.
+    pub fn at(&self, t: i64) -> Mat3 {
+        crate::comp::tween(&self.track, t).unwrap_or(IDENTITY)
+    }
+
+    /// Its corners before any movement.
+    pub fn corners(&self, aspect: f32) -> [[f32; 2]; 4] {
+        let (s, (sin, cos)) = (&self.shape, (-self.shape.angle.to_radians()).sin_cos());
+        [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]].map(|[x, y]: [f32; 2]| {
+            let (u, v) = (x * s.size[0] / 2.0, y * s.size[1] / 2.0);
+            [s.center[0] + (u * cos - v * sin) / aspect, s.center[1] + u * sin + v * cos]
+        })
+    }
+}
+
+/// How a colour node goes with the ones before it. Those that aren't serial form a group with the serial node they
+/// follow: all of them work on what reaches that one.
+// shortcut: a branch is one node; chains inside branches need a real graph instead of `Grade.more`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Join {
+    #[default]
+    Serial,
+    /// What each one changes is added up.
+    Parallel,
+    /// Lies over the ones before it, where its key says so.
+    Layer(Blend),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Grade {
+    /// Each wheel: an R, G, B balance shift (zero-luma) and a master value, last.
+    pub lift: [f32; 4],
+    pub gamma: [f32; 4],
+    pub gain: [f32; 4],
+    pub offset: [f32; 4],
+    /// Lift, gamma and gain of the brightness alone: the colours keep their distance from grey.
+    pub luma: [f32; 3],
+    pub contrast: f32,
+    /// More contrast bends towards black and white instead of clipping. None, in files from before this: a
+    /// straight line there (`settle`).
+    #[serde(default = "no_s_curve")]
+    pub s_curve: Option<bool>,
+    pub pivot: f32,
+    pub saturation: f32,
+    /// Degrees.
+    pub hue: f32,
+    /// -1 (cool) .. 1 (warm).
+    pub temperature: f32,
+    /// -1 (green) .. 1 (magenta).
+    pub tint: f32,
+    /// Master, red, green, blue control points (x, y in 0..1), sorted by x. Empty: straight.
+    pub curves: [Vec<[f32; 2]>; 4],
+    /// How much of each curve applies, 0..1.
+    pub curve_mix: [f32; 4],
+    /// `HUE_CURVES`: how much a property changes (y: 0.5 leaves it) for each hue, brightness or saturation (x).
+    #[serde(default, skip_serializing_if = "no_curves")]
+    pub hue_curves: [Vec<[f32; 2]>; 5],
+    /// How much of each input channel goes into each output channel. None: every channel keeps to itself.
+    pub mixer: Option<Mixer>,
+    /// Soft clip, 0..1 each: how far the low end is cut off, how gently, and the same for the high end.
+    pub soft_clip: [f32; 4],
+    /// -1..1: darken or open up the dark parts, the bright parts, and the paler colours.
+    pub shadows: f32,
+    pub highlights: f32,
+    pub boost: f32,
+    /// Colour nodes: this grade is node 1; `more` holds nodes 2.. applied after it in order (their own
+    /// `more` stays empty). A node that is `off` is skipped. `label` is shown in the node strip.
+    #[serde(default)]
+    pub off: bool,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub more: Vec<Grade>,
+    pub join: Join,
+    /// Where the node sits in the Nodes panel (None: in a row after the previous one).
+    #[serde(default)]
+    pub pos: Option<[f32; 2]>,
+    /// A colour space transform node: applied before this node's other settings.
+    #[serde(default)]
+    pub cst: Option<crate::cst::Cst>,
+    /// Limits this node to some colours and to part of the picture (both: where they overlap).
+    #[serde(default)]
+    pub qualifier: Option<Qualifier>,
+    #[serde(default)]
+    pub window: Option<Window>,
+    /// And to a person or thing.
+    #[serde(default)]
+    pub smart: Option<crate::smart::SmartMask>,
+    /// How much of the node shows (Key Output Gain): 0 none, 1 all, above 1 the grey parts of its key too.
+    pub key_gain: f32,
+    /// The key turned round: the node works everywhere else.
+    pub key_invert: bool,
+    /// A 3D LUT (its name in `lut::dir`), applied after the node's other settings.
+    #[serde(default)]
+    pub lut: Option<String>,
+    /// Color page only, never saved: show what this node is limited to, the rest in grey.
+    #[serde(skip)]
+    pub highlight: bool,
+    /// ...as white on black instead.
+    #[serde(skip)]
+    pub highlight_matte: bool,
+}
+
+impl Default for Grade {
+    fn default() -> Self {
+        Self {
+            lift: [0.0; 4],
+            gamma: [0.0; 4],
+            gain: [0.0; 4],
+            offset: [0.0; 4],
+            luma: [0.0; 3],
+            contrast: 1.0,
+            s_curve: Some(true),
+            pivot: 0.435,
+            saturation: 1.0,
+            hue: 0.0,
+            temperature: 0.0,
+            tint: 0.0,
+            curves: Default::default(),
+            curve_mix: [1.0; 4],
+            hue_curves: Default::default(),
+            mixer: None,
+            soft_clip: [0.0; 4],
+            shadows: 0.0,
+            highlights: 0.0,
+            boost: 0.0,
+            off: false,
+            label: String::new(),
+            more: Vec::new(),
+            join: Join::Serial,
+            pos: None,
+            cst: None,
+            qualifier: None,
+            window: None,
+            smart: None,
+            key_gain: 1.0,
+            key_invert: false,
+            lut: None,
+            highlight: false,
+            highlight_matte: false,
+        }
+    }
+}
+
+/// The RGB mixer: -2..2 of each input (inner) in each output (outer).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mixer {
+    pub rows: [[f32; 3]; 3],
+    /// Greys stay as bright as they are.
+    pub preserve: bool,
+    /// Black and white, mixed by `grey` instead.
+    pub mono: bool,
+    pub grey: [f32; 3],
+}
+
+impl Default for Mixer {
+    fn default() -> Self {
+        Self { rows: IDENTITY_ROWS, preserve: true, mono: false, grey: [0.21, 0.72, 0.07] }
+    }
+}
+
+const IDENTITY_ROWS: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+impl Mixer {
+    fn matrix(&self) -> [[f32; 3]; 3] {
+        let rows = if self.mono { [self.grey; 3] } else { self.rows };
+        rows.map(|r| {
+            let sum = r.iter().sum::<f32>();
+            // A mix that adds up to nothing or less has no grey to preserve.
+            if self.preserve && sum > 0.05 { r.map(|v| v / sum) } else { r }
+        })
+    }
+}
+
+/// Take node `i` out. If its group stood behind it, the next one in there takes its place.
+fn pull(all: &mut Vec<Grade>, i: usize) -> Grade {
+    let n = all.remove(i);
+    if let Some(next) = all.get_mut(i).filter(|_| n.join == Join::Serial) {
+        next.join = Join::Serial;
+    }
+    Grade { join: Join::Serial, ..n }
+}
+
+/// The R, G, B shift (summing to no change in luma) for a wheel puck at (x right, y up) in the unit disc.
+pub fn balance(x: f32, y: f32) -> [f32; 3] {
+    let (r, b) = (1.5748 * y, 1.8556 * x);
+    [r, -(0.2126 * r + 0.0722 * b) / 0.7152, b].map(|v| v * 0.5)
+}
+
+/// Where the puck sits for a stored balance (the inverse of `balance`).
+pub fn puck(rgb: [f32; 3]) -> [f32; 2] {
+    [rgb[2] * 2.0 / 1.8556, rgb[0] * 2.0 / 1.5748]
+}
+
+fn no_s_curve() -> Option<bool> {
+    None
+}
+
+fn no_curves(c: &[Vec<[f32; 2]>; 5]) -> bool {
+    c.iter().all(|c| c.is_empty())
+}
+
+/// What each of `Grade::hue_curves` does; the first three go round the hues.
+pub const HUE_CURVES: [&str; 5] = ["Hue vs Hue", "Hue vs Sat", "Hue vs Lum", "Lum vs Sat", "Sat vs Sat"];
+
+/// Hue curve `kind` at `x`; 0.5 where it has no points. A curve over hues joins up at red.
+pub fn hue_curve(kind: usize, pts: &[[f32; 2]], x: f32) -> f32 {
+    let (Some(first), Some(last)) = (pts.first(), pts.last()) else { return 0.5 };
+    if kind > 2 {
+        return curve(pts, x);
+    }
+    let round: Vec<[f32; 2]> = [[last[0] - 1.0, last[1]]].into_iter().chain(pts.iter().copied()).chain([[first[0] + 1.0, first[1]]]).collect();
+    curve(&round, x)
+}
+
+/// The stretch of hue curve `kind` that `colours` cover. None: they're all too grey to have a hue. A stretch
+/// over red goes below 0 or above 1.
+pub fn hue_range(kind: usize, colours: &[[f32; 3]]) -> Option<[f32; 2]> {
+    let mut first = None;
+    let xs = colours.iter().map(|c| hsl(*c)).filter_map(|[h, s, l]| match kind {
+        3 => Some(l),
+        4 => Some(s),
+        _ if s < 0.08 => None,
+        // Counted from the first one, either way round the circle.
+        _ => {
+            let from = *first.get_or_insert(h);
+            Some((from + turn(h, from)) / 360.0)
+        }
+    });
+    xs.fold(None, |r, x| Some(r.map_or([x, x], |[lo, hi]: [f32; 2]| [lo.min(x), hi.max(x)])))
+}
+
+/// Put three points on hue curve `kind` round `range`, where the curve is now: the middle one is there to be dragged.
+pub fn add_hue_points(kind: usize, pts: &mut Vec<[f32; 2]>, [lo, hi]: [f32; 2]) {
+    let half = ((hi - lo) / 2.0).clamp(0.04, 0.45);
+    let mid = (lo + hi) / 2.0;
+    let mid = if kind > 2 { mid.clamp(half, 1.0 - half) } else { mid };
+    let place = |x: f32| if kind > 2 { x.clamp(0.0, 1.0) } else { x.rem_euclid(1.0) };
+    let new = [mid - half, mid, mid + half].map(place).map(|x| [x, hue_curve(kind, pts, x).clamp(0.0, 1.0)]);
+    pts.retain(|p| {
+        let d = (p[0] - mid).abs();
+        (if kind > 2 { d } else { d.min(1.0 - d) }) > half + 0.01
+    });
+    pts.extend(new);
+    pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+}
+
+/// The hue curves worked out in steps, for speed.
+struct HueCurves([Option<[f32; 257]>; 5]);
+
+impl HueCurves {
+    /// None: they change nothing.
+    fn of(g: &Grade) -> Option<Self> {
+        let lut = |k: usize| (!g.hue_curves[k].is_empty()).then(|| std::array::from_fn(|i| hue_curve(k, &g.hue_curves[k], i as f32 / 256.0).clamp(0.0, 1.0)));
+        (!no_curves(&g.hue_curves)).then(|| Self(std::array::from_fn(lut)))
+    }
+
+    /// Curve `k` at `x`, as -1..1.
+    fn at(&self, k: usize, x: f32) -> f32 {
+        self.0[k].as_ref().map_or(0.0, |l| {
+            let x = x.clamp(0.0, 1.0) * 256.0;
+            let i = (x as usize).min(255);
+            (l[i] + (l[i + 1] - l[i]) * (x - i as f32)) * 2.0 - 1.0
+        })
+    }
+
+    fn apply(&self, c: [f32; 3]) -> [f32; 3] {
+        let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let mut c = c.map(|v| v.clamp(0.0, 1.0));
+        let [h, s, l] = hsl(c);
+        let hue = h / 360.0;
+        // Up to a quarter turn each way, at the same brightness.
+        let turn = self.at(0, hue) * 90.0;
+        if turn != 0.0 && s > 0.0 {
+            let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+            let to = (h + turn).rem_euclid(360.0) / 60.0;
+            let ramp = |n: f32| lo + (hi - lo) * (2.0 - ((to + n).rem_euclid(6.0) - 3.0).abs()).clamp(0.0, 1.0);
+            c = [ramp(3.0), ramp(1.0), ramp(5.0)];
+            let d = l - luma(c);
+            c = c.map(|v| v + d);
+        }
+        let sat = (1.0 + self.at(1, hue)) * (1.0 + self.at(3, l)) * (1.0 + self.at(4, s));
+        // Greys have no hue to go by, so they keep their brightness.
+        let lum = 1.0 + self.at(2, hue) * s;
+        c.map(|v| (l + (v - l) * sat) * lum)
+    }
+}
+
+/// Monotone cubic (Fritsch–Carlson) through the points: smooth, and never overshoots.
+pub fn curve(pts: &[[f32; 2]], x: f32) -> f32 {
+    match pts.len() {
+        0 => return x,
+        1 => return pts[0][1],
+        _ => {}
+    }
+    let n = pts.len();
+    if x <= pts[0][0] {
+        return pts[0][1];
+    }
+    if x >= pts[n - 1][0] {
+        return pts[n - 1][1];
+    }
+    let d: Vec<f32> = pts.windows(2).map(|w| (w[1][1] - w[0][1]) / (w[1][0] - w[0][0]).max(1e-6)).collect();
+    let mut m: Vec<f32> = (0..n)
+        .map(|i| match i {
+            0 => d[0],
+            i if i == n - 1 => d[n - 2],
+            i if d[i - 1] * d[i] <= 0.0 => 0.0,
+            i => (d[i - 1] + d[i]) / 2.0,
+        })
+        .collect();
+    for i in 0..n - 1 {
+        if d[i] == 0.0 {
+            m[i] = 0.0;
+            m[i + 1] = 0.0;
+        } else {
+            let (a, b) = (m[i] / d[i], m[i + 1] / d[i]);
+            let s = a * a + b * b;
+            if s > 9.0 {
+                let t = 3.0 / s.sqrt();
+                m[i] = t * a * d[i];
+                m[i + 1] = t * b * d[i];
+            }
+        }
+    }
+    let i = pts.windows(2).position(|w| x < w[1][0]).unwrap_or(n - 2);
+    let (p0, p1) = (pts[i], pts[i + 1]);
+    let h = (p1[0] - p0[0]).max(1e-6);
+    let t = (x - p0[0]) / h;
+    let (t2, t3) = (t * t, t * t * t);
+    (2.0 * t3 - 3.0 * t2 + 1.0) * p0[1] + (t3 - 2.0 * t2 + t) * h * m[i] + (-2.0 * t3 + 3.0 * t2) * p1[1] + (t3 - t2) * h * m[i + 1]
+}
+
+impl Grade {
+    /// Decide what a file from an older version left open, so the grade looks as it did there.
+    pub fn settle(&mut self) {
+        for i in 0..=self.more.len() {
+            let n = self.node_mut(i);
+            n.s_curve.get_or_insert(n.contrast <= 1.0);
+        }
+    }
+
+    /// Changes nothing: every node is off or at its defaults.
+    pub fn is_identity(&self) -> bool {
+        self.own_identity() && self.more.iter().all(|n| n.own_identity())
+    }
+
+    /// This node alone changes nothing.
+    fn own_identity(&self) -> bool {
+        self.off || self.settings() == Grade::default() && matches!(self.join, Join::Serial | Join::Parallel | Join::Layer(Blend::Normal))
+    }
+
+    /// Just this node's colour settings (no name, state, place or other nodes).
+    pub fn settings(&self) -> Grade {
+        Grade { off: false, label: String::new(), more: Vec::new(), join: Join::Serial, pos: None, ..self.clone() }
+    }
+
+    /// The grade for other footage: without what was followed or cut out in the picture it was made on.
+    pub fn portable(mut self) -> Grade {
+        for i in 0..=self.more.len() {
+            let n = self.node_mut(i);
+            n.smart = None;
+            n.window.iter_mut().for_each(|w| w.track.clear());
+        }
+        self
+    }
+
+    /// Node `i` (0 is this grade itself).
+    pub fn node_mut(&mut self, i: usize) -> &mut Grade {
+        if i == 0 { self } else { &mut self.more[i - 1] }
+    }
+
+    pub fn nodes(&self) -> impl Iterator<Item = &Grade> {
+        std::iter::once(self).chain(&self.more)
+    }
+
+    /// Put node `i`'s settings back to defaults (and on), keeping its place, name and the nodes after it.
+    pub fn reset_node(&mut self, i: usize) {
+        let n = self.node_mut(i);
+        let (label, more, join, pos) = (std::mem::take(&mut n.label), std::mem::take(&mut n.more), n.join, n.pos);
+        let cst = n.cst.map(|_| crate::cst::Cst::default()); // a CST node stays one
+        *n = Grade { label, more, join, pos, cst, ..Grade::default() }; // back on, too
+    }
+
+    /// Swap the settings of nodes `a` and `b` (node 1 keeps holding the rest of the chain).
+    pub fn swap_nodes(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        // The contents swap; the tiles and their wires stay where they were, so the chain still reads in order.
+        self.edit(|all| {
+            let (pa, pb) = ((all[a].pos, all[a].join), (all[b].pos, all[b].join));
+            all.swap(a, b);
+            ((all[a].pos, all[a].join), (all[b].pos, all[b].join)) = (pa, pb);
+        });
+    }
+
+    /// Work on the nodes as one list, which mustn't end up empty.
+    fn edit(&mut self, f: impl FnOnce(&mut Vec<Grade>)) {
+        let more = std::mem::take(&mut self.more);
+        let mut all: Vec<Grade> = std::iter::once(self.clone()).chain(more).collect();
+        f(&mut all);
+        *self = all.remove(0);
+        self.more = all;
+    }
+
+    /// The nodes that share their input with node `i`, itself included.
+    pub fn group(&self, i: usize) -> std::ops::Range<usize> {
+        let serial = |k: &usize| *k == 0 || self.more[*k - 1].join == Join::Serial;
+        let count = self.more.len() + 1;
+        (0..=i).rev().find(serial).unwrap_or(0)..(i + 1..count).find(serial).unwrap_or(count)
+    }
+
+    pub fn insert_node(&mut self, at: usize, node: Grade) {
+        self.edit(|all| all.insert(at, node));
+    }
+
+    /// Take node `from` out of the chain, or out of its group, and put it back in as serial node number `to`, tile
+    /// and all.
+    pub fn move_node(&mut self, from: usize, to: usize) {
+        self.edit(|all| {
+            let n = pull(all, from);
+            all.insert(to, n);
+        });
+    }
+
+    /// Remove node `i`; the last node left is reset instead.
+    pub fn remove_node(&mut self, i: usize) {
+        if self.more.is_empty() {
+            return self.reset_node(0);
+        }
+        self.edit(|all| _ = pull(all, i));
+    }
+
+    /// The per-channel part (temperature/tint, offset, lift/gain, gamma, contrast) for input `x`.
+    fn primary(&self, c: usize, x: f32) -> f32 {
+        let wb = [1.0 + 0.3 * self.temperature, 1.0 - 0.3 * self.tint, 1.0 - 0.3 * self.temperature][c];
+        let mut v = x * wb + self.offset[3] + self.offset[c];
+        let (lift, gain) = (self.lift[3] + self.lift[c], 1.0 + self.gain[3] + self.gain[c]);
+        v = lift + v * (gain - lift);
+        v = v.max(0.0).powf(2f32.powf(-(self.gamma[3] + self.gamma[c])));
+        let k = self.contrast;
+        if k > 1.0 && self.s_curve == Some(true) {
+            // The same slope at the pivot as the straight line, flattening out towards 0 and 1.
+            let p = self.pivot.clamp(0.001, 0.999);
+            let bend = |v: f32, room: f32| room * (v.max(0.0) / room).powf(k);
+            v = if v < p { bend(v, p) } else { v.max(1.0) - bend(1.0 - v, 1.0 - p) };
+        } else {
+            v = (v - self.pivot) * k + self.pivot;
+        }
+        // Black and white stay put; the pull is strongest a third in from its own end.
+        let x = v.clamp(0.0, 1.0);
+        v + 0.9 * x * (1.0 - x) * (self.shadows * (1.0 - x) + self.highlights * x)
+    }
+
+    /// Temperature and tint that make `rgb` grey.
+    pub fn neutral_at(&mut self, rgb: [f32; 3]) {
+        let [r, g, b] = rgb.map(|v| v.max(0.004));
+        self.temperature = ((b - r) / (b + r) / 0.3).clamp(-1.0, 1.0);
+        let both = (r * (1.0 + 0.3 * self.temperature) + b * (1.0 - 0.3 * self.temperature)) / 2.0;
+        self.tint = ((1.0 - both / g) / 0.3).clamp(-1.0, 1.0);
+    }
+
+    /// The lift and gain that make `rgb` black, or (`white`) white, and leave the other end where it is. Within
+    /// the wheels' reach.
+    pub fn end_at(&mut self, rgb: [f32; 3], white: bool) {
+        // As lift and gain receive it.
+        let wb = [1.0 + 0.3 * self.temperature, 1.0 - 0.3 * self.tint, 1.0 - 0.3 * self.temperature];
+        let at: [f32; 3] = std::array::from_fn(|c| rgb[c] * wb[c] + self.offset[3] + self.offset[c]);
+        let need: [[f32; 2]; 3] = std::array::from_fn(|c| {
+            let (lift, gain) = (self.lift[3] + self.lift[c], 1.0 + self.gain[3] + self.gain[c]);
+            // The inputs that come out as 0 and 1.
+            let slope = (gain - lift).max(0.05);
+            let (black, bright) = if white { (-lift / slope, at[c]) } else { (at[c], (1.0 - lift) / slope) };
+            let slope = 1.0 / (bright - black).max(0.05);
+            [(-black * slope).clamp(-0.75, 0.75), ((1.0 - black) * slope - 1.0).clamp(-0.9, 1.5)]
+        });
+        for (i, wheel) in [&mut self.lift, &mut self.gain].into_iter().enumerate() {
+            let master = 0.2126 * need[0][i] + 0.7152 * need[1][i] + 0.0722 * need[2][i];
+            *wheel = [need[0][i] - master, need[1][i] - master, need[2][i] - master, master];
+        }
+        (self.luma[0], self.luma[2]) = (0.0, 0.0);
+    }
+
+    /// How much `luma` changes a brightness of `x`.
+    fn luma_shift(&self, x: f32) -> f32 {
+        let [lift, gamma, gain] = self.luma;
+        (lift + x * (1.0 + gain - lift)).max(0.0).powf(2f32.powf(-gamma)) - x
+    }
+
+    /// Channel `c`'s curves and the soft clip.
+    fn tone(&self, c: usize, x: f32) -> f32 {
+        let bend = |i: usize, x: f32| x + (curve(&self.curves[i], x) - x) * self.curve_mix[i];
+        let v = bend(c + 1, bend(0, x));
+        // Up to a knee nothing changes; past it values close in on the limit.
+        let squeeze = |v: f32, cut: f32, soft: f32| {
+            let (limit, w) = (1.0 - cut * 0.5, soft * 0.5);
+            let over = v - (limit - w);
+            if over <= 0.0 || cut + soft == 0.0 { v } else if w == 0.0 { limit } else { limit - w * (-over / w).exp() }
+        };
+        let [low, low_soft, high, high_soft] = self.soft_clip;
+        1.0 - squeeze(1.0 - squeeze(v, high, high_soft), low, low_soft)
+    }
+
+    /// The mixer, then hue rotation and saturation about the luma axis (the usual colour-matrix forms).
+    fn matrix(&self) -> [[f32; 3]; 3] {
+        let (r, g, b) = (0.2126f32, 0.7152f32, 0.0722f32);
+        let (c, s) = (self.hue.to_radians().cos(), self.hue.to_radians().sin());
+        let hue = [
+            [r + c * (1.0 - r) - s * r, g - c * g - s * g, b - c * b + s * (1.0 - b)],
+            [r - c * r + s * 0.143, g + c * (1.0 - g) + s * 0.140, b - c * b - s * 0.283],
+            [r - c * r - s * (1.0 - r), g - c * g + s * g, b + c * (1.0 - b) + s * b],
+        ];
+        let k = self.saturation;
+        let sat = [[r + (1.0 - r) * k, g - g * k, b - b * k], [r - r * k, g + (1.0 - g) * k, b - b * k], [r - r * k, g - g * k, b + (1.0 - b) * k]];
+        let times = |a: [[f32; 3]; 3], b: [[f32; 3]; 3]| std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|n| a[i][n] * b[n][j]).sum()));
+        let m = times(sat, hue);
+        self.mixer.as_ref().map_or(m, |x| times(m, x.matrix()))
+    }
+
+    /// Grade the RGBA bytes of a picture `w` pixels wide, shown at source time `t`, in place: every node in order.
+    pub fn apply_rgba(&self, rgba: &mut [u8], w: usize, t: i64) {
+        let all: Vec<&Grade> = self.nodes().collect();
+        for group in all.chunk_by(|_, n| n.join != Join::Serial) {
+            if let Some(n) = group.iter().find(|n| n.highlight) {
+                n.limit(&rgba.to_vec(), None, rgba, w, t);
+                return; // the nodes after it would only hide what's selected
+            }
+            let [n] = group else {
+                join(group, rgba, w, t);
+                continue;
+            };
+            if !n.own_identity() {
+                let before = n.limited().then(|| rgba.to_vec());
+                n.run(rgba);
+                if let Some(before) = before {
+                    n.limit(&before, None, rgba, w, t);
+                }
+            }
+        }
+    }
+
+    fn limited(&self) -> bool {
+        self.qualifier.is_some() || self.window.is_some() || self.smart.is_some() || self.key_gain != 1.0 || self.key_invert
+    }
+
+    /// This node on the whole picture, whatever it's limited to.
+    fn run(&self, rgba: &mut [u8]) {
+        if let Some(c) = &self.cst {
+            let t = c.prepare();
+            per_pixel(rgba, |rgb| t.apply(rgb));
+        }
+        if (Grade { cst: None, qualifier: None, window: None, smart: None, lut: None, key_gain: 1.0, key_invert: false, ..self.settings() }) != Grade::default() {
+            self.apply_own(rgba);
+        }
+        if let Some(l) = self.lut.as_deref().and_then(crate::lut::get) {
+            per_pixel(rgba, |rgb| l.apply(rgb));
+        }
+    }
+
+    /// Keep the node's result only where its qualifier, window and smart mask say so (highlighting: grey elsewhere).
+    /// `under`: what shows there, and how the result mixes with it; else `before`, which the node worked on.
+    fn limit(&self, before: &[u8], under: Option<(&[u8], Blend)>, rgba: &mut [u8], w: usize, t: i64) {
+        let h = before.len() / 4 / w.max(1);
+        let window = self.window.as_ref().map(|k| {
+            let cover = k.shape.cover(w, h, k.ellipse);
+            // A tracked window: look up where each pixel was before the picture moved.
+            let back = (!k.track.is_empty()).then(|| invert(&crate::track::norm_to_px(&k.at(t), w, h))).flatten();
+            move |x: usize, y: usize| match &back {
+                None => cover(x as f32 + 0.5, y as f32 + 0.5),
+                Some(m) => {
+                    let q = apply(m, [x as f64, y as f64]);
+                    cover(q[0] as f32 + 0.5, q[1] as f32 + 0.5)
+                }
+            }
+        });
+        let smart = self.smart.as_ref().and_then(|m| {
+            m.coverage(t, w, h, |i| (0.2126 * before[i * 4] as f32 + 0.7152 * before[i * 4 + 1] as f32 + 0.0722 * before[i * 4 + 2] as f32) / 255.0)
+        });
+        let matte = self.qualifier.as_ref().and_then(|q| q.finished(before, w, h));
+        let rows = h.div_ceil(threads()).max(1) * w.max(1) * 4;
+        std::thread::scope(|s| {
+            let (below, blend) = under.unwrap_or((before, Blend::Normal));
+            for (part, ((out, src), below)) in rgba.chunks_mut(rows).zip(before.chunks(rows)).zip(below.chunks(rows)).enumerate() {
+                let (window, smart, matte) = (&window, &smart, &matte);
+                s.spawn(move || {
+                    for (i, ((o, b), u)) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)).zip(below.chunks_exact(4)).enumerate() {
+                        let i = part * rows / 4 + i;
+                        let rgb = [b[0], b[1], b[2]].map(|v| v as f32 / 255.0);
+                        let mut k = window.as_ref().map_or(1.0, |c| c(i % w, i / w));
+                        k *= smart.as_ref().map_or(1.0, |m| m[i]);
+                        if let Some(q) = self.qualifier.as_ref().filter(|_| k > 0.0) {
+                            k *= matte.as_ref().map_or_else(|| q.matte(rgb), |m| m(i % w, i / w));
+                        }
+                        k = (if self.key_invert { 1.0 - k } else { k } * self.key_gain).clamp(0.0, 1.0);
+                        let grey = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) * 0.35 + 0.2;
+                        for c in 0..3 {
+                            let (off, on) = if self.highlight && self.highlight_matte { (0.0, 255.0) } else if self.highlight { (grey * 255.0, b[c] as f32) } else if blend == Blend::Normal { (u[c] as f32, o[c] as f32) } else { (u[c] as f32, blend.solid(u[c] as f32 / 255.0, o[c] as f32 / 255.0) * 255.0) };
+                            o[c] = (off + (on - off) * k + 0.5) as u8;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn apply_own(&self, rgba: &mut [u8]) {
+        const N: usize = 1024;
+        let prim: [[f32; 256]; 3] = std::array::from_fn(|c| std::array::from_fn(|x| self.primary(c, x as f32 / 255.0)));
+        let curves: [[u8; N + 1]; 3] = std::array::from_fn(|c| {
+            std::array::from_fn(|i| {
+                let x = i as f32 / N as f32;
+                (self.tone(c, x).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+            })
+        });
+        let (m, boost, hues) = (self.matrix(), self.boost, HueCurves::of(self));
+        let luma: Option<[f32; N + 1]> = (self.luma != [0.0; 3]).then(|| std::array::from_fn(|i| self.luma_shift(i as f32 / N as f32)));
+        let per = (rgba.len() / 4).div_ceil(threads()).max(1) * 4;
+        std::thread::scope(|s| {
+            for chunk in rgba.chunks_mut(per) {
+                let (prim, curves, m, hues, luma) = (&prim, &curves, &m, &hues, &luma);
+                s.spawn(move || {
+                    for p in chunk.chunks_exact_mut(4) {
+                        let v = [prim[0][p[0] as usize], prim[1][p[1] as usize], prim[2][p[2] as usize]];
+                        let mut o: [f32; 3] = std::array::from_fn(|c| m[c][0] * v[0] + m[c][1] * v[1] + m[c][2] * v[2]);
+                        if let Some(t) = luma {
+                            let l = 0.2126 * o[0] + 0.7152 * o[1] + 0.0722 * o[2];
+                            let d = t[(l.clamp(0.0, 1.0) * N as f32 + 0.5) as usize];
+                            o = o.map(|x| x + d);
+                        }
+                        if boost != 0.0 {
+                            let l = 0.2126 * o[0] + 0.7152 * o[1] + 0.0722 * o[2];
+                            let k = 1.0 + boost * (1.0 - (o[0].max(o[1]).max(o[2]) - o[0].min(o[1]).min(o[2]))).max(0.0);
+                            o = o.map(|x| l + (x - l) * k);
+                        }
+                        if let Some(h) = hues {
+                            o = h.apply(o);
+                        }
+                        for c in 0..3 {
+                            p[c] = curves[c][(o[c].clamp(0.0, 1.0) * N as f32 + 0.5) as usize];
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// The nodes of a group, each on the same picture, put together again.
+fn join(group: &[&Grade], rgba: &mut [u8], w: usize, t: i64) {
+    let (input, row) = (rgba.to_vec(), w.max(1) * 4);
+    // What the parallel ones change, added up before it's cut off at black and white: their order doesn't matter.
+    let mut sum: Vec<i16> = Vec::new();
+    for (i, n) in group.iter().enumerate().filter(|(i, n)| !n.off && (!n.own_identity() || *i > 0 && n.join != Join::Parallel)) {
+        let mut out = input.clone();
+        n.run(&mut out);
+        match n.join {
+            Join::Layer(blend) if i > 0 => {
+                n.limit(&input, Some((rgba, blend)), &mut out, w, t);
+                rgba.copy_from_slice(&out);
+            }
+            _ => {
+                if n.limited() {
+                    n.limit(&input, None, &mut out, w, t);
+                }
+                if group[1].join != Join::Parallel {
+                    rgba.copy_from_slice(&out);
+                    continue;
+                }
+                sum.resize(input.len(), 0);
+                crate::comp::par_chunks(&mut sum, row, |y, sum| {
+                    sum.iter_mut().zip(&out[y * row..]).zip(&input[y * row..]).for_each(|((s, o), b)| *s += *o as i16 - *b as i16);
+                });
+            }
+        }
+    }
+    if !sum.is_empty() {
+        crate::comp::par_chunks(rgba, row, |y, px| px.iter_mut().zip(&sum[y * row..]).for_each(|(o, s)| *o = (*o as i16 + s).clamp(0, 255) as u8));
+    }
+}
+
+fn threads() -> usize {
+    crate::comp::threads()
+}
+
+/// Run `f` over the colours of 8-bit pixels, split across threads.
+fn per_pixel(rgba: &mut [u8], f: impl Fn([f32; 3]) -> [f32; 3] + Sync) {
+    let per = (rgba.len() / 4).div_ceil(threads()).max(1) * 4;
+    std::thread::scope(|s| {
+        for chunk in rgba.chunks_mut(per) {
+            let f = &f;
+            s.spawn(move || {
+                for p in chunk.chunks_exact_mut(4) {
+                    let o = f([p[0], p[1], p[2]].map(|v| v as f32 / 255.0));
+                    for i in 0..3 {
+                        p[i] = (o[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graded(g: &Grade, rgb: [u8; 3]) -> [u8; 3] {
+        let mut px = [rgb[0], rgb[1], rgb[2], 255];
+        g.apply_rgba(&mut px, 1, 0);
+        [px[0], px[1], px[2]]
+    }
+
+    #[test]
+    fn grade_controls_do_what_they_say() {
+        let id = Grade::default();
+        for v in [[0, 0, 0], [12, 128, 250], [255, 255, 255]] {
+            assert_eq!(graded(&id, v), v, "default is a no-op");
+        }
+        let gain = Grade { gain: [0.0, 0.0, 0.0, 1.0], ..Grade::default() };
+        assert_eq!(graded(&gain, [50, 60, 70]), [100, 120, 140]);
+        let lift = Grade { lift: [0.0, 0.0, 0.0, 0.2], ..Grade::default() };
+        assert_eq!(graded(&lift, [0, 0, 0])[0], 51, "lift raises black");
+        assert_eq!(graded(&lift, [255, 255, 255])[0], 255, "lift keeps white");
+        let gray = Grade { saturation: 0.0, ..Grade::default() };
+        let g = graded(&gray, [200, 40, 40]);
+        assert!(g[0] == g[1] && g[1] == g[2], "{g:?}");
+        let warm = Grade { temperature: 0.5, ..Grade::default() };
+        let w = graded(&warm, [100, 100, 100]);
+        assert!(w[0] > 100 && w[2] < 100);
+        let bright = Grade { gamma: [0.0, 0.0, 0.0, 0.5], ..Grade::default() };
+        assert!(graded(&bright, [64, 64, 64])[0] > 64);
+        let hue = Grade { hue: 180.0, ..Grade::default() };
+        let h = graded(&hue, [200, 60, 60]);
+        assert!(h[0] < h[1] && h[0] < h[2], "red turns cyan: {h:?}");
+        // Gain on the brightness alone: twice as bright, the channels as far apart as they were.
+        let luma = Grade { luma: [0.0, 0.0, 1.0], ..Grade::default() };
+        assert_eq!((graded(&luma, [60, 60, 60]), graded(&luma, [0, 0, 0])), ([120; 3], [0; 3]));
+        let c = graded(&luma, [90, 60, 50]);
+        assert!((c[0] - c[1]).abs_diff(30) <= 1 && (c[1] - c[2]).abs_diff(10) <= 1 && c[1] > 115, "{c:?}");
+        // A wheel balance shifts colour but not luma.
+        let b = balance(0.3, 0.6);
+        assert!((0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2]).abs() < 1e-6);
+        let p = puck(b);
+        assert!((p[0] - 0.3).abs() < 1e-5 && (p[1] - 0.6).abs() < 1e-5);
+    }
+
+    #[test]
+    fn contrast_bends_and_old_grades_stay_straight() {
+        let g = Grade { contrast: 2.0, ..Grade::default() };
+        let ramp: Vec<u8> = (0..=255).map(|v| graded(&g, [v; 3])[0]).collect();
+        assert!((ramp[0], ramp[255]) == (0, 255) && ramp.windows(2).all(|w| w[0] <= w[1]));
+        assert!(ramp[30] > 0 && ramp[225] < 255, "nothing is cut off");
+        let mid = (0.435 * 255.0) as usize;
+        assert!((ramp[mid + 5] as i32 - ramp[mid - 5] as i32 - 20).abs() <= 1, "twice as steep at the pivot");
+        // A file from before the setting: the raised node keeps its straight line, untouched ones stay untouched.
+        let mut saved = serde_json::to_value(Grade { contrast: 1.5, more: vec![Grade::default()], ..Grade::default() }).unwrap();
+        assert!(saved.as_object_mut().unwrap().remove("s_curve").is_some() && saved["more"][0].as_object_mut().unwrap().remove("s_curve").is_some());
+        let mut old: Grade = serde_json::from_value(saved).unwrap();
+        old.settle();
+        assert_eq!((old.s_curve, &old.more[0]), (Some(false), &Grade::default()));
+        assert_eq!([20, 111, 230].map(|v| graded(&old, [v; 3])[0]), [0, 111, 255]);
+    }
+
+    #[test]
+    fn tone_controls_keep_black_white_and_order() {
+        for (shadows, highlights) in [(1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)] {
+            let g = Grade { shadows, highlights, ..Grade::default() };
+            let ramp: Vec<u8> = (0..=255).map(|v| graded(&g, [v; 3])[0]).collect();
+            assert!((ramp[0], ramp[255]) == (0, 255) && ramp.windows(2).all(|w| w[0] <= w[1]), "{shadows} {highlights}");
+            assert_eq!((ramp[60] > 60, ramp[200] > 200), (shadows > 0.0, highlights > 0.0));
+        }
+        let clip = Grade { soft_clip: [0.2, 0.0, 0.2, 0.3], ..Grade::default() };
+        let ends = [0, 255].map(|v| graded(&clip, [v; 3])[0]);
+        assert!(ends[0] == 26 && (200..=230).contains(&ends[1]), "{ends:?}");
+        let boost = |c| graded(&Grade { boost: 1.0, ..Grade::default() }, c);
+        assert_eq!(boost([90, 90, 90]), [90, 90, 90]);
+        let pale = boost([140, 120, 110]);
+        assert!(pale[0] - pale[2] > 45, "{pale:?}");
+        // Half a curve's strength bends the picture half as far.
+        let mut g = Grade { curves: [vec![[0.0, 0.0], [0.5, 0.9], [1.0, 1.0]], vec![], vec![], vec![]], ..Grade::default() };
+        let full = graded(&g, [128; 3])[0];
+        g.curve_mix[0] = 0.5;
+        assert!((graded(&g, [128; 3])[0] as i32 - (128 + full as i32) / 2).abs() <= 1);
+    }
+
+    #[test]
+    fn qualifiers_and_windows_limit_a_node() {
+        let dark = Grade { gain: [0.0, 0.0, 0.0, -1.0], ..Grade::default() }; // to black
+        let red = Grade { qualifier: Some(Qualifier::around([0.8, 0.2, 0.2])), ..dark.clone() };
+        assert_eq!(graded(&red, [204, 51, 51]), [0, 0, 0]);
+        assert_eq!(graded(&red, [210, 50, 70]), [0, 0, 0], "a nearby red, hue just below 360");
+        for other in [[51, 204, 51], [51, 51, 204], [128, 128, 128]] {
+            assert_eq!(graded(&red, other), other);
+        }
+        let mut not_red = red.clone();
+        not_red.qualifier.as_mut().unwrap().invert = true;
+        assert_eq!((graded(&not_red, [204, 51, 51]), graded(&not_red, [51, 204, 51])), ([204, 51, 51], [0, 0, 0]));
+        // A window over the middle of a 40×20 picture (more rows than threads or fewer, same result).
+        let shape = Shape { center: [0.5, 0.5], size: [0.5, 0.5], ..Shape::default() };
+        let win = Grade { window: Some(Window { shape, ellipse: false, track: Default::default() }), ..dark };
+        let mut px = vec![200u8; 40 * 20 * 4];
+        win.apply_rgba(&mut px, 40, 0);
+        let at = |x: usize, y: usize| px[(y * 40 + x) * 4];
+        assert_eq!((at(20, 10), at(16, 6), at(20, 2), at(3, 10), at(39, 19)), (0, 0, 200, 200, 200));
+        // Tracked, it goes where the picture went: here a quarter of the width to the right after a second.
+        let mut moved = win.clone();
+        moved.window.as_mut().unwrap().track = [(0, IDENTITY), (crate::timeline::SEC, [1.0, 0.0, 0.25, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])].into();
+        let mut px = vec![200u8; 40 * 20 * 4];
+        moved.apply_rgba(&mut px, 40, crate::timeline::SEC);
+        let at = |x: usize, y: usize| px[(y * 40 + x) * 4];
+        assert_eq!((at(30, 10), at(26, 6), at(16, 10), at(38, 10)), (0, 0, 200, 200));
+        // Highlight shows the selection in colour and the rest grey, and is never saved.
+        let show = Grade { highlight: true, ..red };
+        assert_eq!(graded(&show, [204, 51, 51]), [204, 51, 51]);
+        let g = graded(&show, [51, 204, 51]);
+        assert!(g[0] == g[1] && g[1] == g[2]);
+        assert!(!serde_json::to_string(&show).unwrap().contains("\"highlight\""));
+    }
+
+    #[test]
+    fn qualifiers_grow_and_shrink_by_colours() {
+        // Reds on both sides of 0 degrees, dragged over.
+        let reds = [[0.7, 0.2, 0.25], [0.8, 0.25, 0.2], [0.75, 0.3, 0.3]];
+        let mut q = Qualifier::over(&reds);
+        assert!(reds.iter().all(|c| q.matte(*c) == 1.0) && q.width < 30.0, "{q:?}");
+        let (orange, green, dark) = ([0.8, 0.5, 0.2], [0.2, 0.8, 0.2], [0.3, 0.1, 0.1]);
+        assert!([orange, green, dark].iter().all(|c| q.matte(*c) < 0.5), "{q:?}");
+        q.include(&[orange]);
+        assert!(q.matte(orange) == 1.0 && reds.iter().all(|c| q.matte(*c) > 0.99) && q.matte(green) < 0.1, "{q:?}");
+        // Taken out again it leaves the reds be.
+        assert!(q.exclude(&[orange]));
+        assert!(q.matte(orange) < 0.01 && q.matte(reds[0]) > 0.9, "{q:?}");
+        // Softer until it reaches the orange, harder until it doesn't.
+        q.soften(&[orange], true);
+        assert!(q.matte(orange) > 0.2 && q.matte(orange) < 1.0, "{q:?}");
+        q.soften(&[orange], false);
+        assert!(q.matte(orange) < 0.01, "{q:?}");
+        let mut all = Qualifier::over(&reds);
+        assert!(!all.exclude(&[[0.0; 3], [1.0; 3], [1.0, 0.0, 0.7], [0.0, 1.0, 0.0]]) && all == Qualifier::over(&reds), "nothing would be left");
+        // The key as white on black.
+        let show = Grade { qualifier: Some(Qualifier::over(&reds)), highlight: true, highlight_matte: true, ..Grade::default() };
+        let px = |c: [f32; 3]| graded(&show, c.map(|v| (v * 255.0) as u8));
+        assert_eq!((px(reds[1]), px(green)), ([255; 3], [0; 3]));
+    }
+
+    #[test]
+    fn picked_points_turn_grey_black_and_white() {
+        let mut g = Grade::default();
+        g.neutral_at([0.6, 0.5, 0.42]);
+        let o = graded(&g, [153, 128, 107]);
+        assert!(o.iter().max().unwrap() - o.iter().min().unwrap() <= 2, "{o:?}");
+        // Black, then white: neither spoils the other, nor the grey.
+        g.end_at([0.12, 0.1, 0.08], false);
+        g.end_at([0.8, 0.7, 0.55], true);
+        let (black, white) = (graded(&g, [31, 26, 20]), graded(&g, [204, 179, 140]));
+        assert!(black.iter().all(|v| *v <= 3) && white.iter().all(|v| *v >= 252), "{black:?} {white:?}");
+        // Hopeless picks stay within the wheels' reach.
+        g.end_at([1.0; 3], false);
+        g.end_at([0.0; 3], true);
+        g.neutral_at([0.0, 0.0, 1.0]);
+        assert!(g.lift.iter().chain(&g.gain).all(|v| v.is_finite() && v.abs() <= 1.6) && g.temperature == 1.0);
+    }
+
+    #[test]
+    fn the_mixer_mixes_channels() {
+        let mix = |m: Mixer, rgb| graded(&Grade { mixer: Some(m), ..Grade::default() }, rgb);
+        let near = |a: [u8; 3], b: [u8; 3]| (0..3).all(|i| a[i].abs_diff(b[i]) <= 1);
+        assert_eq!(mix(Mixer::default(), [10, 120, 240]), [10, 120, 240]);
+        // Red made of half the green too: as bright a grey as before, or brighter without that.
+        let rows = [[1.0, 0.5, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(near(mix(Mixer { rows, ..Default::default() }, [100, 100, 100]), [100; 3]));
+        assert!(near(mix(Mixer { rows, preserve: false, ..Default::default() }, [100, 100, 40]), [150, 100, 40]));
+        let mono = Mixer { mono: true, grey: [1.0, 0.0, 0.0], ..Default::default() };
+        assert!(near(mix(mono.clone(), [90, 200, 10]), [90; 3]));
+        assert!(near(mix(Mixer { grey: [0.0; 3], ..mono }, [90, 200, 10]), [0; 3]));
+    }
+
+    #[test]
+    fn parallel_nodes_add_up_and_layers_cover() {
+        let node = |gain: f32, join: Join| Grade { gain: [0.0, 0.0, 0.0, gain], join, ..Grade::default() };
+        let after = Grade { offset: [0.0, 0.0, 0.0, 0.1], ..Grade::default() };
+        let grey = |g: &Grade| graded(g, [100; 3])[0];
+        // +50 and +20 on the same 100, then a serial node after them both.
+        let mut g = Grade { more: vec![node(0.2, Join::Parallel), after.clone()], ..node(0.5, Join::Serial) };
+        assert!(grey(&g).abs_diff(170 + 26) <= 1, "{}", grey(&g));
+        // Added up before it's cut off: past white and back.
+        let up = Grade { more: vec![node(1.0, Join::Parallel), node(-0.9, Join::Parallel)], ..node(1.0, Join::Serial) };
+        assert!(grey(&up).abs_diff(210) <= 1, "{}", grey(&up));
+        // A layer hides what's before it, as far as its key lets it.
+        let set = |g: &mut Grade, join| g.more[0].join = join;
+        set(&mut g, Join::Layer(Blend::Normal));
+        assert!(grey(&g).abs_diff(120 + 26) <= 1);
+        g.more[0].key_gain = 0.5;
+        assert!(grey(&g).abs_diff(135 + 26) <= 1);
+        g.more[0].key_gain = 1.0;
+        set(&mut g, Join::Layer(Blend::Multiply));
+        assert!(grey(&g).abs_diff((150.0 * 120.0 / 255.0) as u8 + 26) <= 1);
+        g.more[0].off = true;
+        assert!(grey(&g).abs_diff(150 + 26) <= 1, "switched off it isn't there");
+        g.more[0].off = false;
+        // An untouched layer still covers; untouched parallel nodes do nothing.
+        assert_eq!(grey(&Grade { more: vec![node(0.0, Join::Layer(Blend::Normal))], ..node(0.5, Join::Serial) }), 100);
+        assert_eq!(grey(&Grade { more: vec![node(0.0, Join::Parallel)], ..node(0.5, Join::Serial) }), 150);
+        // Highlighting one shows the group's input, not what came before it in the list.
+        let mut h = g.clone();
+        h.more[0].highlight = true;
+        assert_eq!(grey(&h), 100);
+
+        // Groups, and what becomes of them when nodes go.
+        assert_eq!((g.group(0), g.group(1), g.group(2)), (0..2, 0..2, 2..3));
+        let mut gone = g.clone();
+        gone.remove_node(0);
+        assert_eq!((gone.join, gone.gain[3], gone.more.len()), (Join::Serial, 0.2, 1));
+        let mut out = g.clone();
+        out.move_node(1, 2);
+        assert_eq!((out.more[1].join, out.more[1].gain[3], out.group(0)), (Join::Serial, 0.2, 0..1));
+        g.swap_nodes(0, 1);
+        assert_eq!((g.gain[3], g.join, g.more[0].join), (0.2, Join::Serial, Join::Layer(Blend::Multiply)));
+    }
+
+    #[test]
+    fn keys_fade_a_node_and_mattes_are_cleaned_and_blurred() {
+        let dark = Grade { gain: [0.0, 0.0, 0.0, -1.0], ..Grade::default() };
+        for (key_gain, key_invert, want) in [(1.0, false, 0), (0.5, false, 100), (0.0, false, 200), (1.0, true, 200)] {
+            assert!(graded(&Grade { key_gain, key_invert, ..dark.clone() }, [200; 3])[0].abs_diff(want) <= 1, "{key_gain} {key_invert}");
+        }
+        // Half red, half blue, with one reddish speck in the blue.
+        let (w, h) = (120, 60);
+        let speck = |x: usize, y: usize| (x, y) == (100, 30);
+        let picture: Vec<u8> = (0..w * h).flat_map(|i| if i % w < 60 { [204, 51, 51, 255] } else if speck(i % w, i / w) { [230, 170, 170, 255] } else { [51, 51, 204, 255] }).collect();
+        let run = |edit: &dyn Fn(&mut Qualifier)| {
+            let mut q = Qualifier { sat: [0.5, 1.0], soft: 0.5, ..Qualifier::around([0.8, 0.2, 0.2]) };
+            edit(&mut q);
+            let mut px = picture.clone();
+            Grade { qualifier: Some(q), ..dark.clone() }.apply_rgba(&mut px, w, 0);
+            px
+        };
+        let at = |px: &[u8], x: usize, y: usize| px[(y * w + x) * 4];
+        let plain = run(&|_| {});
+        assert!(at(&plain, 100, 30) < 200 && at(&plain, 10, 10) == 0);
+        let clean = run(&|q| q.clean = [0.9, 0.0]);
+        assert_eq!((at(&clean, 100, 30), at(&clean, 10, 10)), (230, 0), "the speck is dropped, the rest stays");
+        // Blur softens the edge; the ratio puts the soft part inside or outside it.
+        let soft = |ratio: f32| run(&|q| (q.blur, q.clean, q.ratio) = (180.0, [0.9, 0.0], ratio));
+        let [inside, on, outside] = [-1.0, 0.0, 1.0].map(soft);
+        assert!((60..150).contains(&at(&on, 59, 10)) && at(&on, 2, 10) < 15, "{} {}", at(&on, 59, 10), at(&on, 2, 10));
+        assert!(at(&inside, 59, 10) > 180 && at(&outside, 59, 10) < 20, "{} {}", at(&inside, 59, 10), at(&outside, 59, 10));
+        // However many threads share the work.
+        crate::comp::set_threads(3);
+        assert!(soft(0.0) == on);
+        crate::comp::set_threads(0);
+    }
+
+    #[test]
+    fn hue_curves_change_only_what_they_point_at() {
+        let with = |kind: usize, pts: Vec<[f32; 2]>| {
+            let mut g = Grade::default();
+            g.hue_curves[kind] = pts;
+            g
+        };
+        let around = |x: f32, y: f32| vec![[x - 0.1, 0.5], [x, y], [x + 0.1, 0.5]];
+        let (red, green, blue, grey) = ([200u8, 60, 60], [60u8, 200, 60], [60u8, 60, 200], [120u8, 120, 120]);
+        let luma = |c: [u8; 3]| 0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32;
+        let spread = |c: [u8; 3]| c.iter().max().unwrap() - c.iter().min().unwrap();
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
+        // Neutral points do nothing.
+        for k in 0..5 {
+            let flat = with(k, vec![[0.2, 0.5], [0.7, 0.5]]);
+            assert!([red, green, blue, grey].iter().all(|c| near(graded(&flat, *c), *c)), "{}", HUE_CURVES[k]);
+        }
+        // Greens turned towards yellow or cyan, at the same brightness; other hues and greys stay.
+        let turned = graded(&with(0, around(1.0 / 3.0, 0.7)), green);
+        assert!(turned[2] > 80 && turned[1] > turned[2] && (luma(turned) - luma(green)).abs() < 2.0, "{turned:?}");
+        // Saturation of the greens to nothing.
+        let dull = with(1, around(1.0 / 3.0, 0.0));
+        assert!(spread(graded(&dull, green)) <= 1 && (luma(graded(&dull, green)) - luma(green)).abs() < 1.5);
+        let darker = with(2, around(1.0 / 3.0, 0.2));
+        assert!(luma(graded(&darker, green)) < luma(green) * 0.8);
+        for g in [&dull, &darker] {
+            assert!([red, blue, grey].iter().all(|c| near(graded(g, *c), *c)));
+        }
+        // Red sits at both ends: a curve with its points near 0 and 1 joins up there.
+        let reds = with(1, vec![[0.05, 0.0], [0.15, 0.5], [0.85, 0.5], [0.95, 0.0]]);
+        assert!(spread(graded(&reds, red)) <= 1 && near(graded(&reds, green), green), "{:?}", graded(&reds, red));
+        // Points for a sampled range: red at both ends of the scale, greys have no hue.
+        let range = hue_range(1, &[[0.8, 0.1, 0.2], [0.8, 0.2, 0.1], [0.5, 0.5, 0.5]]).unwrap();
+        assert!(range[0] < 1.0 && range[1] > 1.0 && range[1] - range[0] < 0.1 && hue_range(0, &[[0.5; 3]]).is_none(), "{range:?}");
+        let mut pts = vec![[0.3, 0.8], [0.6, 0.2]];
+        let was = pts.clone();
+        add_hue_points(1, &mut pts, range);
+        assert!(pts.len() == 5 && pts.windows(2).all(|p| p[1][0] - p[0][0] > 0.01) && pts[0][0] < 0.1 && pts[4][0] > 0.9, "{pts:?}");
+        assert!(pts.iter().all(|p| (p[1] - hue_curve(1, &was, p[0])).abs() < 1e-4), "they lie on the curve as it was");
+        let mut pts = vec![];
+        add_hue_points(4, &mut pts, [0.0, 0.0]);
+        assert_eq!(pts.iter().map(|p| p[1]).collect::<Vec<_>>(), [0.5; 3]);
+        assert!(pts[0][0] == 0.0 && pts[2][0] < 0.1);
+        // By brightness, and by saturation.
+        let shadows = with(3, vec![[0.0, 0.0], [0.2, 0.0], [0.4, 0.5], [1.0, 0.5]]);
+        assert!(spread(graded(&shadows, [40, 20, 20])) <= 1 && near(graded(&shadows, green), green));
+        let strong = with(4, vec![[0.0, 0.5], [0.3, 0.5], [0.5, 0.25], [1.0, 0.25]]);
+        assert!(spread(graded(&strong, red)) < 80 && near(graded(&strong, [130, 120, 120]), [130, 120, 120]));
+        // Kept with the project; old ones load without.
+        assert_eq!(serde_json::from_str::<Grade>(&serde_json::to_string(&dull).unwrap()).unwrap(), dull);
+        assert!(!serde_json::to_string(&Grade::default()).unwrap().contains("hue_curves"));
+    }
+
+    #[test]
+    fn nodes_apply_in_order_and_can_be_switched_off() {
+        let gain = Grade { gain: [0.0, 0.0, 0.0, 1.0], ..Grade::default() }; // x2
+        let lift = Grade { lift: [0.0, 0.0, 0.0, 0.2], ..Grade::default() };
+        let mut g = Grade { more: vec![lift.clone()], ..gain.clone() };
+        let a = graded(&g, [50, 50, 50])[0];
+        g.swap_nodes(0, 1);
+        let b = graded(&g, [50, 50, 50])[0];
+        assert!(a != b, "order matters: gain then lift {a}, lift then gain {b}");
+        assert_eq!((g.lift[3], g.more[0].gain[3]), (0.2, 1.0), "swapped");
+        g.more[0].off = true;
+        assert_eq!(graded(&g, [50, 50, 50]), graded(&lift, [50, 50, 50]), "an off node is skipped");
+        g.remove_node(0); // node 2 (the off gain) becomes node 1
+        assert_eq!((g.gain[3], g.off, g.more.len()), (1.0, true, 0));
+        g.remove_node(0); // the last node is reset, not removed
+        assert_eq!(g, Grade::default());
+        // Old projects (one grade, no node fields) still load.
+        let old: Grade = serde_json::from_str(r#"{"lift":[0,0,0,0],"gamma":[0,0,0,0],"gain":[0,0,0,0.5],"offset":[0,0,0,0],"contrast":1,"pivot":0.435,"saturation":1,"hue":0,"temperature":0,"tint":0,"curves":[[],[],[],[]]}"#).unwrap();
+        assert_eq!((old.gain[3], old.more.len()), (0.5, 0));
+    }
+
+    #[test]
+    fn curves_pass_through_points_without_overshoot() {
+        let pts = [[0.0, 0.0], [0.25, 0.4], [0.5, 0.5], [1.0, 1.0]];
+        for p in pts {
+            assert!((curve(&pts, p[0]) - p[1]).abs() < 1e-6);
+        }
+        let mut last = 0.0;
+        for i in 0..=100 {
+            let v = curve(&pts, i as f32 / 100.0);
+            assert!(v >= last - 1e-6 && v <= 1.0, "monotone and bounded");
+            last = v;
+        }
+        let g = Grade { curves: [pts.to_vec(), vec![], vec![], vec![]], ..Grade::default() };
+        assert_eq!(graded(&g, [64, 64, 64]), [102, 102, 102]);
+    }
+}

@@ -1,0 +1,2676 @@
+//! Node compositing. Each timeline clip can carry a `Comp`: a graph of nodes from `MediaIn` (the clip's
+//! frame) to `MediaOut`. Images are premultiplied RGBA floats. Positions are normalised (0..1 of width and
+//! height); sizes are in units of image height, so results don't depend on the working resolution.
+//! Time-varying data (tracks) is keyed by the clip's source time, so it survives moving and trimming.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::RangeInclusive;
+use std::rc::Rc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::anim::Curve;
+use crate::fx::{self, Fx, Group};
+use crate::grade::Grade;
+use crate::motion::{self, Edge};
+use crate::track::{self, Channel, IDENTITY, Mat3, Motion, apply, invert, mul, translate};
+
+// ---- images ---------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Img {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<[f32; 4]>,
+}
+
+impl Img {
+    pub fn new(w: usize, h: usize) -> Self {
+        Self { w, h, px: vec![[0.0; 4]; w * h] }
+    }
+
+    pub fn from_rgba(rgba: &[u8], w: usize, h: usize) -> Self {
+        let mut out = Self::new(w, h);
+        par_rows(&mut out.px, w, |y, row| {
+            for (o, p) in row.iter_mut().zip(rgba[y * w * 4..].chunks_exact(4)) {
+                *o = [p[0], p[1], p[2], p[3]].map(|v| v as f32 / 255.0);
+            }
+        });
+        out
+    }
+
+    /// Opaque RGBA bytes, composited over black.
+    pub fn to_rgba(&self) -> Vec<u8> {
+        let mut out = vec![[0u8; 4]; self.px.len()];
+        let per = self.px.len().div_ceil(threads()).max(1);
+        std::thread::scope(|s| {
+            for (o, i) in out.chunks_mut(per).zip(self.px.chunks(per)) {
+                s.spawn(move || {
+                    for (o, p) in o.iter_mut().zip(i) {
+                        let [r, g, b] = [p[0], p[1], p[2]].map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                        *o = [r, g, b, 255];
+                    }
+                });
+            }
+        });
+        out.into_flattened()
+    }
+
+    /// Fitted inside `w`×`h` and centred, transparent around it.
+    pub fn fit(self, w: usize, h: usize) -> Img {
+        if (self.w, self.h) == (w, h) || self.w == 0 || self.h == 0 {
+            return self;
+        }
+        let k = (w as f32 / self.w as f32).min(h as f32 / self.h as f32);
+        let (fw, fh) = ((self.w as f32 * k).round(), (self.h as f32 * k).round());
+        let (ox, oy) = (((w as f32 - fw) / 2.0).floor(), ((h as f32 - fh) / 2.0).floor());
+        // Shrinking averages several samples per pixel, so fine detail doesn't shimmer.
+        let n = (1.0 / k).ceil().clamp(1.0, 8.0) as usize;
+        let mut out = Img::new(w, h);
+        par_rows(&mut out.px, w, |y, row| {
+            for (x, p) in row.iter_mut().enumerate() {
+                let (x, y) = (x as f32 - ox, y as f32 - oy);
+                if x < 0.0 || y < 0.0 || x >= fw || y >= fh {
+                    continue;
+                }
+                let at = |v: f32, i: usize, max: usize| ((v + (i as f32 + 0.5) / n as f32) / k - 0.5).clamp(0.0, (max - 1) as f32);
+                for j in 0..n {
+                    for i in 0..n {
+                        let c = self.sample(at(x, i, self.w), at(y, j, self.h));
+                        (0..4).for_each(|m| p[m] += c[m] / (n * n) as f32);
+                    }
+                }
+            }
+        });
+        out
+    }
+
+    /// With a grade applied, transparency kept.
+    pub fn graded(self, g: &Grade, t: i64) -> Img {
+        let mut rgba = vec![0u8; self.px.len() * 4];
+        par_chunks(&mut rgba, self.w * 4, |y, row| {
+            for (o, p) in row.chunks_exact_mut(4).zip(&self.px[y * self.w..]) {
+                let a = if p[3] > 0.0 { p[3] } else { f32::INFINITY };
+                (0..3).for_each(|c| o[c] = ((p[c] / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                o[3] = 255;
+            }
+        });
+        g.apply_rgba(&mut rgba, self.w, t);
+        let mut out = self;
+        let w = out.w;
+        par_rows(&mut out.px, w, |y, row| {
+            for (p, g) in row.iter_mut().zip(rgba[y * w * 4..].chunks_exact(4)) {
+                (0..3).for_each(|c| p[c] = g[c] as f32 / 255.0 * p[3]);
+            }
+        });
+        out
+    }
+
+    /// Bilinear sample in pixel coordinates; transparent outside the image.
+    pub fn sample(&self, x: f32, y: f32) -> [f32; 4] {
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let get = |xi: f32, yi: f32| {
+            if xi < 0.0 || yi < 0.0 || xi >= self.w as f32 || yi >= self.h as f32 { [0.0; 4] } else { self.px[yi as usize * self.w + xi as usize] }
+        };
+        let (a, b, c, d) = (get(x0, y0), get(x0 + 1.0, y0), get(x0, y0 + 1.0), get(x0 + 1.0, y0 + 1.0));
+        std::array::from_fn(|i| (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy)
+    }
+
+    /// NV12 (BT.709 limited range) at `w`×`h`, over black, for the encoder.
+    /// Limited-range BT.709 NV12 of `w`×`h`, the picture fitted inside with black bars if its shape differs.
+    pub fn to_nv12(&self, w: usize, h: usize) -> Vec<u8> {
+        if (self.w, self.h) != (w, h) {
+            return self.clone().fit(w, h).to_nv12(w, h);
+        }
+        nv12(w, h, |i| [self.px[i][0], self.px[i][1], self.px[i][2]])
+    }
+}
+
+/// `to_nv12` straight from RGBA bytes.
+pub fn rgba_to_nv12(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let px = rgba.as_chunks::<4>().0;
+    nv12(w, h, |i| [px[i][0], px[i][1], px[i][2]].map(|v| v as f32 / 255.0))
+}
+
+fn nv12(w: usize, h: usize, px: impl Fn(usize) -> [f32; 3] + Sync) -> Vec<u8> {
+    let luma = |p: [f32; 3]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+    let mut out = vec![0u8; w * h * 3 / 2];
+    let (ys, uvs) = out.split_at_mut(w * h);
+    par_chunks(ys, w, |y, row| {
+        for (x, o) in row.iter_mut().enumerate() {
+            *o = (16.5 + 219.0 * luma(px(y * w + x)).clamp(0.0, 1.0)) as u8;
+        }
+    });
+    // Chroma: the mean of each 2x2 block.
+    par_chunks(uvs, w, |y, row| {
+        for (x, o) in row.chunks_exact_mut(2).enumerate() {
+            let i = 2 * y * w + 2 * x;
+            let four = [px(i), px(i + 1), px(i + w), px(i + w + 1)];
+            let m: [f32; 3] = std::array::from_fn(|c| (four[0][c] + four[1][c] + four[2][c] + four[3][c]) / 4.0);
+            let l = luma(m);
+            o[0] = (128.5 + 224.0 * ((m[2] - l) / 1.8556).clamp(-0.5, 0.5)) as u8;
+            o[1] = (128.5 + 224.0 * ((m[0] - l) / 1.5748).clamp(-0.5, 0.5)) as u8;
+        }
+    });
+    out
+}
+
+thread_local! {
+    /// How many threads this thread's picture work may use; 0: every core.
+    static SHARE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub fn cores() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+
+/// Threads to split one picture's work over. A render works on many pictures at once and gives each a share.
+pub fn threads() -> usize {
+    match SHARE.get() {
+        0 => cores(),
+        n => n,
+    }
+}
+
+pub fn set_threads(n: usize) {
+    SHARE.set(n);
+}
+
+/// Run `f(y, row)` over the image rows on all cores.
+pub fn par_rows(px: &mut [[f32; 4]], w: usize, f: impl Fn(usize, &mut [[f32; 4]]) + Sync) {
+    par_chunks(px, w, f);
+}
+
+pub fn par_chunks<T: Send>(px: &mut [T], w: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    if w == 0 || px.is_empty() {
+        return;
+    }
+    let (h, threads) = (px.len() / w, threads());
+    if threads == 1 {
+        return px.chunks_mut(w).enumerate().for_each(|(y, row)| f(y, row));
+    }
+    let per = h.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (i, chunk) in px.chunks_mut(per * w).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (j, row) in chunk.chunks_mut(w).enumerate() {
+                    f(i * per + j, row);
+                }
+            });
+        }
+    });
+}
+
+fn transpose(img: &Img) -> Img {
+    const N: usize = 16; // columns done together, so their cache lines are used up while they're loaded
+    let (w, h) = (img.w, img.h);
+    let mut out = Img::new(h, w);
+    par_chunks(&mut out.px, h * N, |b, rows| {
+        for y in 0..h {
+            for (k, row) in rows.chunks_mut(h).enumerate() {
+                row[y] = img.px[y * w + b * N + k];
+            }
+        }
+    });
+    out
+}
+
+/// Three passes of a running-sum box blur along rows (close to a Gaussian), edges clamped.
+fn blur_rows(img: &mut Img, r: usize) {
+    if r == 0 || img.w < 2 {
+        return;
+    }
+    let w = img.w;
+    par_rows(&mut img.px, w, |_, row| {
+        let mut src = row.to_vec();
+        for _ in 0..3 {
+            let at = |i: isize| src[i.clamp(0, w as isize - 1) as usize];
+            let mut sum = [0f32; 4];
+            for i in -(r as isize)..=r as isize {
+                let p = at(i);
+                (0..4).for_each(|c| sum[c] += p[c]);
+            }
+            let n = (2 * r + 1) as f32;
+            for x in 0..w {
+                row[x] = sum.map(|v| v / n);
+                let (add, sub) = (at(x as isize + r as isize + 1), at(x as isize - r as isize));
+                (0..4).for_each(|c| sum[c] += add[c] - sub[c]);
+            }
+            src.copy_from_slice(row);
+        }
+    });
+}
+
+pub fn blur(img: &Img, rx: usize, ry: usize) -> Img {
+    let mut out = img.clone();
+    blur_rows(&mut out, rx);
+    if ry > 0 {
+        let mut t = transpose(&out);
+        blur_rows(&mut t, ry);
+        out = transpose(&t);
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize)]
+pub enum Blend {
+    #[default]
+    Normal,
+    Add,
+    Multiply,
+    Screen,
+    Darken,
+    Lighten,
+    Difference,
+    Overlay,
+    SoftLight,
+    HardLight,
+    ColorDodge,
+    ColorBurn,
+    Subtract,
+}
+
+impl Blend {
+    pub const ALL: [Blend; 13] = [
+        Blend::Normal,
+        Blend::Add,
+        Blend::Subtract,
+        Blend::Multiply,
+        Blend::Screen,
+        Blend::Overlay,
+        Blend::SoftLight,
+        Blend::HardLight,
+        Blend::ColorDodge,
+        Blend::ColorBurn,
+        Blend::Darken,
+        Blend::Lighten,
+        Blend::Difference,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Blend::Normal => "Normal",
+            Blend::Add => "Add",
+            Blend::Multiply => "Multiply",
+            Blend::Screen => "Screen",
+            Blend::Darken => "Darken",
+            Blend::Lighten => "Lighten",
+            Blend::Difference => "Difference",
+            Blend::Overlay => "Overlay",
+            Blend::SoftLight => "Soft Light",
+            Blend::HardLight => "Hard Light",
+            Blend::ColorDodge => "Color Dodge",
+            Blend::ColorBurn => "Color Burn",
+            Blend::Subtract => "Subtract",
+        }
+    }
+
+    /// `f` on `b`, both solid.
+    pub fn solid(self, b: f32, f: f32) -> f32 {
+        match self {
+            Blend::Add => (b + f).min(1.0),
+            Blend::Multiply => b * f,
+            Blend::Screen => b + f - b * f,
+            Blend::Darken => b.min(f),
+            Blend::Lighten => b.max(f),
+            Blend::Difference => (b - f).abs(),
+            _ => self.colors(b, f),
+        }
+    }
+
+    /// The modes that are defined on plain colours (0..1): `f` on `b`.
+    fn colors(self, b: f32, f: f32) -> f32 {
+        let hard = |b: f32, f: f32| if f <= 0.5 { 2.0 * b * f } else { 1.0 - 2.0 * (1.0 - b) * (1.0 - f) };
+        match self {
+            Blend::Overlay => hard(f, b),
+            Blend::HardLight => hard(b, f),
+            Blend::SoftLight if f <= 0.5 => b - (1.0 - 2.0 * f) * b * (1.0 - b),
+            Blend::SoftLight => {
+                let d = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() };
+                b + (2.0 * f - 1.0) * (d - b)
+            }
+            Blend::ColorDodge if b <= 0.0 => 0.0,
+            Blend::ColorDodge if f >= 1.0 => 1.0,
+            Blend::ColorDodge => (b / (1.0 - f)).min(1.0),
+            Blend::ColorBurn if b >= 1.0 => 1.0,
+            Blend::ColorBurn if f <= 0.0 => 0.0,
+            Blend::ColorBurn => 1.0 - ((1.0 - b) / f).min(1.0),
+            Blend::Subtract => (b - f).max(0.0),
+            _ => f,
+        }
+    }
+}
+
+/// `fg` over `bg` with a blend mode (premultiplied formulas), scaled by `amount` and the mask's alpha.
+pub fn merge(bg: Img, fg: &Img, mode: Blend, amount: f32, mask: Option<&Img>) -> Img {
+    let mut out = bg;
+    let w = out.w;
+    par_rows(&mut out.px, w, |y, row| {
+        for (x, o) in row.iter_mut().enumerate() {
+            let (b, f) = (*o, fg.px[y * w + x]);
+            if f == [0.0; 4] {
+                continue; // nothing there: every mode leaves the background
+            }
+            let k = amount * mask.map_or(1.0, |m| m.px[y * w + x][3]);
+            if k <= 0.0 {
+                continue;
+            }
+            let (ba, fa) = (b[3], f[3]);
+            let mut d = [0f32; 4];
+            for c in 0..3 {
+                let (bc, fc) = (b[c], f[c]);
+                d[c] = match mode {
+                    Blend::Normal => fc + bc * (1.0 - fa),
+                    Blend::Add => bc + fc,
+                    Blend::Multiply => bc * fc + fc * (1.0 - ba) + bc * (1.0 - fa),
+                    Blend::Screen => bc + fc - bc * fc,
+                    Blend::Darken => (fc + bc * (1.0 - fa)).min(bc + fc * (1.0 - ba)),
+                    Blend::Lighten => (fc + bc * (1.0 - fa)).max(bc + fc * (1.0 - ba)),
+                    Blend::Difference => bc + fc - 2.0 * (fc * ba).min(bc * fa),
+                    _ => {
+                        let plain = |c: f32, a: f32| if a > 0.0 { (c / a).clamp(0.0, 1.0) } else { 0.0 };
+                        fc * (1.0 - ba) + bc * (1.0 - fa) + ba * fa * mode.colors(plain(bc, ba), plain(fc, fa))
+                    }
+                };
+            }
+            d[3] = fa + ba - fa * ba;
+            *o = std::array::from_fn(|c| b[c] + k * (d[c] - b[c]));
+        }
+    });
+    out
+}
+
+/// `processed` where the mask is opaque, `orig` where it's clear.
+fn masked(orig: &Img, processed: Img, mask: Option<&Img>) -> Img {
+    let Some(m) = mask else { return processed };
+    let mut out = processed;
+    let w = out.w;
+    par_rows(&mut out.px, w, |y, row| {
+        for (x, p) in row.iter_mut().enumerate() {
+            let (k, o) = (m.px[y * w + x][3], &orig.px[y * w + x]);
+            *p = std::array::from_fn(|c| o[c] + k * (p[c] - o[c]));
+        }
+    });
+    out
+}
+
+/// `f`'s work on `src`, kept to the mask if there is one (only then is the original still needed).
+fn filtered(src: Img, mask: Option<Rc<Img>>, f: impl FnOnce(Img) -> Img) -> Img {
+    match mask {
+        None => f(src),
+        Some(m) => {
+            let out = f(src.clone());
+            masked(&src, out, Some(&m))
+        }
+    }
+}
+
+// ---- nodes ----------------------------------------------------------------------------------
+
+/// Outline of a rectangle (half-size `hw` x `hh`, centred on 0,0) with corners of radius `r` following
+/// |x|^n + |y|^n = r^n: n = 2 gives circular corners, n = 4 squircle corners. Clockwise from the top
+/// right, `steps` points per corner.
+pub fn rounded_outline(hw: f32, hh: f32, r: f32, n: f32, steps: usize) -> Vec<[f32; 2]> {
+    let (hw, hh) = (hw.max(0.0), hh.max(0.0)); // a clip thinner than its border has less than no width
+    let r = r.clamp(0.0, hw.min(hh));
+    let mut out = Vec::with_capacity(4 * (steps + 1));
+    // Corner centres, with the quarter each corner turns through (starting angle in quarter turns).
+    for (k, (sx, sy)) in [(1.0f32, -1.0f32), (1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0)].into_iter().enumerate() {
+        let c = [sx * (hw - r), sy * (hh - r)];
+        for i in 0..=steps {
+            let a = (k as f32 - 1.0 + i as f32 / steps as f32) * std::f32::consts::FRAC_PI_2;
+            let (cos, sin) = (a.cos(), a.sin());
+            // Superellipse point: sign(cos)|cos|^(2/n), sign(sin)|sin|^(2/n).
+            let e = 2.0 / n;
+            let q = [c[0] + r * cos.signum() * cos.abs().powf(e), c[1] + r * sin.signum() * sin.abs().powf(e)];
+            // Where a corner fills the whole side (a pill), its end and the next corner's start meet only up to
+            // rounding: such a tiny edge points any way, and anti-aliasing turns it into a long spike.
+            if out.last().is_none_or(|l: &[f32; 2]| (l[0] - q[0]).hypot(l[1] - q[1]) > 0.01) {
+                out.push(q);
+            }
+        }
+    }
+    while out.len() > 1 && (out[0][0] - out[out.len() - 1][0]).hypot(out[0][1] - out[out.len() - 1][1]) <= 0.01 {
+        out.pop();
+    }
+    out
+}
+
+/// A part of the clip's Inspector settings, for its reset buttons.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FxPart {
+    Transform,
+    Crop,
+    Opacity,
+}
+
+/// The Edit page inspector's picture settings for a clip: crop (fractions cut from left, right, top,
+/// bottom), then transform, then opacity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipFx {
+    pub xform: Xform,
+    pub crop: [f32; 4],
+    pub opacity: f32,
+}
+
+impl Default for ClipFx {
+    fn default() -> Self {
+        Self { xform: Xform::default(), crop: [0.0; 4], opacity: 1.0 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Xform {
+    pub center: [f32; 2],
+    pub size: f32,
+    pub angle: f32,
+    pub flip_h: bool,
+    pub flip_v: bool,
+}
+
+impl Default for Xform {
+    fn default() -> Self {
+        Self { center: [0.5, 0.5], size: 1.0, angle: 0.0, flip_h: false, flip_v: false }
+    }
+}
+
+impl Xform {
+    /// Scale, rotate (degrees, counter-clockwise) and flip about the image centre, then move it to `center`.
+    pub fn matrix(&self, w: usize, h: usize) -> Mat3 {
+        let (w, h) = (w as f64, h as f64);
+        let a = -(self.angle as f64).to_radians(); // y points down, so negate for counter-clockwise
+        let (sx, sy) = (self.size as f64 * if self.flip_h { -1.0 } else { 1.0 }, self.size as f64 * if self.flip_v { -1.0 } else { 1.0 });
+        let r = [a.cos() * sx, -a.sin() * sy, 0., a.sin() * sx, a.cos() * sy, 0., 0., 0., 1.];
+        let m = mul(&translate(self.center[0] as f64 * w, self.center[1] as f64 * h), &mul(&r, &translate(-w / 2.0, -h / 2.0)));
+        let c = [w, 0., 0., 0., h, 0., 0., 0., 1.];
+        mul(&invert(&c).unwrap(), &mul(&m, &c))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Shape {
+    pub center: [f32; 2],
+    /// Width and height in units of image height.
+    pub size: [f32; 2],
+    pub corner: f32,
+    pub softness: f32,
+    pub angle: f32,
+    pub invert: bool,
+    /// Rectangle corners as squircles (|x|^4 + |y|^4) instead of circular arcs.
+    #[serde(default)]
+    pub squircle: bool,
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Self { center: [0.5, 0.5], size: [0.5, 0.5], corner: 0.0, softness: 0.0, angle: 0.0, invert: false, squircle: false }
+    }
+}
+
+impl Shape {
+    /// How much of pixel (x, y) of a `w`×`h` picture the shape covers, 0..1.
+    pub fn coverage(&self, w: usize, h: usize, ellipse: bool) -> impl Fn(usize, usize) -> f32 + Sync + '_ {
+        let cover = self.cover(w, h, ellipse);
+        move |x, y| cover(x as f32 + 0.5, y as f32 + 0.5)
+    }
+
+    /// The same at any spot, in pixels.
+    pub fn cover(&self, w: usize, h: usize, ellipse: bool) -> impl Fn(f32, f32) -> f32 + Sync + '_ {
+        let (hf, a) = (h as f32, self.angle.to_radians());
+        let (sin, cos) = a.sin_cos();
+        let half = [self.size[0] / 2.0, self.size[1] / 2.0];
+        let soft = self.softness.max(1.0 / hf);
+        move |x, y| {
+            let d = [(x - self.center[0] * w as f32) / hf, (y - self.center[1] * hf) / hf];
+            let q = [d[0] * cos - d[1] * sin, d[0] * sin + d[1] * cos];
+            let dist = if ellipse {
+                let k = ((q[0] / half[0].max(1e-6)).powi(2) + (q[1] / half[1].max(1e-6)).powi(2)).sqrt();
+                (k - 1.0) * half[0].min(half[1])
+            } else {
+                let r = self.corner.min(half[0]).min(half[1]).max(0.0);
+                let e = [q[0].abs() - half[0] + r, q[1].abs() - half[1] + r];
+                let (ex, ey) = (e[0].max(0.0), e[1].max(0.0));
+                // Distance to the corner: the 2-norm for a circular corner, the 4-norm for a squircle.
+                let corner = if self.squircle { (ex.powi(4) + ey.powi(4)).sqrt().sqrt() } else { ex.hypot(ey) };
+                corner + e[0].max(e[1]).min(0.0) - r
+            };
+            let c = (0.5 - dist / soft).clamp(0.0, 1.0);
+            if self.invert { 1.0 - c } else { c }
+        }
+    }
+
+    /// White, with the shape's coverage as alpha.
+    fn render(&self, w: usize, h: usize, ellipse: bool) -> Img {
+        let mut out = Img::new(w, h);
+        let cover = self.coverage(w, h, ellipse);
+        par_rows(&mut out.px, w, |y, row| row.iter_mut().enumerate().for_each(|(x, p)| *p = [cover(x, y); 4]));
+        out
+    }
+}
+
+/// A mask with a corner wherever it's clicked.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Polygon {
+    /// Corners in order, 0..1 of the picture, before `xform`.
+    pub points: Vec<[f32; 2]>,
+    /// The points at some moments, moving in straight lines between them; each has as many as `points`, which only
+    /// counts while this is empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<i64, Vec<[f32; 2]>>,
+    /// Still being drawn: it hides nothing yet.
+    pub open: bool,
+    /// Curves through the points instead of straight lines.
+    pub smooth: bool,
+    pub xform: Xform,
+    pub softness: f32,
+    pub invert: bool,
+}
+
+impl Default for Polygon {
+    fn default() -> Self {
+        Self { points: Vec::new(), keys: BTreeMap::new(), open: true, smooth: false, xform: Xform::default(), softness: 0.0, invert: false }
+    }
+}
+
+impl Polygon {
+    /// The points at `t`.
+    pub fn shape_at(&self, t: i64) -> Vec<[f32; 2]> {
+        match (self.keys.range(..=t).next_back(), self.keys.range(t..).next()) {
+            (Some((a, from)), Some((b, to))) if a < b => {
+                let k = (t - a) as f32 / (b - a) as f32;
+                from.iter().zip(to).map(|(p, q)| lerp(*p, *q, k)).collect()
+            }
+            (Some((_, s)), _) | (_, Some((_, s))) => s.clone(),
+            _ => self.points.clone(),
+        }
+    }
+
+    /// Every shape it has.
+    fn shapes(&mut self) -> impl Iterator<Item = &mut Vec<[f32; 2]>> {
+        std::iter::once(&mut self.points).chain(self.keys.values_mut())
+    }
+
+    /// Put point `i` at `to`: at `t`, once the shape has keys.
+    pub fn move_point(&mut self, i: usize, to: [f32; 2], t: i64) {
+        let mut now = self.shape_at(t);
+        let Some(p) = now.get_mut(i) else { return };
+        *p = to;
+        if !self.keys.is_empty() {
+            self.keys.insert(t, now.clone());
+        }
+        self.points = now; // what builds without shape keys show
+    }
+
+    /// A new point `k` of the way from point `i` to the next one, in every shape.
+    pub fn add_point(&mut self, i: usize, k: f32) {
+        for s in self.shapes().filter(|s| i < s.len()) {
+            s.insert(i + 1, lerp(s[i], s[(i + 1) % s.len()], k));
+        }
+    }
+
+    pub fn remove_point(&mut self, i: usize) {
+        self.shapes().filter(|s| i < s.len()).for_each(|s| _ = s.remove(i));
+    }
+
+    /// Its outline where it is now, in normalised coordinates.
+    pub fn outline(&self, w: usize, h: usize) -> Vec<[f32; 2]> {
+        let (n, m) = (self.points.len(), self.xform.matrix(w, h));
+        let place = |p: [f32; 2]| apply(&m, p.map(f64::from)).map(|v| v as f32);
+        if !self.smooth || n < 3 {
+            return self.points.iter().map(|p| place(*p)).collect();
+        }
+        let p = |i: usize| self.points[i % n];
+        (0..n)
+            .flat_map(|i| (0..12).map(move |k| (i, k as f32 / 12.0)))
+            .map(|(i, t)| {
+                // Catmull-Rom: through every point, heading from the one before to the one after.
+                let (a, b, c, d) = (p(i + n - 1), p(i), p(i + 1), p(i + 2));
+                place(std::array::from_fn(|j| 0.5 * (2.0 * b[j] + (c[j] - a[j]) * t + (2.0 * a[j] - 5.0 * b[j] + 4.0 * c[j] - d[j]) * t * t + (3.0 * b[j] - a[j] - 3.0 * c[j] + d[j]) * t * t * t)))
+            })
+            .collect()
+    }
+}
+
+fn lerp(a: [f32; 2], b: [f32; 2], k: f32) -> [f32; 2] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * k)
+}
+
+/// How much of each pixel lies inside the outlines (normalised), as the mean over them.
+fn fill(outlines: &[Vec<[f32; 2]>], w: usize, h: usize) -> Img {
+    const ROWS: usize = 4;
+    let mut out = Img::new(w, h);
+    let k = 1.0 / (ROWS * outlines.len().max(1)) as f32;
+    par_rows(&mut out.px, w, |y, row| {
+        let mut cross = Vec::new();
+        for (o, s) in outlines.iter().flat_map(|o| (0..ROWS).map(move |s| (o, s))) {
+            let at = y as f32 + (s as f32 + 0.5) / ROWS as f32;
+            cross.clear();
+            for i in 0..o.len() {
+                let (a, b) = (o[i], o[(i + 1) % o.len()]);
+                let (ay, by) = (a[1] * h as f32, b[1] * h as f32);
+                if (ay <= at) != (by <= at) {
+                    cross.push((a[0] + (b[0] - a[0]) * (at - ay) / (by - ay)) * w as f32);
+                }
+            }
+            cross.sort_by(f32::total_cmp);
+            for c in cross.chunks_exact(2) {
+                let (x0, x1) = (c[0].clamp(0.0, w as f32), c[1].clamp(0.0, w as f32));
+                for x in x0 as usize..(x1.ceil() as usize).min(w) {
+                    let part = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).max(0.0);
+                    row[x].iter_mut().for_each(|v| *v += part * k);
+                }
+            }
+        }
+    });
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Adapt {
+    /// Always match the pattern from where tracking started.
+    None,
+    /// Re-take the pattern every frame (follows gradual changes, may drift).
+    EveryFrame,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum PointOp {
+    None,
+    Stabilize,
+    MatchMove,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PointTrack {
+    pub center: [f32; 2],
+    /// Half-size of the pattern and of the search area, in units of image height.
+    pub pattern: [f32; 2],
+    pub search: [f32; 2],
+    pub channel: Channel,
+    pub adapt: Adapt,
+    pub operation: PointOp,
+    /// Source time whose position counts as "home" for stabilise and match move.
+    pub reference: Option<i64>,
+    pub path: BTreeMap<i64, [f32; 2]>,
+}
+
+impl Default for PointTrack {
+    fn default() -> Self {
+        Self {
+            center: [0.5, 0.5],
+            pattern: [0.03, 0.03],
+            search: [0.06, 0.06],
+            channel: Channel::Luma,
+            adapt: Adapt::None,
+            operation: PointOp::None,
+            reference: None,
+            path: BTreeMap::new(),
+        }
+    }
+}
+
+impl PointTrack {
+    pub fn pos(&self, t: i64) -> [f32; 2] {
+        at(&self.path, t).unwrap_or(self.center)
+    }
+
+    pub fn home(&self) -> [f32; 2] {
+        self.reference.and_then(|r| self.path.get(&r).copied()).unwrap_or(self.center)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum PlanarOp {
+    Track,
+    Steady,
+    CornerPin,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Planar {
+    /// The tracked area's corners in the reference frame.
+    pub polygon: [[f32; 2]; 4],
+    pub reference: Option<i64>,
+    pub motion: Motion,
+    pub channel: Channel,
+    pub operation: PlanarOp,
+    pub max_features: u32,
+    /// Minimum feature spacing, in pixels of the tracking image.
+    pub min_distance: f32,
+    /// Corner strength, relative to the strongest corner (0..1).
+    pub quality: f32,
+    /// How far (pixels) a feature may stray from the fitted motion and still count.
+    pub precision: f32,
+    /// Reference frame → this frame, in normalised coordinates.
+    pub track: BTreeMap<i64, Mat3>,
+}
+
+impl Default for Planar {
+    fn default() -> Self {
+        Self {
+            polygon: [[0.35, 0.35], [0.65, 0.35], [0.65, 0.65], [0.35, 0.65]],
+            reference: None,
+            motion: Motion::Perspective,
+            channel: Channel::Luma,
+            operation: PlanarOp::Track,
+            max_features: 200,
+            min_distance: 8.0,
+            quality: 0.02,
+            precision: 1.5,
+            track: BTreeMap::new(),
+        }
+    }
+}
+
+impl Planar {
+    pub fn h(&self, t: i64) -> Mat3 {
+        at(&self.track, t).unwrap_or(IDENTITY)
+    }
+
+    /// The polygon where it is at time `t`.
+    pub fn quad(&self, t: i64) -> [[f32; 2]; 4] {
+        let h = self.h(t);
+        self.polygon.map(|p| apply(&h, [p[0] as f64, p[1] as f64]).map(|v| v as f32))
+    }
+}
+
+/// The value at `t`, or the last one before it, or failing that the first one.
+pub fn at<T: Copy>(map: &BTreeMap<i64, T>, t: i64) -> Option<T> {
+    map.range(..=t).next_back().or_else(|| map.iter().next()).map(|(_, v)| *v)
+}
+
+/// The value at `t`, in between those of the two nearest frames (`at` steps from frame to frame).
+pub fn tween<const N: usize, T: Copy + Into<f64>>(map: &BTreeMap<i64, [T; N]>, t: i64) -> Option<[f64; N]> {
+    let a = map.range(..=t).next_back();
+    let b = map.range(t..).next();
+    let ((ta, a), (tb, b)) = (a.or(b)?, b.or(a)?);
+    let k = if tb > ta { (t - ta) as f64 / (tb - ta) as f64 } else { 0.0 };
+    Some(std::array::from_fn(|i| a[i].into() + (b[i].into() - a[i].into()) * k))
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Op {
+    MediaIn,
+    MediaOut,
+    /// Another file's picture, running along with the clip: at the clip's time `t` it's at `t + shift`.
+    Clip { path: std::path::PathBuf, shift: i64 },
+    Background { color: [f32; 4] },
+    Merge { mode: Blend, blend: f32, xform: Xform },
+    Transform(Xform),
+    Blur { size: [f32; 2], lock: bool },
+    ColorCorrect { lift: f32, gamma: f32, gain: f32, contrast: f32, saturation: f32 },
+    Rectangle(Shape),
+    Ellipse(Shape),
+    Polygon(Polygon),
+    Tracker(PointTrack),
+    PlanarTracker(Planar),
+    PlanarTransform { tracker: Option<u32>, invert: bool },
+    /// The clip's Edit page inspector settings (one per clip, just before Media Out).
+    Inspector(ClipFx),
+    /// A clip's fades ([src_in, in, src_out, out], see `timeline::fade_gain`). Added only for playback
+    /// and renders (`Comp::with_fade`), never stored in a project.
+    Fade([i64; 4]),
+    /// Colour negative (alpha kept).
+    Invert,
+    /// Unsharp mask: adds back the difference from a blur of `size` (1080p pixels).
+    Sharpen { amount: f32, size: f32 },
+    /// Bright parts above `threshold`, blurred by `size` and added back `gain` times.
+    Glow { size: f32, threshold: f32, gain: f32 },
+    /// From `start` to `end` colour, along `angle` (degrees) or outwards from the centre.
+    Gradient { start: [f32; 4], end: [f32; 4], radial: bool, angle: f32 },
+    /// Cuts out colours near `key`: alpha ramps from `tolerance` to `tolerance + softness` of RGB distance;
+    /// `spill` pulls the key colour out of what's left.
+    ChromaKey { key: [f32; 3], tolerance: f32, softness: f32, spill: f32 },
+    /// Keeps the brighter parts: alpha ramps from luma `low` to `high` (or the reverse).
+    LumaKey { low: f32, high: f32, invert: bool },
+    /// Darkens toward the corners from `size` (0 centre .. 1 corner) over `softness`.
+    Vignette { amount: f32, size: f32, softness: f32 },
+    /// Random per-frame noise in cells of `size` pixels.
+    Grain { amount: f32, size: f32 },
+    /// Mix of Background toward Foreground.
+    Dissolve { mix: f32 },
+    /// Converts between colour spaces (camera log ↔ working space ↔ display).
+    ColorSpace(crate::cst::Cst),
+    /// Any filter or generator of the effects library.
+    Fx(Fx),
+    Text(crate::text::Text),
+    /// Cuts a person or thing out of its input.
+    Smart(crate::smart::SmartMask),
+}
+
+pub fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn luma(p: [f32; 4]) -> f32 {
+    0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
+}
+
+/// Even, repeatable noise in -1..1 for a cell and frame.
+pub fn noise(x: u32, y: u32, seed: u32) -> f32 {
+    let mut h = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77) ^ seed.wrapping_mul(0xC2B2_AE3D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    (h & 0xFFFF) as f32 / 32767.5 - 1.0
+}
+
+impl Op {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Op::MediaIn | Op::Clip { .. } => "Media In",
+            Op::MediaOut => "Media Out",
+            Op::Background { .. } => "Background",
+            Op::Merge { .. } => "Merge",
+            Op::Transform(_) => "Transform",
+            Op::Blur { .. } => "Blur",
+            Op::ColorCorrect { .. } => "Color Correct",
+            Op::Rectangle(_) => "Rectangle",
+            Op::Ellipse(_) => "Ellipse",
+            Op::Polygon(_) => "Polygon",
+            Op::Tracker(_) => "Tracker",
+            Op::PlanarTracker(_) => "Planar Tracker",
+            Op::PlanarTransform { .. } => "Planar Transform",
+            Op::Inspector(_) => "Inspector",
+            Op::Fade(_) => "Fade",
+            Op::Invert => "Invert",
+            Op::Sharpen { .. } => "Sharpen",
+            Op::Glow { .. } => "Glow",
+            Op::Gradient { .. } => "Gradient",
+            Op::ChromaKey { .. } => "Chroma Key",
+            Op::LumaKey { .. } => "Luma Key",
+            Op::Vignette { .. } => "Vignette",
+            Op::Grain { .. } => "Film Grain",
+            Op::Dissolve { .. } => "Dissolve",
+            Op::ColorSpace(_) => "Color Space Transform",
+            Op::Fx(f) => f.spec().map_or("Unknown Effect", |s| s.name),
+            Op::Text(_) => "Text",
+            Op::Smart(_) => "Smart Mask",
+        }
+    }
+
+    pub fn inputs(&self) -> &'static [&'static str] {
+        match self {
+            Op::MediaIn | Op::Clip { .. } | Op::Background { .. } | Op::Gradient { .. } | Op::Text(_) => &[],
+            Op::Rectangle(_) | Op::Ellipse(_) | Op::Polygon(_) => &["Mask"],
+            Op::Fx(f) => if f.spec().is_some_and(|s| s.group == Group::Generator) { &[] } else { &["Input", "Mask"] },
+            Op::Invert | Op::Sharpen { .. } | Op::Glow { .. } | Op::Vignette { .. } | Op::Grain { .. } => &["Input", "Mask"],
+            Op::ChromaKey { .. } | Op::LumaKey { .. } | Op::Smart(_) => &["Input"],
+            Op::ColorSpace(_) => &["Input", "Mask"],
+            Op::Dissolve { .. } => &["Background", "Foreground"],
+            Op::MediaOut | Op::Transform(_) | Op::PlanarTransform { .. } | Op::Inspector(_) | Op::Fade(_) => &["Input"],
+            Op::Merge { .. } => &["Background", "Foreground", "Mask"],
+            Op::Blur { .. } | Op::ColorCorrect { .. } => &["Input", "Mask"],
+            Op::Tracker(_) | Op::PlanarTracker(_) => &["Background", "Foreground"],
+        }
+    }
+
+    /// Moves something, so it can have motion blur.
+    pub fn moves(&self) -> bool {
+        match self {
+            Op::Transform(_) | Op::Merge { .. } | Op::Inspector(_) | Op::PlanarTransform { .. } | Op::Text(_) | Op::Rectangle(_) | Op::Ellipse(_) | Op::Polygon(_) => true,
+            Op::Tracker(p) => p.operation != PointOp::None,
+            Op::PlanarTracker(p) => p.operation != PlanarOp::Track,
+            Op::Fx(f) => fx::placement(f, 0, 1.0).is_some(),
+            _ => false,
+        }
+    }
+
+    /// The values that can be animated, with a sensible slider range each.
+    pub fn params(&mut self) -> Vec<Param<'_>> {
+        let p = |name, value, lo, hi| Param { name, value, range: lo..=hi };
+        match self {
+            Op::Background { color: [r, g, b, a] } => vec![p("Red", r, 0.0, 1.0), p("Green", g, 0.0, 1.0), p("Blue", b, 0.0, 1.0), p("Alpha", a, 0.0, 1.0)],
+            Op::Merge { blend, xform, .. } => std::iter::once(p("Blend", blend, 0.0, 1.0)).chain(xform_params(xform)).collect(),
+            Op::Transform(x) => xform_params(x),
+            Op::Inspector(f) => {
+                let [l, r, t, b] = &mut f.crop;
+                let mut v = xform_params(&mut f.xform);
+                v.extend([p("Crop Left", l, 0.0, 1.0), p("Crop Right", r, 0.0, 1.0), p("Crop Top", t, 0.0, 1.0), p("Crop Bottom", b, 0.0, 1.0)]);
+                v.push(p("Opacity", &mut f.opacity, 0.0, 1.0));
+                v
+            }
+            // Locked, one size blurs both ways.
+            Op::Blur { size: [x, y], lock } => {
+                if *lock { vec![p("Size", x, 0.0, 200.0)] } else { vec![p("Size", x, 0.0, 200.0), p("Size Y", y, 0.0, 200.0)] }
+            }
+            Op::ColorCorrect { lift, gamma, gain, contrast, saturation } => {
+                vec![p("Lift", lift, -0.5, 0.5), p("Gamma", gamma, 0.2, 4.0), p("Gain", gain, 0.0, 4.0), p("Contrast", contrast, 0.0, 3.0), p("Saturation", saturation, 0.0, 3.0)]
+            }
+            Op::Rectangle(s) => shape_params(s, true),
+            Op::Ellipse(s) => shape_params(s, false),
+            Op::Polygon(s) => {
+                let mut v = xform_params(&mut s.xform);
+                v.push(p("Soft edge", &mut s.softness, 0.0, 0.5));
+                v
+            }
+            Op::Sharpen { amount, size } => vec![p("Amount", amount, 0.0, 5.0), p("Size", size, 0.5, 20.0)],
+            Op::Glow { size, threshold, gain } => vec![p("Size", size, 0.0, 200.0), p("Threshold", threshold, 0.0, 1.0), p("Gain", gain, 0.0, 4.0)],
+            Op::Gradient { angle, .. } => vec![p("Angle", angle, -360.0, 360.0)],
+            Op::ChromaKey { tolerance, softness, spill, .. } => vec![p("Tolerance", tolerance, 0.0, 1.0), p("Softness", softness, 0.0, 1.0), p("Spill", spill, 0.0, 1.0)],
+            Op::LumaKey { low, high, .. } => vec![p("Low", low, 0.0, 1.0), p("High", high, 0.0, 1.0)],
+            Op::Vignette { amount, size, softness } => vec![p("Amount", amount, 0.0, 1.0), p("Size", size, 0.0, 1.5), p("Softness", softness, 0.0, 1.5)],
+            Op::Grain { amount, size } => vec![p("Amount", amount, 0.0, 0.5), p("Size", size, 1.0, 8.0)],
+            Op::Dissolve { mix } => vec![p("Mix", mix, 0.0, 1.0)],
+            Op::Fx(f) => {
+                let Some(s) = f.spec() else { return vec![] };
+                // A file edited by hand, or from a version whose effect had fewer settings, gets the defaults.
+                for d in s.params.iter().skip(f.v.len()) {
+                    f.v.push(d.3);
+                }
+                s.params.iter().zip(&mut f.v).map(|(d, v)| p(d.0, v, d.1, d.2)).collect()
+            }
+            Op::Text(t) => {
+                let ([cx, cy], [r, g, b, a]) = (&mut t.center, &mut t.color);
+                vec![
+                    p("Center X", cx, -1.0, 2.0), p("Center Y", cy, -3.0, 4.0), p("Size", &mut t.size, 0.01, 1.0), p("Tracking", &mut t.tracking, -0.5, 2.0),
+                    p("Line Spacing", &mut t.leading, 0.5, 3.0), p("Opacity", &mut t.opacity, 0.0, 1.0), p("Write On", &mut t.write_on, 0.0, 1.0),
+                    p("Red", r, 0.0, 1.0), p("Green", g, 0.0, 1.0), p("Blue", b, 0.0, 1.0), p("Alpha", a, 0.0, 1.0),
+                    p("Outline", &mut t.outline, 0.0, 0.05), p("Shadow", &mut t.shadow, 0.0, 0.1), p("Padding", &mut t.padding, 0.0, 0.2),
+                ]
+            }
+            Op::Smart(m) => vec![p("Refine Edge", &mut m.refine, 0.0, 1.0), p("Grow", &mut m.grow, -0.05, 0.05), p("Softness", &mut m.soft, 0.0, 50.0)],
+            Op::MediaIn | Op::Clip { .. } | Op::MediaOut | Op::Tracker(_) | Op::PlanarTracker(_) | Op::PlanarTransform { .. } | Op::Fade(_) | Op::Invert | Op::ColorSpace(_) => vec![],
+        }
+    }
+
+    /// (name, value) of every animatable value.
+    pub fn values(&self) -> Vec<(&'static str, f32)> {
+        self.clone().params().into_iter().map(|p| (p.name, *p.value)).collect()
+    }
+
+    /// `values` of a freshly added node of this kind.
+    pub fn default_values(&self) -> Vec<(&'static str, f32)> {
+        let fresh = match self {
+            Op::Inspector(_) => Some(Op::Inspector(ClipFx::default())),
+            Op::Fx(f) => f.spec().map(|s| Op::Fx(Fx::new(s))),
+            _ => Self::catalog().into_iter().map(|c| c.1).find(|o| std::mem::discriminant(o) == std::mem::discriminant(self)),
+        };
+        fresh.map_or_else(Vec::new, |o| o.values())
+    }
+
+    fn set(&mut self, name: &str, v: f32) {
+        if let Some(p) = self.params().into_iter().find(|p| p.name == name) {
+            *p.value = v;
+        }
+    }
+
+    /// Everything that can be added, by category, with default settings.
+    pub fn catalog() -> Vec<(&'static str, Op)> {
+        let mut all = vec![
+            ("Generate", Op::Background { color: [0.0, 0.0, 0.0, 1.0] }),
+            ("Composite", Op::Merge { mode: Blend::Normal, blend: 1.0, xform: Xform::default() }),
+            ("Transform", Op::Transform(Xform::default())),
+            ("Filter", Op::Blur { size: [10.0, 10.0], lock: true }),
+            ("Color", Op::ColorCorrect { lift: 0.0, gamma: 1.0, gain: 1.0, contrast: 1.0, saturation: 1.0 }),
+            ("Mask", Op::Rectangle(Shape::default())),
+            ("Mask", Op::Ellipse(Shape::default())),
+            ("Mask", Op::Polygon(Polygon::default())),
+            ("Tracking", Op::Tracker(PointTrack::default())),
+            ("Tracking", Op::PlanarTracker(Planar::default())),
+            ("Tracking", Op::PlanarTransform { tracker: None, invert: false }),
+            ("Generate", Op::Gradient { start: [0.0, 0.0, 0.0, 1.0], end: [1.0, 1.0, 1.0, 1.0], radial: false, angle: 0.0 }),
+            ("Composite", Op::Dissolve { mix: 0.5 }),
+            ("Filter", Op::Sharpen { amount: 1.0, size: 3.0 }),
+            ("Filter", Op::Glow { size: 30.0, threshold: 0.7, gain: 1.0 }),
+            ("Filter", Op::Vignette { amount: 0.5, size: 0.6, softness: 0.6 }),
+            ("Filter", Op::Grain { amount: 0.08, size: 1.0 }),
+            ("Color", Op::Invert),
+            ("Color", Op::ColorSpace(crate::cst::Cst::default())),
+            ("Matte", Op::ChromaKey { key: [0.0, 1.0, 0.0], tolerance: 0.3, softness: 0.2, spill: 0.5 }),
+            ("Matte", Op::LumaKey { low: 0.2, high: 0.5, invert: false }),
+            ("Generate", Op::Text(crate::text::Text::default())),
+            ("Matte", Op::Smart(crate::smart::SmartMask::default())),
+        ];
+        let effects = fx::SPECS.iter().filter(|s| matches!(s.group, Group::Filter | Group::Generator));
+        all.extend(effects.map(|s| (if s.group == Group::Generator { "Generate" } else { s.cat }, Op::Fx(Fx::new(s)))));
+        all
+    }
+}
+
+fn xform_params(x: &mut Xform) -> Vec<Param<'_>> {
+    let [cx, cy] = &mut x.center;
+    vec![
+        Param { name: "Center X", value: cx, range: -1.0..=2.0 },
+        Param { name: "Center Y", value: cy, range: -1.0..=2.0 },
+        Param { name: "Size", value: &mut x.size, range: 0.01..=10.0 },
+        Param { name: "Angle", value: &mut x.angle, range: -360.0..=360.0 },
+    ]
+}
+
+fn shape_params(s: &mut Shape, rect: bool) -> Vec<Param<'_>> {
+    let [cx, cy] = &mut s.center;
+    let [w, h] = &mut s.size;
+    let mut v = vec![
+        Param { name: "Center X", value: cx, range: -1.0..=2.0 },
+        Param { name: "Center Y", value: cy, range: -1.0..=2.0 },
+        Param { name: "Width", value: w, range: 0.0..=2.0 },
+        Param { name: "Height", value: h, range: 0.0..=2.0 },
+    ];
+    if rect {
+        v.push(Param { name: "Corner radius", value: &mut s.corner, range: 0.0..=0.5 });
+    }
+    v.push(Param { name: "Soft edge", value: &mut s.softness, range: 0.0..=0.5 });
+    v.push(Param { name: "Angle", value: &mut s.angle, range: -360.0..=360.0 });
+    v
+}
+
+pub struct Param<'a> {
+    pub name: &'static str,
+    pub value: &'a mut f32,
+    pub range: RangeInclusive<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Node {
+    pub id: u32,
+    pub name: String,
+    /// Position in the node editor.
+    pub pos: [f32; 2],
+    pub inputs: Vec<Option<u32>>,
+    /// Settings; an animated value's setting here is ignored in favour of its curve.
+    pub op: Op,
+    /// Animated values by parameter name.
+    #[serde(default)]
+    pub anim: BTreeMap<String, Curve>,
+    /// Multi-part values (Center, Color) whose parts are keyed and eased separately.
+    #[serde(default)]
+    pub split: BTreeSet<String>,
+    /// Switched off: passes its first input on untouched; without inputs, it's as if it weren't wired.
+    #[serde(default)]
+    pub off: bool,
+    /// Motion blur: how long the shutter is open, centred on the frame. 0: none.
+    #[serde(default, skip_serializing_if = "no_shutter")]
+    pub shutter: i64,
+    /// A mask shape's way with the mask wired into it.
+    #[serde(default, skip_serializing_if = "Combine::is_add")]
+    pub combine: Combine,
+}
+
+pub fn no_shutter(t: &i64) -> bool {
+    *t == 0
+}
+
+/// The shutter a new Camera Shake or moving transition gets: a film camera's usual 1/48 s.
+pub const SHUTTER: i64 = crate::timeline::SEC / 48;
+
+/// What a polygon's points are called among the values with keys.
+pub const SHAPE: &str = "Shape";
+
+/// What a mask does to the one wired into it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Combine {
+    #[default]
+    Add,
+    Subtract,
+    Intersect,
+}
+
+impl Combine {
+    pub const ALL: [Combine; 3] = [Combine::Add, Combine::Subtract, Combine::Intersect];
+
+    pub fn is_add(&self) -> bool {
+        *self == Combine::Add
+    }
+
+    /// `own` cover over `before`.
+    fn of(self, before: f32, own: f32) -> f32 {
+        match self {
+            Combine::Add => before.max(own),
+            Combine::Subtract => before * (1.0 - own),
+            Combine::Intersect => before * own,
+        }
+    }
+}
+
+/// Values with several parts. Until split, the parts share their keys and can't be eased one by one,
+/// so a Center X/Y key is one point in time that moves both.
+const GROUPS: [(&str, &[&str]); 2] = [("Center", &["Center X", "Center Y"]), ("Color", &["Red", "Green", "Blue", "Alpha"])];
+
+impl Node {
+    /// The multi-part values this node has.
+    pub fn groups(&self) -> Vec<(&'static str, &'static [&'static str])> {
+        let names: Vec<&str> = self.op.values().iter().map(|v| v.0).collect();
+        GROUPS.into_iter().filter(|g| g.1.iter().all(|d| names.contains(d))).collect()
+    }
+
+    /// The group `name` belongs to while it's joined.
+    pub fn joined_group(&self, name: &str) -> Option<(&'static str, &'static [&'static str])> {
+        self.groups().into_iter().find(|g| g.1.contains(&name) && !self.split.contains(g.0))
+    }
+
+    /// The values keyed together with `name`: its joined group, or just itself.
+    pub fn linked(&self, name: &str) -> Vec<String> {
+        self.joined_group(name).map_or_else(|| vec![name.to_string()], |g| g.1.iter().map(|d| d.to_string()).collect())
+    }
+
+    /// Give each part of a group its own keys and easing.
+    pub fn split_group(&mut self, group: &str) {
+        self.split.insert(group.to_string());
+    }
+
+    /// Join a group's parts again: every part gets a key wherever any part has one.
+    pub fn join_group(&mut self, group: &str) {
+        self.split.remove(group);
+        let Some((_, dims)) = self.groups().into_iter().find(|g| g.0 == group) else { return };
+        let mut times: Vec<i64> = dims.iter().filter_map(|d| self.anim.get(*d)).flat_map(|c| c.keys.iter().map(|k| k.t)).collect();
+        times.sort_unstable();
+        times.dedup();
+        if times.is_empty() {
+            return;
+        }
+        for t in times {
+            let now = self.op_at(t).values();
+            for d in dims {
+                let v = now.iter().find(|v| v.0 == *d).map_or(0.0, |v| v.1);
+                let c = self.anim.entry(d.to_string()).or_default();
+                if c.find(t).is_none() {
+                    c.set(t, v);
+                }
+            }
+        }
+    }
+
+    /// The moment `k` (0..1) of the exposure of the frame at `t`.
+    fn open(&self, t: i64, k: f64) -> i64 {
+        t + ((k - 0.5) * self.shutter as f64) as i64
+    }
+
+    /// A mask shape at `t`, white with its coverage as alpha; smeared where it moves while the shutter is open.
+    fn shape(&self, t: i64, w: usize, h: usize) -> Img {
+        let at = |k: f64| match &*self.op_at(self.open(t, k)) {
+            Op::Rectangle(s) => (s.clone(), false),
+            Op::Ellipse(s) => (s.clone(), true),
+            _ => (Shape::default(), false),
+        };
+        let (a, b) = (at(0.0), at(1.0));
+        if self.shutter == 0 || a == b && at(0.5) == a {
+            let (s, ellipse) = at(0.5);
+            return s.render(w, h, ellipse);
+        }
+        // Far enough apart for the shape's own size, turning and travel.
+        let (a, b) = (a.0, b.0);
+        let grow = (0..2).map(|i| (a.size[i] - b.size[i]).abs()).fold(0.0, f32::max);
+        let turn = (a.angle - b.angle).abs().to_radians() * a.size[0].hypot(a.size[1]) / 2.0;
+        let slide = ((a.center[0] - b.center[0]) * w as f32 / h.max(1) as f32).hypot(a.center[1] - b.center[1]);
+        let n = motion::steps(((grow + turn + slide) * h as f32) as f64);
+        let shapes: Vec<_> = (0..n).map(|i| at((i as f64 + 0.5) / n as f64)).collect();
+        let covers: Vec<_> = shapes.iter().map(|(s, ellipse)| s.coverage(w, h, *ellipse)).collect();
+        let mut out = Img::new(w, h);
+        par_rows(&mut out.px, w, |y, row| row.iter_mut().enumerate().for_each(|(x, p)| *p = [covers.iter().map(|c| c(x, y)).sum::<f32>() / n as f32; 4]));
+        out
+    }
+
+    /// A Polygon's coverage, softened, and blurred by its movement while the shutter is open.
+    fn polygon(&self, t: i64, w: usize, h: usize) -> Img {
+        let at = |k: f64| if let Op::Polygon(p) = &*self.op_at(self.open(t, k)) { p.clone() } else { Polygon::default() };
+        let now = at(0.5);
+        if now.open || now.points.len() < 3 {
+            return Img { w, h, px: vec![[1.0; 4]; w * h] };
+        }
+        let mut outlines = vec![now.outline(w, h)];
+        if self.shutter > 0 {
+            let (a, b) = (at(0.0).outline(w, h), at(1.0).outline(w, h));
+            let far = a.iter().zip(&b).map(|(a, b)| ((a[0] - b[0]) * w as f32).hypot((a[1] - b[1]) * h as f32)).fold(0.0, f32::max);
+            if far >= 0.5 {
+                let n = motion::steps(far as f64).min(64);
+                outlines = (0..n).map(|i| at((i as f64 + 0.5) / n as f64).outline(w, h)).collect();
+            }
+        }
+        let mut out = fill(&outlines, w, h);
+        let soft = (now.softness.clamp(0.0, 4.0) * h as f32 / 2.0).round() as usize;
+        if soft > 0 {
+            out = blur(&out, soft, soft);
+        }
+        if now.invert {
+            par_rows(&mut out.px, w, |_, row| row.iter_mut().for_each(|p| *p = p.map(|v| 1.0 - v)));
+        }
+        out
+    }
+
+    /// The settings at clip source time `t`, curves applied.
+    pub fn op_at(&self, t: i64) -> Cow<'_, Op> {
+        if !self.animated() {
+            return Cow::Borrowed(&self.op);
+        }
+        let mut op = self.op.clone();
+        if let Op::Polygon(p) = &mut op {
+            p.points = p.shape_at(t);
+        }
+        for p in op.params() {
+            if let Some(v) = self.anim.get(p.name).and_then(|c| c.value(t)) {
+                *p.value = v;
+            }
+        }
+        Cow::Owned(op)
+    }
+
+    pub fn animated(&self) -> bool {
+        !self.anim.is_empty() || self.shape_keys().is_some_and(|k| !k.is_empty())
+    }
+
+    /// The keys of a polygon's points. They go by the name `SHAPE` among the other values.
+    pub fn shape_keys(&self) -> Option<&BTreeMap<i64, Vec<[f32; 2]>>> {
+        if let Op::Polygon(p) = &self.op { Some(&p.keys) } else { None }
+    }
+
+    /// Move everything that's tied to moments by `d`, for a copy in another clip.
+    pub fn shift(&mut self, d: i64) {
+        self.anim.values_mut().flat_map(|c| &mut c.keys).for_each(|k| k.t += d);
+        match &mut self.op {
+            Op::Polygon(p) => p.keys = std::mem::take(&mut p.keys).into_iter().map(|(t, s)| (t + d, s)).collect(),
+            Op::Clip { shift, .. } => *shift -= d,
+            _ => {}
+        }
+    }
+
+    /// Store an edit of the settings shown at `t`: a changed animated value becomes a key at `t`,
+    /// everything else becomes the new setting.
+    pub fn edit_at(&mut self, t: i64, mut edited: Op) {
+        let (shown, statics, new) = (self.op_at(t).values(), self.op.values(), edited.values());
+        for &(name, v) in &new {
+            if !self.anim.contains_key(name) {
+                continue;
+            }
+            if shown.iter().find(|s| s.0 == name).is_some_and(|s| s.1 != v) {
+                // A joined group keys all its parts together.
+                for d in self.linked(name) {
+                    let dv = new.iter().find(|n| n.0 == d).map_or(v, |n| n.1);
+                    self.anim.entry(d).or_default().set(t, dv);
+                }
+            }
+            if let Some(s) = statics.iter().find(|s| s.0 == name) {
+                edited.set(name, s.1);
+            }
+        }
+        if let (Op::Polygon(new), Op::Polygon(own)) = (&mut edited, &self.op)
+            && !new.keys.is_empty()
+        {
+            new.points = own.points.clone(); // those shown are made from the keys
+        }
+        self.op = edited;
+    }
+
+    /// Add a key at `t` (starting a curve if needed), or remove the one that's there.
+    /// Joined parts (Center X/Y) are keyed together.
+    pub fn toggle_key(&mut self, name: &str, t: i64) {
+        if let (SHAPE, Op::Polygon(p)) = (name, &mut self.op) {
+            if p.keys.contains_key(&t) {
+                self.remove_keys(&[SHAPE.into()], t);
+            } else {
+                p.keys.insert(t, p.shape_at(t));
+            }
+            return;
+        }
+        let now = self.op_at(t).values();
+        if self.anim.get(name).is_some_and(|c| c.find(t).is_some()) {
+            return self.remove_keys(&self.linked(name), t);
+        }
+        for d in self.linked(name) {
+            if let Some(&(_, v)) = now.iter().find(|n| n.0 == d) {
+                self.anim.entry(d).or_default().set(t, v);
+            }
+        }
+    }
+
+    /// Remove these values' keys at `t`. One left without keys is a plain setting again, holding the value it had.
+    pub fn remove_keys(&mut self, names: &[String], t: i64) {
+        for d in names {
+            if let (SHAPE, Op::Polygon(p)) = (d.as_str(), &mut self.op) {
+                let was = p.keys.remove(&t);
+                p.points = was.filter(|_| p.keys.is_empty()).unwrap_or(std::mem::take(&mut p.points));
+            }
+            let Some(c) = self.anim.get_mut(d) else { continue };
+            let last = c.keys.last().map(|k| k.v);
+            c.keys.retain(|k| k.t != t);
+            if c.keys.is_empty() {
+                self.anim.remove(d);
+                if let Some(v) = last {
+                    self.op.set(d, v);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Comp {
+    pub nodes: Vec<Node>,
+    pub next_id: u32,
+}
+
+impl Default for Comp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Comp {
+    /// Media In wired straight to Media Out.
+    pub fn new() -> Self {
+        let mut c = Self { nodes: Vec::new(), next_id: 1 };
+        let a = c.add(Op::MediaIn, [48.0, 72.0]); // on the editor's 24 px grid
+        let b = c.add(Op::MediaOut, [432.0, 72.0]);
+        c.connect(a, b, 0);
+        c
+    }
+
+    pub fn node(&self, id: u32) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub fn node_mut(&mut self, id: u32) -> Option<&mut Node> {
+        self.nodes.iter_mut().find(|n| n.id == id)
+    }
+
+    pub fn output(&self) -> Option<u32> {
+        self.nodes.iter().find(|n| n.op == Op::MediaOut).map(|n| n.id)
+    }
+
+    pub fn add(&mut self, op: Op, pos: [f32; 2]) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let base: String = op.label().chars().filter(|c| !c.is_whitespace()).collect();
+        let name = if matches!(op, Op::MediaIn | Op::MediaOut) { base } else { self.free_name(&base) };
+        let shutter = if matches!(&op, Op::Fx(f) if f.name == "Camera Shake") { SHUTTER } else { 0 };
+        self.nodes.push(Node { id, name, pos, inputs: vec![None; op.inputs().len()], op, anim: BTreeMap::new(), split: BTreeSet::new(), off: false, shutter, combine: Combine::Add });
+        id
+    }
+
+    /// `base` with the first number no node has.
+    fn free_name(&self, base: &str) -> String {
+        (1..).map(|n| format!("{base}{n}")).find(|n| !self.nodes.iter().any(|x| &x.name == n)).unwrap()
+    }
+
+    /// The nodes to paste elsewhere. The ones a composition has one of (Media In, Media Out, the Inspector's) stay.
+    pub fn copy(&self, ids: &[u32]) -> Vec<Node> {
+        self.nodes.iter().filter(|n| ids.contains(&n.id) && !matches!(n.op, Op::MediaIn | Op::MediaOut | Op::Inspector(_))).cloned().collect()
+    }
+
+    /// Add copies of `nodes`, `by` this far from where they were (further if there are nodes just there already).
+    /// The wires among them are kept. Returns their ids.
+    pub fn paste(&mut self, nodes: &[Node], mut by: [f32; 2]) -> Vec<u32> {
+        let moved = |n: &Node, by: [f32; 2]| [n.pos[0] + by[0], n.pos[1] + by[1]];
+        while nodes.iter().any(|n| self.nodes.iter().any(|o| o.pos == moved(n, by))) {
+            by = by.map(|v| v + 24.0);
+        }
+        let ids: Vec<u32> = (self.next_id..).take(nodes.len()).collect();
+        self.next_id += nodes.len() as u32;
+        let new = |old: Option<u32>| nodes.iter().position(|n| Some(n.id) == old).map(|i| ids[i]);
+        for (n, &id) in nodes.iter().zip(&ids) {
+            let mut n = Node { id, name: self.free_name(n.name.trim_end_matches(|c: char| c.is_ascii_digit())), pos: moved(n, by), inputs: n.inputs.iter().map(|i| new(*i)).collect(), ..n.clone() };
+            if let Op::PlanarTransform { tracker, .. } = &mut n.op {
+                *tracker = new(*tracker);
+            }
+            self.nodes.push(n);
+        }
+        ids
+    }
+
+    /// Remove a node; whatever took it now takes what fed its first input, so a chain stays whole.
+    pub fn remove(&mut self, id: u32) {
+        self.detach(id);
+        self.nodes.retain(|n| n.id != id);
+        for n in &mut self.nodes {
+            if let Op::PlanarTransform { tracker, .. } = &mut n.op
+                && *tracker == Some(id)
+            {
+                *tracker = None;
+            }
+        }
+    }
+
+    /// Take a node out of its chain but keep it: what it fed takes what fed its first input. Its other inputs
+    /// (a foreground, a mask) stay on it.
+    pub fn detach(&mut self, id: u32) {
+        let fed = self.node_mut(id).and_then(|n| n.inputs.first_mut()?.take());
+        for n in &mut self.nodes {
+            n.inputs.iter_mut().filter(|i| **i == Some(id)).for_each(|i| *i = fed);
+        }
+    }
+
+    /// Whether a node can go into a wire that comes from `src`: a mask shape only into another mask's.
+    pub fn fits_wire(&self, id: u32, src: u32) -> bool {
+        self.node(id).is_some_and(|n| !n.inputs.is_empty()) && (!self.is_shape(id) || self.is_shape(src))
+    }
+
+    /// Put a detached node into the wire that runs from `src` to input `k` of `to`. False if it can't go there.
+    pub fn insert_into(&mut self, id: u32, src: u32, to: u32, k: usize) -> bool {
+        self.fits_wire(id, src) && !self.depends(src, id) && self.connect(id, to, k) && self.connect(src, id, 0)
+    }
+
+    /// The input of `to` a wire from `from` most likely means: a shape goes to the mask; a picture to the first
+    /// free picture input (the background before the foreground), or in place of the first when all are taken.
+    pub fn best_input(&self, from: u32, to: u32) -> Option<usize> {
+        let n = self.node(to)?;
+        let names = n.op.inputs();
+        let mask = names.iter().position(|i| *i == "Mask");
+        if mask.is_some() && self.is_shape(from) {
+            return mask;
+        }
+        let free = (0..n.inputs.len()).find(|&k| Some(k) != mask && n.inputs[k].is_none());
+        free.or((mask != Some(0) && !n.inputs.is_empty()).then_some(0))
+    }
+
+    /// A Rectangle or Ellipse, also through filters such as a blur.
+    pub fn is_shape(&self, id: u32) -> bool {
+        self.node(id).is_some_and(|n| match &n.op {
+            Op::Rectangle(_) | Op::Ellipse(_) | Op::Polygon(_) => true,
+            op => op.inputs().first() == Some(&"Input") && n.inputs[0].is_some_and(|i| self.is_shape(i)),
+        })
+    }
+
+    /// A copy with a Fade step just before Media Out.
+    pub fn with_fade(&self, fade: [i64; 4]) -> Comp {
+        let mut c = self.clone();
+        let out = c.output().unwrap_or_else(|| c.add(Op::MediaOut, [420.0, 80.0]));
+        let id = c.add(Op::Fade(fade), [0.0, 0.0]);
+        match c.node(out).and_then(|n| n.inputs[0]) {
+            Some(src) => c.insert_after(src, id),
+            None => {
+                c.connect(id, out, 0);
+            }
+        }
+        c
+    }
+
+    /// The clip's Inspector node, added just before Media Out if it has none yet.
+    pub fn inspector(&mut self) -> u32 {
+        if let Some(n) = self.nodes.iter().find(|n| matches!(n.op, Op::Inspector(_))) {
+            return n.id;
+        }
+        let out = self.output().unwrap_or_else(|| self.add(Op::MediaOut, [420.0, 80.0]));
+        let pos = self.node(out).map_or([240.0, 144.0], |n| [n.pos[0] - 192.0, n.pos[1] + 72.0]);
+        let id = self.add(Op::Inspector(ClipFx::default()), pos);
+        match self.node(out).and_then(|n| n.inputs[0]) {
+            Some(src) => self.insert_after(src, id),
+            None => {
+                self.connect(id, out, 0);
+            }
+        }
+        id
+    }
+
+    /// Put part of the clip's Inspector settings back to default, keys included: the transform (position,
+    /// zoom, rotation, flips), the crop, or the opacity. False if there was nothing to reset.
+    pub fn reset_clip_fx(&mut self, part: FxPart) -> bool {
+        let Some(n) = self.nodes.iter_mut().find(|n| matches!(n.op, Op::Inspector(_))) else { return false };
+        let Op::Inspector(f) = &mut n.op else { return false };
+        let names: &[&str] = match part {
+            FxPart::Transform => &["Center X", "Center Y", "Size", "Angle"],
+            FxPart::Crop => &["Crop Left", "Crop Right", "Crop Top", "Crop Bottom"],
+            FxPart::Opacity => &["Opacity"],
+        };
+        let d = ClipFx::default();
+        let before = (f.clone(), n.anim.len());
+        match part {
+            FxPart::Transform => f.xform = d.xform,
+            FxPart::Crop => f.crop = d.crop,
+            FxPart::Opacity => f.opacity = d.opacity,
+        }
+        n.anim.retain(|k, _| !names.contains(&k.as_str()));
+        before != (f.clone(), n.anim.len())
+    }
+
+    /// Put `new` into the chain right after `sel`: whatever took `sel` now takes `new`.
+    pub fn insert_after(&mut self, sel: u32, new: u32) {
+        for n in self.nodes.iter_mut().filter(|n| n.id != new) {
+            n.inputs.iter_mut().filter(|i| **i == Some(sel)).for_each(|i| *i = Some(new));
+        }
+        self.connect(sel, new, 0);
+    }
+
+    /// Lay `fg` over `bg`: a new Merge of the two feeds what `bg` fed. What `fg` itself is made from stays as it is,
+    /// so this never makes a loop.
+    pub fn merge_over(&mut self, bg: u32, fg: u32) -> u32 {
+        let pos = self.node(bg).map_or([0.0; 2], |n| [n.pos[0] + 192.0, n.pos[1] + 72.0]);
+        let m = self.add(Op::Merge { mode: Blend::Normal, blend: 1.0, xform: Xform::default() }, pos);
+        self.node_mut(m).unwrap().pos = self.free_spot(m, pos);
+        let takers: Vec<u32> = self.nodes.iter().map(|n| n.id).filter(|&n| n != m && !self.depends(fg, n)).collect();
+        for n in self.nodes.iter_mut().filter(|n| takers.contains(&n.id)) {
+            n.inputs.iter_mut().filter(|i| **i == Some(bg)).for_each(|i| *i = Some(m));
+        }
+        self.connect(bg, m, 0);
+        self.connect(fg, m, 1);
+        m
+    }
+
+    /// Lay `fg` over what runs from `src` to input `k` of `to`, there only. Returns the new Merge.
+    pub fn merge_into(&mut self, fg: u32, src: u32, to: u32, k: usize) -> u32 {
+        let pos = self.node(src).map_or([0.0; 2], |n| [n.pos[0] + 192.0, n.pos[1] + 72.0]);
+        let m = self.add(Op::Merge { mode: Blend::Normal, blend: 1.0, xform: Xform::default() }, pos);
+        self.node_mut(m).unwrap().pos = self.free_spot(m, pos);
+        self.insert_into(m, src, to, k);
+        self.connect(fg, m, 1);
+        m
+    }
+
+    /// `pos`, or the first place under it where node `id`'s tile covers no other.
+    pub fn free_spot(&self, id: u32, mut pos: [f32; 2]) -> [f32; 2] {
+        while self.nodes.iter().any(|n| n.id != id && (n.pos[0] - pos[0]).abs() < 150.0 && (n.pos[1] - pos[1]).abs() < 50.0) {
+            pos[1] += 24.0;
+        }
+        pos
+    }
+
+    /// Add a step at the end of the chain, before the Inspector's crop and position.
+    pub fn add_effect(&mut self, op: Op) -> u32 {
+        let out = self.output().unwrap_or_else(|| self.add(Op::MediaOut, [432.0, 72.0]));
+        let end = self.node(out).and_then(|n| n.inputs[0]).filter(|&i| self.node(i).is_some_and(|n| matches!(n.op, Op::Inspector(_)))).unwrap_or(out);
+        // Laid out in rows of four under the first nodes.
+        let n = self.nodes.len() as f32;
+        let id = self.add(op, [48.0 + (n % 4.0) * 168.0, 168.0 + (n / 4.0).floor() * 72.0]);
+        if let Some(src) = self.node(end).and_then(|n| n.inputs[0]) {
+            self.connect(src, id, 0);
+        }
+        self.connect(id, end, 0);
+        id
+    }
+
+    /// The steps the picture goes through, first to last: Media Out back along each first input.
+    pub fn chain(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut at = self.output();
+        while let Some(n) = at.and_then(|id| self.node(id)).filter(|_| out.len() < 64) {
+            out.push(n.id);
+            at = n.inputs.first().copied().flatten();
+        }
+        out.reverse();
+        out
+    }
+
+    /// Swap two neighbouring steps of the chain (`a` right before `b`).
+    pub fn swap_steps(&mut self, a: u32, b: u32) {
+        if self.node(b).and_then(|n| n.inputs.first().copied().flatten()) != Some(a) {
+            return;
+        }
+        let before = self.node(a).and_then(|n| n.inputs.first().copied().flatten());
+        for n in self.nodes.iter_mut().filter(|n| n.id != a) {
+            n.inputs.iter_mut().filter(|i| **i == Some(b)).for_each(|i| *i = Some(a));
+        }
+        for (id, from) in [(b, before), (a, Some(b))] {
+            if let Some(slot) = self.node_mut(id).and_then(|n| n.inputs.first_mut()) {
+                *slot = from;
+            }
+        }
+    }
+
+    /// Certain to leave an opaque picture opaque, so nothing under it can show.
+    pub fn is_opaque(&self) -> bool {
+        fn check(c: &Comp, id: Option<u32>, depth: usize) -> bool {
+            let Some(n) = id.and_then(|id| c.node(id)).filter(|_| depth < 64) else { return false };
+            let input = |k: usize| check(c, n.inputs.get(k).copied().flatten(), depth + 1);
+            if n.off {
+                return input(0);
+            }
+            match &n.op {
+                Op::MediaIn => true,
+                Op::MediaOut | Op::Merge { .. } | Op::Blur { .. } | Op::ColorCorrect { .. } | Op::Invert | Op::Sharpen { .. } | Op::Glow { .. } | Op::Vignette { .. } | Op::Grain { .. } | Op::ColorSpace(_) => input(0),
+                Op::Dissolve { .. } => input(0) && input(1),
+                Op::Inspector(f) => *f == ClipFx::default() && n.anim.is_empty() && input(0),
+                Op::Fx(f) => f.spec().is_none_or(|s| s.group == Group::Filter && s.opaque) && input(0),
+                Op::Tracker(p) => p.operation == PointOp::None && input(0),
+                Op::PlanarTracker(p) => p.operation == PlanarOp::Track && input(0),
+                _ => false,
+            }
+        }
+        check(self, self.output(), 0)
+    }
+
+    /// Does `id`'s result depend on `on`?
+    fn depends(&self, id: u32, on: u32) -> bool {
+        id == on || self.node(id).is_some_and(|n| n.inputs.iter().flatten().any(|&i| self.depends(i, on)))
+    }
+
+    /// Feed `from`'s output into input `k` of `to`. Refuses loops.
+    pub fn connect(&mut self, from: u32, to: u32, k: usize) -> bool {
+        if self.depends(from, to) {
+            return false;
+        }
+        match self.node_mut(to).and_then(|n| n.inputs.get_mut(k)) {
+            Some(slot) => {
+                *slot = Some(from);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Showing `target` (default: Media Out) is just the clip's own frame.
+    pub fn is_passthrough(&self, target: Option<u32>) -> bool {
+        let Some(n) = target.or(self.output()).and_then(|id| self.node(id)) else { return true };
+        match n.op {
+            Op::MediaIn => true,
+            // An untouched Inspector node changes nothing either.
+            Op::MediaOut => n.inputs[0].and_then(|i| self.node(i)).is_some_and(|m| match &m.op {
+                Op::MediaIn => true,
+                Op::Inspector(f) => *f == ClipFx::default() && m.anim.is_empty() && m.inputs[0].and_then(|i| self.node(i)).is_some_and(|s| s.op == Op::MediaIn),
+                _ => false,
+            }),
+            _ => false,
+        }
+    }
+
+    /// The result at `target` (default: Media Out) for the clip frame `media` at source time `t`.
+    pub fn render(&self, media: Img, t: i64, target: Option<u32>) -> Img {
+        self.render_with(media, Vec::new(), t, target)
+    }
+
+    /// The other files it shows: node, file and `shift`. Their frames go to `render_with`.
+    pub fn clips(&self) -> impl Iterator<Item = (u32, &std::path::PathBuf, i64)> {
+        self.nodes.iter().filter(|n| !n.off).filter_map(|n| if let Op::Clip { path, shift } = &n.op { Some((n.id, path, *shift)) } else { None })
+    }
+
+    /// `render` with the pictures of its `clips`; one that's missing is clear.
+    pub fn render_with(&self, media: Img, clips: Vec<(u32, Img)>, t: i64, target: Option<u32>) -> Img {
+        let Some(id) = target.filter(|&v| self.node(v).is_some()).or(self.output()) else { return media };
+        let (w, h, media) = (media.w, media.h, Rc::new(media));
+        let mut done = HashMap::new();
+        for n in self.nodes.iter().filter(|n| n.op == Op::MediaIn) {
+            done.insert(n.id, (media.clone(), self.uses(n.id) + (n.id == id) as usize));
+        }
+        drop(media);
+        for (n, img) in clips {
+            done.insert(n, (Rc::new(img.fit(w, h)), self.uses(n) + (n == id) as usize));
+        }
+        Rc::unwrap_or_clone(self.eval(id, (w, h), t, &mut done, 0))
+    }
+
+    /// What arrives at input `k` of node `id`: what a tracker sees.
+    pub fn input_image(&self, id: u32, k: usize, media: &Img, t: i64) -> Img {
+        match self.node(id).and_then(|n| n.inputs.get(k).copied().flatten()) {
+            Some(src) => self.render(media.clone(), t, Some(src)),
+            None => media.clone(),
+        }
+    }
+
+    /// How many inputs take `id`'s picture.
+    fn uses(&self, id: u32) -> usize {
+        self.nodes.iter().flat_map(|n| &n.inputs).filter(|i| **i == Some(id)).count()
+    }
+
+    /// Where `node` puts the picture it moves at time `t` (which may lie between two frames).
+    fn placement(&self, node: &Node, t: i64, w: usize, h: usize) -> (Mat3, Edge) {
+        let planar = |p: &Planar| tween(&p.track, t).unwrap_or(IDENTITY);
+        let m = match &*node.op_at(t) {
+            Op::Transform(x) | Op::Merge { xform: x, .. } | Op::Inspector(ClipFx { xform: x, .. }) => x.matrix(w, h),
+            Op::Text(x) => Xform { center: x.center, size: x.size, ..Xform::default() }.matrix(w, h),
+            Op::Fx(f) => return fx::placement(f, t, w as f32 / h.max(1) as f32).unwrap_or((IDENTITY, Edge::Clear)),
+            Op::Tracker(p) => {
+                let (pos, home) = (tween(&p.path, t).unwrap_or(p.center.map(f64::from)), p.home().map(f64::from));
+                let d = [pos[0] - home[0], pos[1] - home[1]];
+                if p.operation == PointOp::Stabilize { translate(-d[0], -d[1]) } else { translate(d[0], d[1]) }
+            }
+            Op::PlanarTracker(p) if p.operation == PlanarOp::Steady => invert(&planar(p)).unwrap_or(IDENTITY),
+            Op::PlanarTracker(p) => {
+                let quad = p.polygon.map(|q| apply(&planar(p), q.map(f64::from)));
+                track::fit(Motion::Perspective, &[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], &quad).unwrap_or(IDENTITY)
+            }
+            Op::PlanarTransform { tracker, invert: inv } => match tracker.and_then(|id| self.node(id)).map(|n| &n.op) {
+                Some(Op::PlanarTracker(p)) if *inv => invert(&planar(p)).unwrap_or(IDENTITY),
+                Some(Op::PlanarTracker(p)) => planar(p),
+                _ => IDENTITY,
+            },
+            _ => IDENTITY,
+        };
+        (m, Edge::Clear)
+    }
+
+    /// `src` where `node` puts it, blurred by the movement while its shutter is open.
+    fn moved(&self, node: &Node, src: Rc<Img>, t: i64) -> Img {
+        let (w, h) = (src.w, src.h);
+        let (m, edge) = self.placement(node, t, w, h);
+        if node.shutter > 0 {
+            return motion::expose(Rc::unwrap_or_clone(src), |k| self.placement(node, node.open(t, k), w, h).0, edge);
+        }
+        if m == IDENTITY { Rc::unwrap_or_clone(src) } else { motion::warp(&src, &m, edge) }
+    }
+
+    /// Whether anything comes out of a node. A generator or mask that's switched off counts as unplugged: no
+    /// foreground, no mask.
+    fn gives(&self, id: u32, depth: usize) -> bool {
+        self.node(id).is_none_or(|n| !n.off || depth < 64 && n.inputs.first().copied().flatten().is_some_and(|i| self.gives(i, depth + 1)))
+    }
+
+    fn eval(&self, id: u32, (w, h): (usize, usize), t: i64, done: &mut HashMap<u32, (Rc<Img>, usize)>, depth: usize) -> Rc<Img> {
+        // A picture is handed over at its last use, so the node can work on it in place instead of on a copy.
+        if let Some((img, left)) = done.remove(&id) {
+            if left > 1 {
+                done.insert(id, (img.clone(), left - 1));
+            }
+            return img;
+        }
+        let blank = || Img::new(w, h);
+        let Some(node) = self.node(id).filter(|_| depth < 64) else { return Rc::new(blank()) };
+        let plugged = |i: &u32| self.gives(*i, 0);
+        let mut inputs: Vec<Option<Rc<Img>>> = node.inputs.iter().map(|i| i.filter(plugged).map(|i| self.eval(i, (w, h), t, done, depth + 1))).collect();
+        let mut input = |k: usize| inputs.get_mut(k).and_then(Option::take);
+        // Input 0 is always connected or blank.
+        let first = input(0);
+        let fed = first.is_some();
+        let take = || first.map_or_else(blank, Rc::unwrap_or_clone);
+        let op = node.op_at(t);
+        let out = match &*op {
+            _ if node.off => take(),
+            Op::MediaIn | Op::Clip { .. } => blank(), // `render_with` put it in `done`
+            Op::MediaOut => take(),
+            Op::Fx(f) if node.inputs.is_empty() => fx::render(f, &blank(), t),
+            Op::Fx(f) => {
+                filtered(take(), input(1), |src| if node.shutter > 0 && op.moves() { self.moved(node, Rc::new(src), t) } else { fx::render(f, &src, t) })
+            }
+            Op::Text(x) if x.text.contains("{time}") => {
+                let s = t.max(0) / (crate::timeline::SEC / 100);
+                let clock = format!("{:02}:{:02}:{:02}.{:02}", s / 360_000, s / 6000 % 60, s / 100 % 60, s % 100);
+                crate::text::render(&crate::text::Text { text: x.text.replace("{time}", &clock), ..x.clone() }, w, h)
+            }
+            // shortcut: what's outside the frame isn't drawn, so it can't smear in; draw with a margin if titles flying in show it.
+            Op::Text(x) if node.shutter > 0 => {
+                let here = invert(&self.placement(node, t, w, h).0).unwrap_or(IDENTITY);
+                motion::expose(crate::text::render(x, w, h), |k| mul(&self.placement(node, node.open(t, k), w, h).0, &here), Edge::Clear)
+            }
+            Op::Text(x) => crate::text::render(x, w, h),
+            Op::Background { color } => {
+                let a = color[3];
+                Img { w, h, px: vec![[color[0] * a, color[1] * a, color[2] * a, a]; w * h] }
+            }
+            Op::Merge { mode, blend, .. } => match input(1) {
+                None => take(),
+                Some(fg) => merge(take(), &self.moved(node, fg, t), *mode, *blend, input(2).as_deref()),
+            },
+            Op::Transform(_) => self.moved(node, Rc::new(take()), t),
+            Op::ColorSpace(c) => filtered(take(), input(1), |mut out| {
+                let t = c.prepare();
+                par_rows(&mut out.px, w, |_, row| {
+                    for p in row.iter_mut() {
+                        if p[3] > 0.0 {
+                            let a = p[3];
+                            let o = t.apply([p[0] / a, p[1] / a, p[2] / a]);
+                            *p = [o[0] * a, o[1] * a, o[2] * a, a];
+                        }
+                    }
+                });
+                out
+            }),
+            Op::Invert => filtered(take(), input(1), |mut out| {
+                par_rows(&mut out.px, w, |_, row| row.iter_mut().for_each(|p| *p = [p[3] - p[0], p[3] - p[1], p[3] - p[2], p[3]]));
+                out
+            }),
+            Op::Sharpen { amount, size } => {
+                filtered(take(), input(1), |mut out| {
+                    let r = (size * h as f32 / 1080.0).round().max(1.0) as usize;
+                    let b = blur(&out, r, r);
+                    par_rows(&mut out.px, w, |y, row| {
+                        for (o, b) in row.iter_mut().zip(&b.px[y * w..]) {
+                            for c in 0..3 {
+                                o[c] = (o[c] + amount * (o[c] - b[c])).max(0.0);
+                            }
+                        }
+                    });
+                    out
+                })
+            }
+            Op::Glow { size, threshold, gain } => {
+                filtered(take(), input(1), |mut out| {
+                let mut bright = out.clone();
+                par_rows(&mut bright.px, w, |_, row| {
+                    for p in row.iter_mut() {
+                        let k = smoothstep(*threshold, 1.0, luma(*p));
+                        *p = [p[0] * k, p[1] * k, p[2] * k, 0.0];
+                    }
+                });
+                let r = (size * h as f32 / 1080.0 / 2.0).round() as usize;
+                let b = blur(&bright, r, r);
+                par_rows(&mut out.px, w, |y, row| {
+                    for (o, b) in row.iter_mut().zip(&b.px[y * w..]) {
+                        for c in 0..3 {
+                            o[c] += gain * b[c];
+                        }
+                    }
+                });
+                out
+                })
+            }
+            Op::Gradient { start, end, radial, angle } => {
+                let mut out = Img::new(w, h);
+                let (ca, sa) = (angle.to_radians().cos(), angle.to_radians().sin());
+                let aspect = w as f32 / h.max(1) as f32;
+                par_rows(&mut out.px, w, |y, row| {
+                    for (x, p) in row.iter_mut().enumerate() {
+                        let (u, v) = ((x as f32 + 0.5) / w as f32 - 0.5, (y as f32 + 0.5) / h as f32 - 0.5);
+                        let k = if *radial { ((u * aspect).hypot(v) / (0.5 * aspect.hypot(1.0))).min(1.0) } else { (u * ca - v * sa + 0.5).clamp(0.0, 1.0) };
+                        let c: [f32; 4] = std::array::from_fn(|i| start[i] + (end[i] - start[i]) * k);
+                        *p = [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
+                    }
+                });
+                out
+            }
+            Op::ChromaKey { key, tolerance, softness, spill } => {
+                let mut out = take();
+                let dom = (0..3).max_by(|&a, &b| key[a].total_cmp(&key[b])).unwrap_or(1);
+                par_rows(&mut out.px, w, |_, row| {
+                    for p in row.iter_mut() {
+                        let a = p[3];
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        let mut c = [p[0] / a, p[1] / a, p[2] / a];
+                        let d = ((c[0] - key[0]).powi(2) + (c[1] - key[1]).powi(2) + (c[2] - key[2]).powi(2)).sqrt() / 3f32.sqrt();
+                        let k = smoothstep(*tolerance, tolerance + softness, d);
+                        let others = (0..3).filter(|&i| i != dom).map(|i| c[i]).fold(0.0, f32::max);
+                        c[dom] -= spill * (c[dom] - others).max(0.0);
+                        let na = a * k;
+                        *p = [c[0] * na, c[1] * na, c[2] * na, na];
+                    }
+                });
+                out
+            }
+            Op::LumaKey { low, high, invert } => {
+                let mut out = take();
+                par_rows(&mut out.px, w, |_, row| {
+                    for p in row.iter_mut() {
+                        let a = p[3];
+                        let l = if a > 0.0 { luma(*p) / a } else { 0.0 };
+                        let k = smoothstep(*low, *high, l);
+                        let k = if *invert { 1.0 - k } else { k };
+                        *p = p.map(|v| v * k);
+                    }
+                });
+                out
+            }
+            Op::Vignette { amount, size, softness } => filtered(take(), input(1), |mut out| {
+                par_rows(&mut out.px, w, |y, row| {
+                    for (x, p) in row.iter_mut().enumerate() {
+                        let (u, v) = ((x as f32 + 0.5) / w as f32 * 2.0 - 1.0, (y as f32 + 0.5) / h as f32 * 2.0 - 1.0);
+                        let k = 1.0 - amount * smoothstep(*size, size + softness, u.hypot(v) / 2f32.sqrt());
+                        p[0] *= k;
+                        p[1] *= k;
+                        p[2] *= k;
+                    }
+                });
+                out
+            }),
+            Op::Grain { amount, size } => filtered(take(), input(1), |mut out| {
+                let (cell, seed) = (size.max(1.0), (t / 100_000) as u32); // a new pattern every 10 ms of source time
+                par_rows(&mut out.px, w, |y, row| {
+                    for (x, p) in row.iter_mut().enumerate() {
+                        let n = amount * noise((x as f32 / cell) as u32, (y as f32 / cell) as u32, seed) * p[3];
+                        for c in 0..3 {
+                            p[c] = (p[c] + n).max(0.0);
+                        }
+                    }
+                });
+                out
+            }),
+            Op::Dissolve { mix } => match input(1) {
+                None => take(),
+                Some(fg) => {
+                    let (mut out, fg): (Img, &Img) = (take(), &fg);
+                    let k = mix.clamp(0.0, 1.0);
+                    par_rows(&mut out.px, w, |y, row| {
+                        for (o, f) in row.iter_mut().zip(&fg.px[y * w..]) {
+                            *o = std::array::from_fn(|i| o[i] + (f[i] - o[i]) * k);
+                        }
+                    });
+                    out
+                }
+            },
+            Op::Fade(f) => {
+                let mut src = take();
+                let k = crate::timeline::fade_gain(t, *f);
+                if k < 1.0 {
+                    par_rows(&mut src.px, w, |_, row| row.iter_mut().for_each(|p| *p = p.map(|c| c * k)));
+                }
+                src
+            }
+            Op::Inspector(f) => {
+                let mut src = take();
+                let (x0, x1) = ((f.crop[0] * w as f32) as usize, w - ((f.crop[1] * w as f32) as usize).min(w));
+                let (y0, y1) = ((f.crop[2] * h as f32) as usize, h - ((f.crop[3] * h as f32) as usize).min(h));
+                let k = f.opacity.clamp(0.0, 1.0);
+                par_rows(&mut src.px, w, |y, row| {
+                    for (x, p) in row.iter_mut().enumerate() {
+                        *p = if x < x0 || x >= x1 || y < y0 || y >= y1 { [0.0; 4] } else { p.map(|c| c * k) };
+                    }
+                });
+                self.moved(node, Rc::new(src), t)
+            }
+            Op::Blur { size, lock } => {
+                let r = |s: f32| (s.max(0.0) * h as f32 / 1080.0 / 2.0).round() as usize;
+                filtered(take(), input(1), |src| blur(&src, r(size[0]), r(if *lock { size[0] } else { size[1] })))
+            }
+            Op::ColorCorrect { lift, gamma, gain, contrast, saturation } => filtered(take(), input(1), |mut out| {
+                let (lift, gamma, gain, contrast, sat) = (*lift, gamma.max(0.01), *gain, *contrast, *saturation);
+                par_rows(&mut out.px, w, |_, row| {
+                    for p in row.iter_mut() {
+                        let a = p[3];
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        let mut c = [p[0] / a, p[1] / a, p[2] / a];
+                        for v in &mut c {
+                            *v = *v * gain + lift * (1.0 - *v);
+                            *v = (*v - 0.5) * contrast + 0.5;
+                            // Kept within a generous HDR range: extreme settings would otherwise overflow to inf/NaN.
+                            *v = v.clamp(0.0, 16.0).powf(1.0 / gamma).min(16.0);
+                        }
+                        let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                        *p = [(l + (c[0] - l) * sat) * a, (l + (c[1] - l) * sat) * a, (l + (c[2] - l) * sat) * a, a];
+                    }
+                });
+                out
+            }),
+            Op::Smart(m) => {
+                let mut img = take();
+                // Straight brightness: the picture may already have see-through parts.
+                if let Some(k) = m.coverage(t, w, h, |i| luma(img.px[i]) / img.px[i][3].max(1e-3)) {
+                    img.px.iter_mut().zip(k).for_each(|(p, k)| *p = p.map(|v| v * k));
+                }
+                img
+            }
+            Op::Polygon(p) if p.open && fed => take(), // still being drawn
+            Op::Rectangle(_) | Op::Ellipse(_) | Op::Polygon(_) => {
+                let mut out = if let Op::Polygon(_) = &*op { node.polygon(t, w, h) } else { node.shape(t, w, h) };
+                if fed {
+                    let before = take();
+                    par_rows(&mut out.px, w, |y, row| row.iter_mut().zip(&before.px[y * w..]).for_each(|(p, b)| *p = [node.combine.of(b[3], p[3]); 4]));
+                }
+                out
+            }
+            Op::Tracker(PointTrack { operation: PointOp::None, .. }) | Op::PlanarTracker(Planar { operation: PlanarOp::Track, .. }) => take(),
+            Op::Tracker(PointTrack { operation: PointOp::Stabilize, .. }) | Op::PlanarTracker(Planar { operation: PlanarOp::Steady, .. }) | Op::PlanarTransform { .. } => self.moved(node, Rc::new(take()), t),
+            // Match Move and Corner Pin put the foreground over the background.
+            Op::Tracker(_) | Op::PlanarTracker(_) => match input(1) {
+                None => take(),
+                Some(fg) => merge(take(), &self.moved(node, fg, t), Blend::Normal, 1.0, None),
+            },
+        };
+        let (out, left) = (Rc::new(out), self.uses(id));
+        if left > 1 {
+            done.insert(id, (out.clone(), left - 1));
+        }
+        out
+    }
+}
+
+/// A clip's look over one decoded frame (straight RGBA bytes): composition (at `view`, or its output), then grade.
+pub fn process(rgba: Cow<[u8]>, w: usize, h: usize, t: i64, comp: Option<&Comp>, view: Option<u32>, grade: Option<&Grade>) -> Vec<u8> {
+    let mut out = match comp {
+        Some(c) if !c.is_passthrough(view) => c.render(Img::from_rgba(&rgba, w, h), t, view).to_rgba(),
+        _ => rgba.into_owned(),
+    };
+    if let Some(g) = grade.filter(|g| !g.is_identity()) {
+        g.apply_rgba(&mut out, w, t);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid(w: usize, h: usize, c: [f32; 4]) -> Img {
+        Img { w, h, px: vec![c; w * h] }
+    }
+
+    /// A dark 100x10 frame with one white column at `x`; and where the brightest column ended up.
+    fn column(x: usize) -> Img {
+        let mut img = solid(100, 10, [0.0, 0.0, 0.0, 1.0]);
+        for y in 0..10 {
+            img.px[y * 100 + x] = [1.0; 4];
+        }
+        img
+    }
+    fn brightest(img: &Img) -> usize {
+        (0..100).max_by(|&a, &b| img.px[5 * 100 + a][0].total_cmp(&img.px[5 * 100 + b][0])).unwrap()
+    }
+
+    /// Every tracker operation renders the motion it tracked (paths made by hand: 0.1 to the right at t=1).
+    #[test]
+    fn wires_find_their_input_and_nodes_move_between_wires() {
+        let mut c = Comp::new();
+        let (media, out) = (c.nodes.iter().find(|n| n.op == Op::MediaIn).unwrap().id, c.output().unwrap());
+        let shape = c.add(Op::Rectangle(Shape::default()), [0.0; 2]);
+        let blur = c.add(Op::Blur { size: [1.0; 2], lock: true }, [0.0; 2]);
+        let merge = c.add(Op::Merge { mode: Blend::Normal, blend: 1.0, xform: Xform::default() }, [0.0; 2]);
+        // Background, then foreground, then the background again; shapes to the mask, also when blurred.
+        assert_eq!(c.best_input(media, merge), Some(0));
+        assert!(c.connect(media, merge, 0));
+        assert_eq!(c.best_input(media, merge), Some(1));
+        assert!(c.connect(media, merge, 1));
+        assert_eq!((c.best_input(media, merge), c.best_input(shape, merge)), (Some(0), Some(2)));
+        assert!(c.connect(shape, blur, 0));
+        assert_eq!((c.best_input(blur, merge), c.best_input(shape, out), c.best_input(media, shape)), (Some(2), Some(0), None));
+
+        // Media In → Merge → Media Out: taken out, the chain closes and the merge keeps its foreground.
+        assert!(c.connect(merge, out, 0));
+        c.detach(merge);
+        assert_eq!((c.node(out).unwrap().inputs[0], &c.node(merge).unwrap().inputs[..]), (Some(media), &[None, Some(media), None][..]));
+        assert!(c.insert_into(merge, media, out, 0));
+        assert_eq!((c.node(out).unwrap().inputs[0], c.node(merge).unwrap().inputs[0]), (Some(merge), Some(media)));
+        // A generator has no way in, and a node can't go upstream of what feeds it: nothing changes.
+        c.detach(merge);
+        let before = c.clone();
+        assert!(!c.insert_into(shape, media, out, 0));
+        let filter = c.add(Op::Invert, [0.0; 2]);
+        assert!(c.connect(media, filter, 0) && c.connect(filter, merge, 1));
+        let with = c.clone();
+        assert!(!c.insert_into(merge, media, filter, 0));
+        assert!(c == with && before.nodes.len() + 1 == c.nodes.len());
+    }
+
+    /// Every node that moves something smears it while its shutter is open, and only while it moves.
+    #[test]
+    fn motion_blur_smears_what_moves() {
+        let width = |img: &Img| (0..img.w).filter(|&x| img.px[img.w * (img.h / 2) + x][..].iter().any(|v| *v > 0.1 && *v < 0.95)).count();
+        let sec = crate::timeline::SEC;
+        // Half the frame a second from left to right, the shutter open for a tenth of a second: 10 of 200 pixels.
+        let slide = |op: Op, media: bool| {
+            let mut c = Comp::new();
+            let id = c.add(op, [0.0; 2]);
+            let src = c.nodes[0].id;
+            match c.node(id).unwrap().inputs.len() {
+                _ if c.is_shape(id) => drop(c.connect(id, c.output().unwrap(), 0)),
+                0 => drop(c.connect(id, c.output().unwrap(), 0)),
+                n => {
+                    c.insert_after(src, id);
+                    if n > 1 && media {
+                        let bg = c.add(Op::Background { color: [0.0, 0.0, 0.0, 1.0] }, [0.0; 2]);
+                        c.connect(bg, id, 0);
+                        c.connect(src, id, 1);
+                    }
+                }
+            }
+            let n = c.node_mut(id).unwrap();
+            if n.op.values().iter().any(|v| v.0 == "Center X") {
+                n.anim.insert("Center X".into(), Curve { keys: [(0, 0.25), (sec, 0.75)].map(|(t, v)| crate::anim::Key { t, v, interp: crate::anim::Interp::Linear }).into() });
+            }
+            (c, id)
+        };
+        let track: BTreeMap<i64, [f32; 2]> = (0..=30).map(|i| (i * sec / 30, [0.25 + i as f32 / 60.0, 0.5])).collect();
+        let plane = Planar { operation: PlanarOp::CornerPin, polygon: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], track: (0..=30).map(|i| (i * sec / 30, translate(i as f64 / 60.0 - 0.25, 0.0))).collect(), ..Planar::default() };
+        for (op, media) in [
+            (Op::Transform(Xform::default()), false),
+            (Op::Merge { mode: Blend::Normal, blend: 1.0, xform: Xform::default() }, true),
+            (Op::Inspector(ClipFx::default()), false),
+            (Op::Rectangle(Shape { size: [0.2, 0.4], softness: 0.0, ..Shape::default() }), false),
+            (Op::Text(crate::text::Text { text: "I".into(), size: 0.6, ..Default::default() }), false),
+            (Op::Tracker(PointTrack { operation: PointOp::MatchMove, center: [0.5, 0.5], path: track, ..PointTrack::default() }), true),
+            (Op::PlanarTracker(plane), true),
+        ] {
+            let (mut c, id) = slide(op, media);
+            let mut img = Img::new(200, 112);
+            (0..112).for_each(|y| (90..110).for_each(|x| img.px[y * 200 + x] = [1.0; 4]));
+            let name = c.node(id).unwrap().op.label();
+            assert!(c.node(id).unwrap().op.moves(), "{name}");
+            let still = width(&c.render(img.clone(), sec / 2, None));
+            c.node_mut(id).unwrap().shutter = sec / 10;
+            let blurred = width(&c.render(img.clone(), sec / 2, None));
+            assert!(blurred >= still + 12 && blurred <= still + 24, "{name}: {still} then {blurred}");
+            if !c.node(id).unwrap().anim.is_empty() {
+                let after = width(&c.render(img, 2 * sec, None));
+                assert!(after <= still + 2, "{name}: it stands still by then, {after}");
+            }
+        }
+        // The shake comes with it; saved projects without the setting have none.
+        let mut c = Comp::new();
+        let id = c.add_effect(Op::Fx(Fx::named("Camera Shake")));
+        assert_eq!(c.node(id).unwrap().shutter, SHUTTER);
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(serde_json::from_str::<Comp>(&text).unwrap() == c);
+        assert_eq!(serde_json::from_str::<Comp>(&text.replace(&format!(",\"shutter\":{SHUTTER}"), "")).unwrap().node(id).unwrap().shutter, 0);
+    }
+
+    #[test]
+    fn tracker_operations_move_the_picture() {
+        let one = |op: Op, fg: bool| {
+            let mut c = Comp::new();
+            let id = c.add(op, [0.0, 0.0]);
+            let src = c.nodes[0].id; // Media In
+            c.insert_after(src, id);
+            if fg {
+                let bg = c.add(Op::Background { color: [0.0, 0.0, 0.0, 1.0] }, [0.0, 0.0]);
+                c.connect(bg, id, 0);
+                c.connect(src, id, 1); // the clip is the foreground
+            }
+            c
+        };
+        let point = |op| {
+            let mut p = PointTrack { operation: op, reference: Some(0), ..PointTrack::default() };
+            p.path.insert(0, [0.5, 0.5]);
+            p.path.insert(1, [0.6, 0.5]);
+            Op::Tracker(p)
+        };
+        // Stabilize: a feature that moved to x=60 is put back at its home, x=50.
+        assert_eq!(brightest(&one(point(PointOp::Stabilize), false).render(column(60), 1, None)), 50);
+        // Match Move: the foreground follows the point, 50 → 60.
+        assert_eq!(brightest(&one(point(PointOp::MatchMove), true).render(column(50), 1, None)), 60);
+
+        let planar = |op| {
+            let mut p = Planar { operation: op, reference: Some(0), ..Planar::default() };
+            p.track.insert(0, IDENTITY);
+            p.track.insert(1, translate(0.1, 0.0));
+            p
+        };
+        // Steady: undoes the surface's motion.
+        assert_eq!(brightest(&one(Op::PlanarTracker(planar(PlanarOp::Steady)), false).render(column(60), 1, None)), 50);
+        // Corner Pin: the foreground (whole frame) is pinned into the tracked quad, which moved 0.1.
+        let mut pin = planar(PlanarOp::CornerPin);
+        pin.polygon = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        assert_eq!(brightest(&one(Op::PlanarTracker(pin), true).render(column(50), 1, None)), 60);
+        // Planar Transform: moves its input like the tracked surface (and back when inverted).
+        for (inv, want) in [(false, 60), (true, 40)] {
+            let mut c = one(Op::PlanarTracker(planar(PlanarOp::Track)), false);
+            let tracker = c.nodes.last().unwrap().id;
+            let pt = c.add(Op::PlanarTransform { tracker: Some(tracker), invert: inv }, [0.0, 0.0]);
+            c.insert_after(tracker, pt);
+            assert_eq!(brightest(&c.render(column(50), 1, None)), want, "invert {inv}");
+        }
+    }
+
+    /// Every outline, pills and thin slivers included, is convex with no tiny edges (egui spikes on those).
+    #[test]
+    fn rounded_outlines_have_no_spikes() {
+        assert!(rounded_outline(-0.75, 20.0, 3.0, 4.0, 10).iter().all(|p| p[0] == 0.0), "thinner than nothing");
+        for (hw, hh, r) in [(1.5, 6.0, 1.5), (6.0, 1.5, 1.5), (1.5, 1.5, 1.5), (40.0, 10.0, 10.0), (40.0, 30.0, 8.0), (2.0, 9.0, 0.0), (5.0, 5.0, 99.0)] {
+            let pts = rounded_outline(hw, hh, r, 4.0, 10);
+            let n = pts.len();
+            for i in 0..n {
+                let (a, b, c) = (pts[i], pts[(i + 1) % n], pts[(i + 2) % n]);
+                assert!((b[0] - a[0]).hypot(b[1] - a[1]) > 0.01, "{hw}x{hh} r{r}: tiny edge at {i}");
+                let cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+                assert!(cross >= -1e-4, "{hw}x{hh} r{r}: turns back at {i}: {a:?} {b:?} {c:?}");
+                assert!(a[0].abs() <= hw + 1e-3 && a[1].abs() <= hh + 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn clip_fx_resets_one_part_and_its_keys() {
+        let mut c = Comp::new();
+        let id = c.inspector();
+        let n = c.node_mut(id).unwrap();
+        if let Op::Inspector(f) = &mut n.op {
+            f.xform.center = [0.2, 0.7];
+            f.xform.size = 2.0;
+            f.xform.flip_h = true;
+            f.crop = [0.1, 0.0, 0.2, 0.0];
+            f.opacity = 0.5;
+        }
+        let mut k = crate::anim::Curve::default();
+        k.set(0, 1.5);
+        n.anim.insert("Size".into(), k.clone());
+        n.anim.insert("Crop Left".into(), k);
+        assert!(c.reset_clip_fx(FxPart::Transform));
+        let n = c.node(id).unwrap();
+        let Op::Inspector(f) = &n.op else { panic!() };
+        assert_eq!(f.xform, Xform::default(), "position, zoom, rotation and flips are back");
+        assert_eq!((f.crop, f.opacity), ([0.1, 0.0, 0.2, 0.0], 0.5), "crop and opacity untouched");
+        assert_eq!(n.anim.keys().collect::<Vec<_>>(), ["Crop Left"], "the zoom keys went, the crop's stayed");
+        assert!(!c.reset_clip_fx(FxPart::Transform), "nothing left to reset");
+        assert!(c.reset_clip_fx(FxPart::Crop) && c.reset_clip_fx(FxPart::Opacity));
+        assert!(c.is_passthrough(None), "all reset: the clip renders untouched");
+    }
+
+    #[test]
+    fn squircle_corners_sit_between_square_and_round() {
+        // Points of the outline lie on |x|^n + |y|^n = r^n around their corner centre.
+        let pts = rounded_outline(10.0, 5.0, 4.0, 4.0, 8);
+        assert_eq!(pts.len(), 36);
+        let p = pts[4]; // halfway round the top-right corner, centred at (6, -1)
+        let (dx, dy) = (p[0] - 6.0, p[1] + 1.0);
+        assert!((dx.abs().powi(4) + dy.abs().powi(4) - 4f32.powi(4)).abs() < 1e-2, "{p:?}");
+        // A squircle mask covers more of the corner than a circular one, less than a square.
+        let cover = |sq: bool, corner: f32| {
+            let s = Shape { size: [1.0, 1.0], corner, squircle: sq, softness: 0.0, ..Shape::default() };
+            s.render(100, 100, false).px.iter().filter(|p| p[3] > 0.5).count()
+        };
+        let (round, squircle, square) = (cover(false, 0.3), cover(true, 0.3), cover(false, 0.0));
+        assert!(round < squircle && squircle < square, "{round} < {squircle} < {square}");
+    }
+
+    /// Every node, with every value at its minimum, maximum, zero and far outside, on tiny and odd-sized frames:
+    /// no panics, and only finite pixels come out (a NaN would blank the frame or a whole render).
+    /// The usual formulas, on solid colours, and nothing changes where the picture on top is clear.
+    #[test]
+    fn blend_modes_match_their_formulas() {
+        let px = |c: [f32; 4]| Img { w: 1, h: 1, px: vec![c] };
+        let (b, f) = ([0.2, 0.6, 0.9, 1.0], [0.5, 0.25, 0.8, 1.0]);
+        for (mode, want) in [
+            (Blend::Overlay, [0.2, 0.4, 0.96]),
+            (Blend::HardLight, [0.2, 0.3, 0.96]),
+            (Blend::SoftLight, [0.2, 0.48, 0.929_210]),
+            (Blend::ColorDodge, [0.4, 0.8, 1.0]),
+            (Blend::ColorBurn, [0.0, 0.0, 0.875]),
+            (Blend::Subtract, [0.0, 0.35, 0.1]),
+        ] {
+            let o = merge(px(b), &px(f), mode, 1.0, None).px[0];
+            assert!((0..3).all(|i| (o[i] - want[i]).abs() < 1e-4), "{mode:?}: {o:?}");
+        }
+        for mode in Blend::ALL {
+            assert_eq!(merge(px(b), &px([0.0; 4]), mode, 1.0, None).px[0], b);
+            let o = merge(px([0.0; 4]), &px(f), mode, 1.0, None).px[0];
+            assert!((0..4).all(|i| (o[i] - f[i]).abs() < 1e-5), "{mode:?} over nothing: {o:?}");
+        }
+    }
+
+    #[test]
+    fn polygons_cover_what_they_go_round() {
+        let (w, h) = (200, 100);
+        let square = Polygon { points: vec![[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]], open: false, ..Default::default() };
+        let area = |p: &Polygon, shutter: i64, anim: &[(&str, Curve)]| {
+            let mut c = Comp::new();
+            let id = c.add(Op::Polygon(p.clone()), [0.0; 2]);
+            let n = c.node_mut(id).unwrap();
+            n.shutter = shutter;
+            n.anim = anim.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+            let img = n.polygon(crate::timeline::SEC, w, h);
+            (img.px.iter().map(|p| p[3]).sum::<f32>() / (w * h) as f32, img)
+        };
+        assert!((area(&square, 0, &[]).0 - 0.25).abs() < 1e-4);
+        assert!((area(&Polygon { invert: true, ..square.clone() }, 0, &[]).0 - 0.75).abs() < 1e-4);
+        assert!((area(&Polygon { softness: 0.2, ..square.clone() }, 0, &[]).0 - 0.25).abs() < 0.01, "a soft edge keeps the size");
+        assert!((area(&Polygon { xform: Xform { size: 0.5, ..Default::default() }, ..square.clone() }, 0, &[]).0 - 0.0625).abs() < 1e-3);
+        let round = area(&Polygon { smooth: true, ..square.clone() }, 0, &[]).0;
+        assert!(round > 0.26 && round < 0.4, "curves bulge past the straight sides: {round}");
+        assert_eq!(area(&Polygon { open: true, ..square.clone() }, 0, &[]).0, 1.0, "nothing is hidden while it's drawn");
+        // Moving, its edges smear and its size stays.
+        let mut go = Curve::default();
+        go.set(0, 0.2);
+        go.set(2 * crate::timeline::SEC, 0.8);
+        let (size, img) = area(&square, crate::timeline::SEC / 5, &[("Center X", go)]);
+        assert!((size - 0.25).abs() < 1e-3 && img.px[50 * w + 50][3] > 0.2 && img.px[50 * w + 50][3] < 0.8, "{size} {:?}", img.px[50 * w + 50]);
+    }
+
+    #[test]
+    fn every_node_survives_extreme_settings() {
+        let mut bad = Vec::new();
+        for (_, op) in Op::catalog() {
+            // 3 and 4: far outside the slider, as typed numbers or overshooting Smooth keyframes can give.
+            for setting in 0..5 {
+                let mut op = op.clone();
+                for p in op.params() {
+                    *p.value = match setting {
+                        0 => *p.range.start(),
+                        1 => *p.range.end(),
+                        2 => 0.0,
+                        3 => p.range.end() * 10.0 + 5.0,
+                        _ => -(p.range.end().abs() * 10.0 + 5.0),
+                    };
+                }
+                for (w, h) in [(1, 1), (2, 1), (1, 3), (7, 5), (33, 17)] {
+                    let mut comp = Comp::new();
+                    let id = comp.add(op.clone(), [0.0, 0.0]);
+                    let src = comp.nodes[0].id;
+                    comp.insert_after(src, id);
+                    comp.node_mut(id).unwrap().shutter = if setting % 2 == 0 { crate::timeline::SEC } else { 0 };
+                    let label = format!("{} setting {setting} at {w}x{h}", op.label());
+                    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| comp.render(solid(w, h, [0.6, 0.3, 0.1, 1.0]), 12_345_678, None)));
+                    match out {
+                        Err(_) => bad.push(format!("{label}: panicked")),
+                        Ok(img) if img.px.iter().flatten().any(|v| !v.is_finite()) => bad.push(format!("{label}: non-finite pixels")),
+                        Ok(img) if img.px.len() != w * h => bad.push(format!("{label}: {} pixels", img.px.len())),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn new_nodes_do_what_they_say() {
+        // One node between Media In and Out, over a 20x10 frame of `c`.
+        let run = |op: Op, c: [f32; 4]| {
+            let mut comp = Comp::new();
+            let id = comp.add(op, [0.0, 0.0]);
+            let src = comp.nodes[0].id;
+            comp.insert_after(src, id);
+            comp.render(solid(20, 10, c), 0, None)
+        };
+        let close = |a: [f32; 4], b: [f32; 4]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 0.02);
+        assert!(close(run(Op::Invert, [0.2, 0.5, 1.0, 1.0]).px[0], [0.8, 0.5, 0.0, 1.0]));
+        let green = [0.1, 0.9, 0.1, 1.0];
+        let key = Op::ChromaKey { key: [0.0, 1.0, 0.0], tolerance: 0.3, softness: 0.1, spill: 0.5 };
+        assert_eq!(run(key.clone(), green).px[0][3], 0.0, "green is keyed out");
+        assert_eq!(run(key, [0.9, 0.2, 0.2, 1.0]).px[0][3], 1.0, "red stays");
+        let lk = Op::LumaKey { low: 0.3, high: 0.4, invert: false };
+        assert_eq!(run(lk.clone(), [0.1, 0.1, 0.1, 1.0]).px[0][3], 0.0);
+        assert_eq!(run(lk, [0.9, 0.9, 0.9, 1.0]).px[0][3], 1.0);
+        let v = run(Op::Vignette { amount: 1.0, size: 0.2, softness: 0.3 }, [1.0; 4]);
+        assert!(v.px[0][0] < 0.2 && v.px[5 * 20 + 10][0] > 0.95, "dark corner, bright middle");
+        let g = run(Op::Gradient { start: [0.0, 0.0, 0.0, 1.0], end: [1.0, 1.0, 1.0, 1.0], radial: false, angle: 0.0 }, [0.0; 4]);
+        assert!(g.px[0][0] < 0.1 && g.px[19][0] > 0.9, "black on the left to white on the right");
+        let flat = run(Op::Sharpen { amount: 2.0, size: 3.0 }, [0.5, 0.5, 0.5, 1.0]);
+        assert!(close(flat.px[25], [0.5, 0.5, 0.5, 1.0]), "nothing to sharpen in a flat frame");
+        let glow = run(Op::Glow { size: 4.0, threshold: 0.5, gain: 1.0 }, [0.9, 0.9, 0.9, 1.0]);
+        assert!(glow.px[25][0] > 0.9, "bright frames glow brighter");
+        let grain = run(Op::Grain { amount: 0.2, size: 1.0 }, [0.5, 0.5, 0.5, 1.0]);
+        assert!(grain.px.iter().any(|p| p[0] > 0.55) && grain.px.iter().any(|p| p[0] < 0.45), "noise both ways");
+
+        let mut c = Comp::new();
+        let d = c.add(Op::Dissolve { mix: 0.25 }, [0.0, 0.0]);
+        let bg = c.add(Op::Background { color: [1.0, 0.0, 0.0, 1.0] }, [0.0, 0.0]);
+        let src = c.nodes[0].id;
+        c.insert_after(src, d);
+        c.connect(bg, d, 0);
+        c.connect(src, d, 1);
+        assert!(close(c.render(solid(4, 4, [0.0, 0.0, 1.0, 1.0]), 0, None).px[0], [0.75, 0.0, 0.25, 1.0]));
+    }
+
+    #[test]
+    fn inspector_node_crops_fades_and_is_free_when_untouched() {
+        let mut c = Comp::new();
+        let id = c.inspector();
+        assert_eq!(c.inspector(), id, "one per clip");
+        assert!(c.is_passthrough(None), "untouched: no processing");
+        let Op::Inspector(f) = &mut c.node_mut(id).unwrap().op else { panic!() };
+        f.crop[0] = 0.5;
+        f.opacity = 0.5;
+        assert!(!c.is_passthrough(None));
+        let out = c.render(solid(4, 2, [1.0, 1.0, 1.0, 1.0]), 0, None);
+        assert_eq!(out.px[0], [0.0; 4], "left half cropped away");
+        assert!((out.px[3][0] - 0.5).abs() < 0.01, "right half at half opacity: {:?}", out.px[3]);
+    }
+
+    #[test]
+    fn animated_values_render_and_edit_as_keys() {
+        use crate::timeline::SEC;
+        let mut c = Comp::new();
+        let bg = c.add(Op::Background { color: [0.0, 0.0, 0.0, 1.0] }, [0.0, 0.0]);
+        c.connect(bg, c.output().unwrap(), 0);
+        let n = c.node_mut(bg).unwrap();
+        n.split_group("Color"); // Red animates on its own
+        n.toggle_key("Red", 0);
+        let mut at_end = n.op_at(SEC).into_owned();
+        at_end.set("Red", 1.0);
+        n.edit_at(SEC, at_end); // the Red curve exists, so this adds a key
+        n.anim.get_mut("Red").unwrap().keys[0].interp = crate::anim::Interp::Linear;
+        let mut green = n.op_at(SEC).into_owned();
+        green.set("Green", 0.25);
+        n.edit_at(SEC, green); // Green isn't animated: a plain setting
+        assert_eq!(n.anim["Red"].keys.len(), 2);
+        let px = |t| c.render(solid(4, 4, [0.0; 4]), t, None).px[0];
+        assert_eq!(px(SEC / 2), [0.5, 0.25, 0.0, 1.0]);
+        assert_eq!(px(5 * SEC), [1.0, 0.25, 0.0, 1.0]);
+        // Removing the last key leaves the value it had there.
+        let n = c.node_mut(bg).unwrap();
+        n.toggle_key("Red", 0);
+        n.toggle_key("Red", SEC);
+        assert!(n.anim.is_empty() && n.op.values()[0] == ("Red", 1.0));
+    }
+
+    #[test]
+    fn multi_part_values_key_together_until_split() {
+        let mut c = Comp::new();
+        let tr = c.add(Op::Transform(Xform::default()), [0.0, 0.0]);
+        let n = c.node_mut(tr).unwrap();
+        n.toggle_key("Center X", 0);
+        assert_eq!(n.anim.keys().collect::<Vec<_>>(), ["Center X", "Center Y"], "one key for the whole point");
+        let mut moved = n.op_at(10).into_owned();
+        moved.set("Center Y", 0.9); // only Y changes, but the point gets one key
+        n.edit_at(10, moved);
+        assert_eq!((n.anim["Center X"].keys.len(), n.anim["Center Y"].keys.len()), (2, 2));
+        // Split: each part keys alone.
+        n.split_group("Center");
+        let mut moved = n.op_at(20).into_owned();
+        moved.set("Center X", 0.1);
+        n.edit_at(20, moved);
+        assert_eq!((n.anim["Center X"].keys.len(), n.anim["Center Y"].keys.len()), (3, 2));
+        // Joining again lines the keys back up.
+        n.join_group("Center");
+        assert_eq!(n.anim["Center Y"].keys.iter().map(|k| k.t).collect::<Vec<_>>(), [0, 10, 20]);
+        assert!((n.anim["Center Y"].value(20).unwrap() - 0.9).abs() < 1e-6, "without changing the motion");
+        n.toggle_key("Center Y", 20);
+        assert_eq!((n.anim["Center X"].keys.len(), n.anim["Center Y"].keys.len()), (2, 2), "removed as one");
+    }
+
+    /// A Merge takes the background's place in what it fed, and nothing goes round in a loop.
+    #[test]
+    fn merging_over_a_node_keeps_the_wires_whole() {
+        let mut c = Comp::new();
+        let (media, out) = (c.nodes[0].id, c.output().unwrap());
+        let blur = c.add(Op::Blur { size: [1.0; 2], lock: true }, [0.0; 2]);
+        c.insert_after(media, blur);
+        let text = c.add(Op::Text(Default::default()), [0.0; 2]);
+        let m = c.merge_over(blur, text);
+        assert_eq!((&c.node(m).unwrap().inputs[..], c.node(out).unwrap().inputs[0]), (&[Some(blur), Some(text), None][..], Some(m)));
+        // The background feeds the foreground: that wire stays.
+        let m2 = c.merge_over(media, blur);
+        assert_eq!((&c.node(m2).unwrap().inputs[..], c.node(blur).unwrap().inputs[0]), (&[Some(media), Some(blur), None][..], Some(media)));
+        for (i, a) in c.nodes.iter().enumerate() {
+            assert!(!a.inputs.iter().flatten().any(|&i| c.depends(i, a.id)), "a loop through {}", a.name);
+            assert!(c.nodes[..i].iter().all(|b| a.pos != b.pos || [&a.name, &b.name].iter().all(|n| *n != "Merge1" && *n != "Merge2")));
+        }
+    }
+
+    /// Another file's picture in a composition: fitted into the frame, laid over just the wire it was put on, clear when missing.
+    #[test]
+    fn other_clips_run_along() {
+        let mut c = Comp::new();
+        let (media, out) = (c.nodes[0].id, c.output().unwrap());
+        let file = c.add(Op::Clip { path: "b.mp4".into(), shift: 7 }, [0.0; 2]);
+        c.merge_into(file, media, out, 0);
+        assert_eq!(c.clips().map(|c| (c.0, c.2)).collect::<Vec<_>>(), [(file, 7)]);
+        let (red, blue) = (solid(40, 20, [1.0, 0.0, 0.0, 1.0]), solid(10, 10, [0.0, 0.0, 1.0, 1.0]));
+        let img = c.render_with(red.clone(), vec![(file, blue)], 0, None);
+        assert_eq!((img.px[10 * 40 + 20], img.px[10 * 40 + 2]), ([0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]), "square, so there's clip left beside it");
+        assert_eq!(c.render(red, 0, None).px[10 * 40 + 20], [1.0, 0.0, 0.0, 1.0]);
+        assert!(c.is_opaque() && !c.is_passthrough(None));
+        c.node_mut(file).unwrap().off = true;
+        assert_eq!(c.clips().count(), 0);
+    }
+
+    /// A polygon's points move from key to key, and a point added or removed is so in all of them.
+    #[test]
+    fn polygon_shapes_move_between_keys() {
+        let mut c = Comp::new();
+        let square = |x: f32| vec![[x, 0.2], [x + 0.2, 0.2], [x + 0.2, 0.8], [x, 0.8]];
+        let id = c.add(Op::Polygon(Polygon { points: square(0.1), open: false, ..Default::default() }), [0.0; 2]);
+        let n = c.node_mut(id).unwrap();
+        fn poly(n: &mut Node) -> &mut Polygon { if let Op::Polygon(p) = &mut n.op { p } else { unreachable!() } }
+        let x = |n: &Node, t| if let Op::Polygon(p) = &*n.op_at(t) { p.points[0][0] } else { unreachable!() };
+        poly(n).move_point(0, [0.0, 0.2], 50);
+        assert_eq!((x(n, 0), x(n, 90), n.animated()), (0.0, 0.0, false), "still, as in older projects");
+        poly(n).move_point(0, [0.1, 0.2], 0);
+        n.toggle_key(SHAPE, 100);
+        for i in 0..4 {
+            poly(n).move_point(i, square(0.7)[i], 200);
+        }
+        assert!((x(n, 0) - 0.1).abs() < 1e-6 && (x(n, 150) - 0.4).abs() < 1e-6 && (x(n, 999) - 0.7).abs() < 1e-6);
+        // Looking at it in the inspector changes nothing; a setting changed there leaves the shapes alone.
+        let was = n.clone();
+        n.edit_at(150, n.op_at(150).into_owned());
+        assert_eq!(*n, was);
+        poly(n).add_point(3, 0.5);
+        assert!(poly(n).keys.values().all(|s| s.len() == 5) && (poly(n).keys[&200][4][1] - 0.5).abs() < 1e-6);
+        poly(n).remove_point(0);
+        assert!(poly(n).keys.values().all(|s| s.len() == 4) && poly(n).points.len() == 4);
+        n.shift(-100);
+        assert_eq!(poly(n).keys.keys().copied().collect::<Vec<_>>(), [0, 100]);
+        let saved: Node = serde_json::from_str(&serde_json::to_string(&*n).unwrap()).unwrap();
+        assert_eq!(saved, *n);
+        let last = poly(n).keys[&100].clone();
+        n.toggle_key(SHAPE, 0);
+        n.toggle_key(SHAPE, 100);
+        assert_eq!((n.animated(), &poly(n).points), (false, &last), "the last one stays as it is");
+    }
+
+    /// Masks wired one into the next add up, cut each other away or keep what they share.
+    #[test]
+    fn masks_combine() {
+        let mut c = Comp::new();
+        let rect = |x: f32, open| Op::Polygon(Polygon { points: vec![[x, 0.0], [x + 0.5, 0.0], [x + 0.5, 1.0], [x, 1.0]], open, ..Default::default() });
+        let media = c.nodes[0].id;
+        let (a, b) = (c.add(rect(0.0, false), [0.0; 2]), c.add(rect(0.25, false), [0.0; 2]));
+        let inv = c.add(Op::Invert, [0.0; 2]);
+        c.insert_after(media, inv);
+        assert_eq!((c.best_input(a, b), c.best_input(media, b), c.best_input(a, inv)), (Some(0), None, Some(1)));
+        assert!(c.connect(a, b, 0) && c.connect(b, inv, 1) && !c.connect(b, a, 0));
+        // Which quarters of the frame the inverting reaches.
+        let quarters = |c: &Comp| { let img = c.render(solid(80, 8, [0.0, 0.0, 0.0, 1.0]), 0, None); [10, 30, 50, 70].map(|x| img.px[4 * 80 + x][0].round() as u8) };
+        assert_eq!(quarters(&c), [1, 1, 1, 0]);
+        c.node_mut(b).unwrap().combine = Combine::Subtract;
+        assert_eq!(quarters(&c), [1, 0, 0, 0]);
+        c.node_mut(b).unwrap().combine = Combine::Intersect;
+        assert_eq!(quarters(&c), [0, 1, 0, 0]);
+        // Off, or not yet closed, a mask leaves the one before it alone; with all of them off there's no mask.
+        c.node_mut(b).unwrap().off = true;
+        assert_eq!(quarters(&c), [1, 1, 0, 0]);
+        c.node_mut(a).unwrap().off = true;
+        assert_eq!(quarters(&c), [1, 1, 1, 1]);
+        (c.node_mut(a).unwrap().off, c.node_mut(b).unwrap().off) = (false, false);
+        c.node_mut(b).unwrap().op = rect(0.25, true);
+        assert_eq!(quarters(&c), [1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn copied_nodes_keep_their_wires() {
+        let mut c = Comp::new();
+        let media = c.nodes[0].id;
+        let blur = c.add_effect(Op::Blur { size: [9.0; 2], lock: true });
+        let text = c.add(Op::Text(Default::default()), [0.0; 2]);
+        let m = c.merge_over(blur, text);
+        c.node_mut(blur).unwrap().toggle_key("Size", 5);
+        let board = c.copy(&[media, blur, text, m]);
+        assert_eq!(board.len(), 3, "Media In stays");
+        for target in [&mut c.clone(), &mut Comp::new()] {
+            let had = target.nodes.len();
+            let ids = target.paste(&board, [24.0, 24.0]);
+            let more = target.paste(&board, [24.0, 24.0]);
+            assert_eq!(target.nodes.len(), had + 6);
+            let n = |id: u32| target.node(id).unwrap();
+            assert_eq!((&n(ids[0]).inputs[..], &n(ids[2]).inputs[..]), (&[None, None][..], &[Some(ids[0]), Some(ids[1]), None][..]));
+            assert!(n(ids[0]).anim.contains_key("Size") && n(ids[0]).pos != n(more[0]).pos);
+            let names: BTreeSet<_> = target.nodes.iter().map(|n| (&n.name, n.id)).collect();
+            assert_eq!(names.iter().map(|n| n.0).collect::<BTreeSet<_>>().len(), target.nodes.len(), "{names:?}");
+        }
+    }
+
+    /// Switched off, a filter passes its input on; a generator or mask is as good as unplugged.
+    #[test]
+    fn nodes_switched_off_drop_out() {
+        let mut c = Comp::new();
+        let (media, out) = (c.nodes[0].id, c.output().unwrap());
+        let (white, half) = (solid(8, 4, [1.0; 4]), solid(8, 4, [0.5, 0.5, 0.5, 1.0]));
+        let bg = c.add(Op::Background { color: [1.0; 4] }, [0.0; 2]);
+        let m = c.add(Op::Merge { mode: Blend::Normal, blend: 1.0, xform: Xform::default() }, [0.0; 2]);
+        let mask = c.add(Op::Ellipse(Shape { center: [-3.0; 2], ..Default::default() }), [0.0; 2]);
+        for (a, b, k) in [(media, m, 0), (bg, m, 1), (mask, m, 2), (m, out, 0)] {
+            assert!(c.connect(a, b, k));
+        }
+        assert_eq!(c.render(half.clone(), 0, None), half, "masked away");
+        c.node_mut(mask).unwrap().off = true;
+        assert_eq!(c.render(half.clone(), 0, None), white, "no mask");
+        c.node_mut(bg).unwrap().off = true;
+        assert_eq!(c.render(half.clone(), 0, None), half, "no foreground");
+        assert_eq!(c.render(half.clone(), 0, Some(bg)), Img::new(8, 4));
+    }
+
+    #[test]
+    fn graph_wiring_refuses_loops_and_cleans_up() {
+        let mut c = Comp::new();
+        assert!(c.is_passthrough(None));
+        let (input, out) = (c.nodes[0].id, c.output().unwrap());
+        let blur = c.add(Op::Blur { size: [4.0, 4.0], lock: true }, [0.0, 0.0]);
+        let tr = c.add(Op::Transform(Xform::default()), [0.0, 0.0]);
+        assert!(c.connect(input, blur, 0) && c.connect(blur, tr, 0) && c.connect(tr, out, 0));
+        assert!(!c.connect(tr, blur, 0), "a loop");
+        assert!(!c.is_passthrough(None));
+        assert_eq!(c.node(blur).unwrap().name, "Blur1");
+        c.remove(blur);
+        assert_eq!(c.node(tr).unwrap().inputs, vec![Some(input)], "the chain closes up");
+        c.remove(tr);
+        assert!(c.is_passthrough(None), "back to the plain clip, not black");
+        // Inserting after Media In puts the node between it and whatever used it.
+        let mut c = Comp::new();
+        let cc = c.add(Op::Blur { size: [1.0, 1.0], lock: true }, [0.0, 0.0]);
+        c.insert_after(c.nodes[0].id, cc);
+        let out = c.output().unwrap();
+        assert_eq!((c.node(out).unwrap().inputs[0], c.node(cc).unwrap().inputs[0]), (Some(cc), Some(c.nodes[0].id)));
+    }
+
+    #[test]
+    fn nodes_render_what_they_should() {
+        let mut c = Comp::new();
+        let out = c.output().unwrap();
+        let media = solid(64, 36, [0.2, 0.4, 0.6, 1.0]);
+        // Half-transparent red merged over the clip.
+        let bg = c.add(Op::Background { color: [1.0, 0.0, 0.0, 0.5] }, [0.0, 0.0]);
+        let m = c.add(Op::Merge { mode: Blend::Normal, blend: 1.0, xform: Xform::default() }, [0.0, 0.0]);
+        c.connect(c.nodes[0].id, m, 0);
+        c.connect(bg, m, 1);
+        c.connect(m, out, 0);
+        let p = c.render(media.clone(), 0, None).px[100];
+        assert!((p[0] - 0.6).abs() < 1e-5 && (p[1] - 0.2).abs() < 1e-5 && (p[3] - 1.0).abs() < 1e-5, "{p:?}");
+        // Viewing a node shows that node.
+        assert_eq!(c.render(media.clone(), 0, Some(bg)).px[0], [0.5, 0.0, 0.0, 0.5]);
+
+        // Transform: moving the centre a quarter to the right moves a dot by 16 px.
+        let mut dot = Img::new(64, 36);
+        dot.px[18 * 64 + 20] = [1.0; 4];
+        let x = Xform { center: [0.75, 0.5], ..Xform::default() };
+        let moved = motion::warp(&dot, &x.matrix(64, 36), Edge::Clear);
+        assert_eq!(moved.px[18 * 64 + 36], [1.0; 4]);
+        // Blur spreads the dot but keeps its energy.
+        let b = blur(&dot, 2, 2);
+        let total: f32 = b.px.iter().map(|p| p[3]).sum();
+        assert!((total - 1.0).abs() < 1e-3 && b.px[18 * 64 + 20][3] < 0.5);
+        // Ellipse mask: inside opaque, outside clear; inverted is the reverse.
+        let e = Shape { size: [0.5, 0.5], ..Shape::default() };
+        let img = e.render(64, 36, true);
+        assert_eq!((img.px[18 * 64 + 32][3], img.px[0][3]), (1.0, 0.0));
+        assert_eq!(Shape { invert: true, ..e }.render(64, 36, true).px[0][3], 1.0);
+    }
+
+    #[test]
+    fn trackers_stabilise_and_pin() {
+        let mut dot = Img::new(40, 40);
+        dot.px[20 * 40 + 24] = [1.0; 4];
+        // The point moved 4 px right by t=10: stabilising moves the picture back.
+        let mut p = PointTrack { operation: PointOp::Stabilize, reference: Some(0), ..PointTrack::default() };
+        p.path.insert(0, [20.5 / 40.0, 20.5 / 40.0]);
+        p.path.insert(10, [24.5 / 40.0, 20.5 / 40.0]);
+        let mut c = Comp::new();
+        let (input, out) = (c.nodes[0].id, c.output().unwrap());
+        let t = c.add(Op::Tracker(p), [0.0, 0.0]);
+        c.connect(input, t, 0);
+        c.connect(t, out, 0);
+        let r = c.render(dot.clone(), 10, None);
+        assert!(r.px[20 * 40 + 20][3] > 0.99, "{:?}", r.px[20 * 40 + 20]);
+        assert_eq!(at(&c.node(t).unwrap().op.clone().tracker().unwrap().path, 5), Some([20.5 / 40.0, 20.5 / 40.0]));
+
+        // Corner pin puts a solid foreground exactly inside the tracked quad.
+        let planar = Planar { operation: PlanarOp::CornerPin, polygon: [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]], ..Planar::default() };
+        let mut c = Comp::new();
+        let (input, out) = (c.nodes[0].id, c.output().unwrap());
+        let pt = c.add(Op::PlanarTracker(planar), [0.0, 0.0]);
+        let fg = c.add(Op::Background { color: [0.0, 1.0, 0.0, 1.0] }, [0.0, 0.0]);
+        c.connect(input, pt, 0);
+        c.connect(fg, pt, 1);
+        c.connect(pt, out, 0);
+        let r = c.render(Img::new(40, 40), 0, None);
+        assert_eq!(r.px[20 * 40 + 20], [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(r.px[2 * 40 + 2], [0.0; 4]);
+    }
+
+    #[test]
+    fn nv12_of_white_and_black() {
+        // Another shape is letterboxed: a wide white picture in a square frame has black rows above and below.
+        let boxed = solid(4, 2, [1.0; 4]).to_nv12(4, 4);
+        assert_eq!((boxed[0], boxed[4], boxed[8], boxed[12]), (16, 235, 235, 16));
+        let white = solid(4, 4, [1.0; 4]).to_nv12(4, 4);
+        assert_eq!((white[0], white[16]), (235, 128));
+        let black = solid(4, 4, [0.0, 0.0, 0.0, 1.0]).to_nv12(4, 4);
+        assert_eq!(black[0], 16);
+    }
+
+    impl Op {
+        fn tracker(self) -> Option<PointTrack> {
+            if let Op::Tracker(p) = self { Some(p) } else { None }
+        }
+    }
+}
