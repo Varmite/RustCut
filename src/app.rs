@@ -684,11 +684,11 @@ impl App {
             tl_vscroll: [0.0; 2],
             tl_split: None,
             curve_channel: 0,
-            curve_kind: std::env::var("DANVINCI_CURVE").ok().and_then(|n| n.parse().ok()).unwrap_or(0),
+            curve_kind: std::env::var("RUSTCUT_CURVE").ok().and_then(|n| n.parse().ok()).unwrap_or(0),
             window_go: Vec::new(),
             color_node: 0,
-            // DANVINCI_TAB=3 (Smart Mask) etc. picks the Color page's tab, for screenshots.
-            color_tab: std::env::var("DANVINCI_TAB").ok().and_then(|n| n.parse().ok()).unwrap_or(0),
+            // RUSTCUT_TAB=3 (Smart Mask) etc. picks the Color page's tab, for screenshots.
+            color_tab: std::env::var("RUSTCUT_TAB").ok().and_then(|n| n.parse().ok()).unwrap_or(0),
             color_highlight: false,
             color_pick: None,
             color_pan: egui::Vec2::ZERO,
@@ -741,7 +741,7 @@ impl App {
             leave: false,
         };
         app.restore_panels();
-        app.effects.on |= std::env::var_os("DANVINCI_EFFECTS").is_some();
+        app.effects.on |= std::env::var_os("RUSTCUT_EFFECTS").is_some();
         app.refresh_projects(&ctx);
         // Files given on the command line open in a fresh project, laid on the timeline.
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -750,8 +750,8 @@ impl App {
             app.import(args, Then::Append);
             app.page = Page::Edit;
         }
-        // DANVINCI_OPEN=<project id> opens that project with the top clip selected and showing.
-        if let Ok(id) = std::env::var("DANVINCI_OPEN") {
+        // RUSTCUT_OPEN=<project id> opens that project with the top clip selected and showing.
+        if let Ok(id) = std::env::var("RUSTCUT_OPEN") {
             app.open_project(&id, &ctx);
             let top = app.timeline.video.iter().enumerate().rev().find_map(|(track, t)| Some((track, t.clips.first()?)));
             if let (None, Some(c)) = (&top, app.timeline.audio.first().and_then(|t| t.clips.first())) {
@@ -763,12 +763,12 @@ impl App {
                 app.timeline_mon.playhead = at;
             }
         }
-        // Open straight on a page (e.g. DANVINCI_PAGE=color) for screenshots and demos without any input.
-        if let Some(p) = std::env::var("DANVINCI_PAGE").ok().and_then(|n| PAGES.iter().find(|p| p.1.eq_ignore_ascii_case(&n))) {
+        // Open straight on a page (e.g. RUSTCUT_PAGE=color) for screenshots and demos without any input.
+        if let Some(p) = std::env::var("RUSTCUT_PAGE").ok().and_then(|n| PAGES.iter().find(|p| p.1.eq_ignore_ascii_case(&n))) {
             app.page = p.0;
         }
-        // ...and DANVINCI_SETTINGS=keyboard (etc.) opens the Settings window on that page.
-        if let Some(p) = std::env::var("DANVINCI_SETTINGS").ok().and_then(|n| settings::Page::ALL.into_iter().find(|p| p.1.eq_ignore_ascii_case(&n))) {
+        // ...and RUSTCUT_SETTINGS=keyboard (etc.) opens the Settings window on that page.
+        if let Some(p) = std::env::var("RUSTCUT_SETTINGS").ok().and_then(|n| settings::Page::ALL.into_iter().find(|p| p.1.eq_ignore_ascii_case(&n))) {
             app.settings_page = Some(p.0);
         }
         app
@@ -999,7 +999,7 @@ impl App {
         self.page = if self.media.is_empty() { Page::Media } else { Page::Edit };
         // Baseline for "Edited": what's loaded now (minus anything dropped as invalid above).
         self.saved = Some(Project { modified: p.modified, ..self.to_project() });
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} - Danvinci Dissolve", self.project_name)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} - RustCut", self.project_name)));
         self.status = format!("Opened {}", self.project_name);
     }
 
@@ -1035,7 +1035,7 @@ impl App {
         self.selection.clear();
         self.imports.clear();
         self.relinking.clear();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title("Danvinci Dissolve".into()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title("RustCut".into()));
         self.refresh_projects(ctx);
         true
     }
@@ -2646,7 +2646,7 @@ impl App {
         let rect = ui.max_rect();
         let p = ui.painter().clone();
         manager::logo(&p, pos2(rect.left() + 46.0, rect.center().y), 6.0);
-        p.text(pos2(rect.left() + 62.0, rect.center().y), Align2::LEFT_CENTER, "Danvinci Dissolve", FontId::proportional(13.0), Color32::from_gray(225));
+        p.text(pos2(rect.left() + 62.0, rect.center().y), Align2::LEFT_CENTER, "RustCut", FontId::proportional(13.0), Color32::from_gray(225));
         let w = 98.0f32.min((rect.width() - 460.0) / PAGES.len() as f32);
         let x0 = rect.center().x - w * PAGES.len() as f32 / 2.0;
         for (i, ((page, label), icon)) in PAGES.iter().zip(["pool", "timeline", "nodes", "colour", "sound", "render"]).enumerate() {
@@ -3186,7 +3186,7 @@ mod tests {
 
     #[test]
     fn peaks_follow_the_sound() {
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("peaks.mp4");
         crate::export::tests::make_clip(&path, 2);
@@ -3198,7 +3198,7 @@ mod tests {
     /// The whole app without a window: draws frames and feeds it pointer and key events.
     #[test]
     fn animations_glide_and_can_be_switched_off() {
-        let library = std::env::temp_dir().join("danvinci-test-lib-motion");
+        let library = std::env::temp_dir().join("rustcut-test-lib-motion");
         let mut r = Rig::new(&library);
         r.app.page = super::Page::Edit;
         r.step(vec![]);
@@ -3225,7 +3225,7 @@ mod tests {
         use crate::comp::{Comp, Op};
         use crate::timeline::{ClipRef, Format, Kind, SEC};
         let path = crate::ff::tests::make("look-hd.mp4", &["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=8", "-c:v", "libx264", "-preset", "veryfast", "-b:v", "20M", "-pix_fmt", "yuv420p"]).unwrap();
-        let mut r = Rig::new(&std::env::temp_dir().join("danvinci-test-lib-look"));
+        let mut r = Rig::new(&std::env::temp_dir().join("rustcut-test-lib-look"));
         r.app.import(vec![path], super::Then::Append);
         r.app.page = super::Page::Color;
         while r.app.timeline_mon.frame.is_none() {
@@ -3307,7 +3307,7 @@ mod tests {
             static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
             let _ = std::fs::remove_dir_all(library);
-            unsafe { std::env::set_var("DANVINCI_LIBRARY", library) };
+            unsafe { std::env::set_var("RUSTCUT_LIBRARY", library) };
             let ctx = egui::Context::default();
             let app = super::App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
             let mut r = Self { app, ctx, frame: eframe::Frame::_new_kittest(), time: 0.0, files: Vec::new() };
@@ -3383,7 +3383,7 @@ mod tests {
     fn effects_tab_works_end_to_end() {
         use super::effects::library;
         use crate::timeline::{ClipRef, Kind, SEC};
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rig.mp4");
         crate::export::tests::make_clip(&path, 4);
@@ -3627,7 +3627,7 @@ mod tests {
     fn the_equalizer_works_end_to_end() {
         use crate::clean::tests::write_wav;
         use crate::timeline::{ClipRef, Kind, SEC};
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tones.wav");
         // A low tone left, a high one right.
@@ -3678,7 +3678,7 @@ mod tests {
     fn viewers_zoom_pan_and_fill_the_screen() {
         use super::Page;
         use crate::timeline::{ClipRef, Kind};
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("zoom.mp4");
         crate::export::tests::make_clip(&path, 1);
@@ -3743,7 +3743,7 @@ mod tests {
     fn folders_playheads_panels_and_typing() {
         use super::{Dialog, Page, Then};
         use crate::timeline::SEC;
-        let dir = std::env::temp_dir().join("danvinci-test").join("folders");
+        let dir = std::env::temp_dir().join("rustcut-test").join("folders");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("shoot/day 1/cam a")).unwrap();
         std::fs::create_dir_all(dir.join("shoot/nothing")).unwrap();
@@ -3819,7 +3819,7 @@ mod tests {
     fn the_media_pool_picks_drags_and_deletes() {
         use super::Page;
         use crate::timeline::SEC;
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let paths: Vec<_> = (0..4).map(|i| dir.join(format!("pool-{i}.wav"))).collect();
         paths.iter().for_each(|p| crate::clean::tests::write_wav(p, &vec![0.1; 48_000], &vec![0.1; 48_000]));
@@ -3911,7 +3911,7 @@ mod tests {
     /// A change is on disk within seconds without a save, a held slider waits, and closing right after an edit keeps the edit.
     #[test]
     fn changes_are_saved_as_they_are_made() {
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         let mut r = Rig::new(&dir.join("live-library"));
         let id = r.app.open.clone().unwrap();
         let on_disk = |r: &Rig| r.app.library.load(&id).unwrap().timeline.markers.len();
@@ -3956,7 +3956,7 @@ mod tests {
     /// A disk that takes nothing: the project stays edited and open, says so, isn't lost by closing the window, and is saved once there's room.
     #[test]
     fn failed_saves_keep_the_work() {
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         let mut r = Rig::new(&dir.join("full-disk-library"));
         let id = r.app.open.clone().unwrap();
         // A folder where the new file is written first stands in for a full disk.
@@ -4006,7 +4006,7 @@ mod tests {
     #[test]
     fn the_mixer_has_a_main_fader_names_and_equalizers() {
         use crate::timeline::Kind;
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mixer.mp4");
         crate::export::tests::make_clip(&path, 2);
@@ -4078,7 +4078,7 @@ mod tests {
     #[test]
     fn clips_are_normalized_by_loudness() {
         use crate::timeline::{ClipRef, Kind, SEC};
-        let dir = std::env::temp_dir().join("danvinci-test").join("loudness");
+        let dir = std::env::temp_dir().join("rustcut-test").join("loudness");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let tone = |db: f32| -> Vec<f32> { (0..96_000).map(|i| (i as f32 * 997.0 / 48_000.0 * std::f32::consts::TAU).sin() * 10f32.powf(db / 20.0)).collect() };
@@ -4135,7 +4135,7 @@ mod tests {
     #[test]
     fn marks_and_selected_jobs_decide_what_is_rendered() {
         use crate::timeline::SEC;
-        let dir = std::env::temp_dir().join("danvinci-test").join("queue");
+        let dir = std::env::temp_dir().join("rustcut-test").join("queue");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("in.mp4");
@@ -4195,7 +4195,7 @@ mod tests {
     /// Moving over a clip in the pool shows its frames; one becomes its picture and stays it, until it's cleared.
     #[test]
     fn pool_clips_are_skimmed_and_get_poster_frames() {
-        let dir = std::env::temp_dir().join("danvinci-test").join("skim");
+        let dir = std::env::temp_dir().join("rustcut-test").join("skim");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("skimmed.mp4");
@@ -4255,7 +4255,7 @@ mod tests {
     #[test]
     fn subtitles_are_imported_edited_and_rendered() {
         use crate::timeline::{ClipRef, Kind, SEC};
-        let dir = std::env::temp_dir().join("danvinci-test").join("subtitles");
+        let dir = std::env::temp_dir().join("rustcut-test").join("subtitles");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("talk.mp4");
@@ -4371,7 +4371,7 @@ mod tests {
     #[test]
     fn frames_are_exported_as_pictures() {
         use crate::timeline::SEC;
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("frames.mp4");
         crate::export::tests::make_clip(&path, 2);
@@ -4424,7 +4424,7 @@ mod tests {
     fn moved_files_are_relinked_and_replaced() {
         use super::{Dialog, Page, Then};
         use crate::timeline::{ClipRef, Kind, SEC};
-        let dir = std::env::temp_dir().join("danvinci-test").join("relink");
+        let dir = std::env::temp_dir().join("rustcut-test").join("relink");
         let _ = std::fs::remove_dir_all(&dir);
         for d in ["was/day 1", "now/deep/day 1", "now/deep/day 2"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
@@ -4484,7 +4484,7 @@ mod tests {
     #[test]
     fn the_pool_list_sorts_and_makes_timelines() {
         use crate::timeline::SEC;
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let mut r = Rig::new(&dir.join("list-library"));
         let paths: Vec<_> = [("list-b.wav", 3), ("list-a.wav", 1), ("list-c.wav", 2)].iter().map(|&(n, s)| {
@@ -4537,7 +4537,7 @@ mod tests {
         use crate::clean::{self, Clean, tests::{noise, voice, write_wav}};
         use crate::timeline::{ClipRef, Kind, SEC};
         let Some(voice) = voice() else { return };
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         let path = dir.join("interview.wav");
         let hiss = noise(voice.len(), 0.15);
         write_wav(&path, &voice.iter().zip(&hiss).map(|(a, b)| a + b).collect::<Vec<_>>(), &hiss);
@@ -4593,7 +4593,7 @@ mod tests {
     #[test]
     fn speed_curves_tracking_and_track_sound_work_end_to_end() {
         use crate::timeline::{ClipRef, Kind, SEC};
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let (path, pan) = (dir.join("batch.mp4"), dir.join("batch-pan.mp4"));
         crate::export::tests::make_clip(&path, 2);
@@ -4751,7 +4751,7 @@ mod tests {
 
     /// The Color page with a picture showing: three 2 s clips one after the other, the last from another file.
     fn color_rig(name: &str) -> (Rig, [ClipRef; 3]) {
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b) = (dir.join(format!("{name}-a.mp4")), dir.join(format!("{name}-b.mp4")));
         crate::export::tests::make_clip(&a, 2);
@@ -4772,7 +4772,7 @@ mod tests {
     /// Enter in a dialog of the project manager is for the dialog alone.
     #[test]
     fn enter_renames_a_project_without_opening_it() {
-        let mut r = Rig::new(&std::env::temp_dir().join("danvinci-test").join("manager-enter"));
+        let mut r = Rig::new(&std::env::temp_dir().join("rustcut-test").join("manager-enter"));
         let ctx = r.ctx.clone();
         r.app.close_project(&ctx);
         r.step(vec![]);
@@ -5239,7 +5239,7 @@ mod tests {
     #[test]
     fn panels_work_end_to_end() {
         use crate::timeline::{ClipRef, Format, Kind, SEC};
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("panels.mp4");
         crate::export::tests::make_clip(&path, 2);
@@ -5469,7 +5469,7 @@ mod tests {
         if !smart::installed() {
             return eprintln!("the model isn't installed: skipped");
         }
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("smart.mp4");
         let (w, h) = (640, 360);

@@ -884,7 +884,7 @@ mod tests {
         }
     }
 
-    /// `cargo test effect_sheet -- --ignored --nocapture`: every preview on one picture (%TEMP%\danvinci-test\effects.png,
+    /// `cargo test effect_sheet -- --ignored --nocapture`: every preview on one picture (%TEMP%\rustcut-test\effects.png,
     /// needs FFmpeg), and the time each takes on a 1080p frame.
     #[test]
     #[ignore]
@@ -897,7 +897,7 @@ mod tests {
             let (x, y) = (i % cols * (w + 4), i / cols * (h + 4));
             (0..h).for_each(|r| sheet.px[(y + r) * ((w + 4) * cols) + x..][..w].copy_from_slice(&img.px[r * w..][..w]));
         }
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::write(dir.join("effects.raw"), sheet.to_rgba()).unwrap();
         let size = format!("{}x{}", sheet.w, sheet.h);
         let args = ["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &size, "-i", "effects.raw", "effects.png"];

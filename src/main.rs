@@ -39,12 +39,12 @@ fn icon() -> std::sync::Arc<egui::IconData> {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Danvinci Dissolve")
+            .with_title("RustCut")
             .with_icon(icon())
             .with_inner_size([1600.0, 900.0])
             .with_maximized(true)
             .with_min_inner_size([1000.0, 600.0]),
         ..Default::default()
     };
-    eframe::run_native("Danvinci Dissolve", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+    eframe::run_native("RustCut", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
 }

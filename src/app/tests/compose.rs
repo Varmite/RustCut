@@ -11,7 +11,7 @@ const CLIP: ClipRef = ClipRef { kind: Kind::Video, track: 0, start: 0 };
 
 /// The app on `page` with one 2 s clip on the timeline and its picture showing.
 fn rig(name: &str, page: Page) -> Rig {
-    let dir = std::env::temp_dir().join("danvinci-test");
+    let dir = std::env::temp_dir().join("rustcut-test");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.mp4"));
     crate::export::tests::make_clip(&path, 2);
@@ -432,7 +432,7 @@ fn brackets_go_from_key_to_key() {
 fn pool_clips_drop_into_the_composition() {
     let mut r = rig("compose-drop", Page::Compose);
     // A purple picture, as a bitmap.
-    let photo = std::env::temp_dir().join("danvinci-test").join("compose-purple.bmp");
+    let photo = std::env::temp_dir().join("rustcut-test").join("compose-purple.bmp");
     let (w, h) = (320u32, 180u32);
     let mut bmp = b"BM".to_vec();
     for v in [54 + w * h * 3, 0, 54, 40, w, h, 1 | 24 << 16, 0, w * h * 3, 0, 0, 0, 0] {
@@ -478,7 +478,7 @@ fn pool_clips_drop_into_the_composition() {
     assert!((times[0] - at - SEC / 2).abs() < SEC / 20 && (times[2] - SEC / 2).abs() < SEC / 20, "{times:?}");
     assert!(program.paths().any(|p| *p == photo), "a render mustn't overwrite it");
 
-    let made = std::env::temp_dir().join("danvinci-test").join("compose-drop-out.mp4");
+    let made = std::env::temp_dir().join("rustcut-test").join("compose-drop-out.mp4");
     let (progress, stop) = Default::default();
     crate::export::export(&program, &made, &Default::default(), &progress, &stop).unwrap();
     let f = crate::player::Reels::new(None, 640).present(&made, SEC + SEC / 2).unwrap().0.unwrap();
@@ -773,7 +773,7 @@ fn delete_on_a_still_spares_the_nodes() {
 #[test]
 fn relinking_reaches_clips_inside_compositions() {
     let mut r = rig("compose-relink", Page::Compose);
-    let dir = std::env::temp_dir().join("danvinci-test").join("compose-relink");
+    let dir = std::env::temp_dir().join("rustcut-test").join("compose-relink");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("now")).unwrap();
     let (was, now) = (dir.join("over.mp4"), dir.join("now").join("over.mp4"));
@@ -826,7 +826,7 @@ fn stills_leave_out_viewing_aids() {
     frame(&mut r);
     let g = r.app.grade_of(CLIP);
     r.app.grab_still(&g);
-    let out = std::env::temp_dir().join("danvinci-test").join("compose-still.png");
+    let out = std::env::temp_dir().join("rustcut-test").join("compose-still.png");
     let save = |r: &mut Rig| {
         let _ = std::fs::remove_file(&out);
         let ctx = r.ctx().clone();
@@ -908,7 +908,7 @@ fn every_look_is_the_same_everywhere() {
     r.app.timeline_mon.playhead = SEC / 2;
     r.app.add_subtitle_track();
     r.app.add_caption(1);
-    let (dir, mut seen) = (std::env::temp_dir().join("danvinci-test"), Vec::<Vec<u8>>::new());
+    let (dir, mut seen) = (std::env::temp_dir().join("rustcut-test"), Vec::<Vec<u8>>::new());
     for (n, (g, c)) in grades.iter().flat_map(|g| comps.iter().map(move |c| (g, c))).enumerate() {
         r.app.timeline.video[1].off = n == 1; // once without the caption
         r.app.set_grade(CLIP, g.clone());
@@ -932,7 +932,7 @@ fn every_look_is_the_same_everywhere() {
     let (before, ctx) = (r.app.output_program(), r.ctx().clone());
     let id = r.app.open.clone().unwrap();
     assert!(r.app.close_project(&ctx));
-    let packed = dir.join("compose-same.ddproj");
+    let packed = dir.join("compose-same.rcproj");
     r.app.library.export(&id, &packed).unwrap();
     let id = r.app.library.import(&packed).unwrap();
     r.app.open_project(&id, &ctx);

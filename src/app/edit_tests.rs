@@ -10,7 +10,7 @@ use crate::timeline::{ClipRef, Kind, SEC};
 
 /// Pool: 0 and 1 have picture and sound (10 s), 2 is a minute of music, 3 a photo.
 fn rig(name: &str) -> Rig {
-    let mut r = Rig::new(&std::env::temp_dir().join("danvinci-test").join(format!("edit-{name}")));
+    let mut r = Rig::new(&std::env::temp_dir().join("rustcut-test").join(format!("edit-{name}")));
     for (name, width, secs, has_audio) in [("one", 1920, 10, true), ("two", 1920, 10, true), ("music", 0, 60, true), ("photo", 1920, 3600, false)] {
         let info = Info { width, height: width * 9 / 16, fps: (30, 1), duration: secs * SEC, has_audio, still: name == "photo" };
         r.app.media.push(Media { path: format!("no-such-{name}").into(), name: name.into(), bin: 0, info, meta: Default::default(), thumb: None, thumb_px: None, offline: true });
@@ -730,7 +730,7 @@ fn marks_past_the_end_dont_spoil_a_render() {
 fn a_drop_under_way_doesnt_land_on_another_timeline() {
     let mut r = rig("late-drop");
     put(&mut r, 0, 0, (0, 5), 0, 0);
-    let path = std::env::temp_dir().join("danvinci-test").join("late-drop.wav");
+    let path = std::env::temp_dir().join("rustcut-test").join("late-drop.wav");
     crate::clean::tests::write_wav(&path, &[0.1; 48_000], &[0.1; 48_000]);
     r.app.duplicate_timeline(0);
     let was = r.app.timeline.clone();

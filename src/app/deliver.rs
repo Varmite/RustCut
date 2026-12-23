@@ -703,7 +703,7 @@ mod tests {
     #[test]
     fn parts_are_rendered_in_the_timelines_format() {
         use crate::timeline::{Format, SEC};
-        let dir = std::env::temp_dir().join("danvinci-test").join("part-format");
+        let dir = std::env::temp_dir().join("rustcut-test").join("part-format");
         let mut r = crate::app::tests::Rig::new(&dir);
         for (i, (width, height, fps)) in [(1920, 1080, 30), (640, 480, 25)].into_iter().enumerate() {
             let info = crate::mf::Info { width, height, fps: (fps, 1), duration: 5 * SEC, has_audio: false, still: false };
@@ -717,7 +717,7 @@ mod tests {
 
     #[test]
     fn renders_never_reuse_a_name() {
-        let dir = std::env::temp_dir().join("danvinci-test").join("names");
+        let dir = std::env::temp_dir().join("rustcut-test").join("names");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.mp4"), "").unwrap();
         assert_eq!(super::free_name(&dir, "a", "mp4", |_| false), dir.join("a (2).mp4"));

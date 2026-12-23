@@ -549,7 +549,7 @@ mod tests {
     /// One value this version doesn't know costs only itself, and a save that can't be written leaves the file as it was.
     #[test]
     fn settings_survive_unknown_values_and_failed_writes() {
-        let dir = std::env::temp_dir().join("danvinci-test").join("settings-damaged");
+        let dir = std::env::temp_dir().join("rustcut-test").join("settings-damaged");
         let _ = std::fs::remove_dir_all(&dir);
         let mut p = Prefs { autosave_min: 7, ..Prefs::default() };
         p.favorites.insert("Effects/Glow".into());

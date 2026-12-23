@@ -79,7 +79,7 @@ impl Gamut {
 
     pub fn name(self) -> &'static str {
         match self {
-            Gamut::DissolveWide => "Dissolve Wide Gamut",
+            Gamut::DissolveWide => "RustCut Wide Gamut",
             Gamut::Rec709 => "Rec.709 / sRGB",
             Gamut::Rec2020 => "Rec.2020",
             Gamut::P3D65 => "P3-D65",
@@ -191,7 +191,7 @@ impl Tf {
 
     pub fn name(self) -> &'static str {
         match self {
-            Tf::DissolveLog => "Dissolve Log",
+            Tf::DissolveLog => "RustCut Log",
             Tf::Linear => "Linear",
             Tf::Gamma24 => "Gamma 2.4 (Rec.709)",
             Tf::Gamma22 => "Gamma 2.2",
@@ -434,7 +434,7 @@ fn logc4() -> (f32, f32, f32, f32, f32) {
 
 /// A camera or delivery setting: a gamut and curve picked together.
 pub const PRESETS: &[(&str, Gamut, Tf)] = &[
-    ("Dissolve Wide Gamut / Dissolve Log", Gamut::DissolveWide, Tf::DissolveLog),
+    ("RustCut Wide Gamut / RustCut Log", Gamut::DissolveWide, Tf::DissolveLog),
     ("Rec.709 (gamma 2.4)", Gamut::Rec709, Tf::Gamma24),
     ("sRGB", Gamut::Rec709, Tf::Srgb),
     ("Rec.2020 (gamma 2.4)", Gamut::Rec2020, Tf::Gamma24),

@@ -19,7 +19,7 @@ for p in sorted((packages[i] for i in seen), key=lambda p: p["name"]):
         texts.setdefault(f.read_text("utf-8", "replace").strip(), []).append(name)
     if not files:
         bare.append(f'{name}  {p["repository"] or ""}')
-out = ["Danvinci Dissolve contains the following software.", (root / "assets/noise-removal.LICENSE.txt").read_text("utf-8").strip()]
+out = ["RustCut contains the following software.", (root / "assets/noise-removal.LICENSE.txt").read_text("utf-8").strip()]
 out += ["\n".join(sorted(set(names))) + "\n\n" + text for text, names in texts.items()]
 out.append("These come without a licence file of their own. Those offered under the Apache License 2.0 are used under it (its text is above):\n\n" + "\n".join(bare))
 pathlib.Path(sys.argv[1]).write_text(("\n\n" + "=" * 100 + "\n\n").join(out) + "\n", "utf-8")

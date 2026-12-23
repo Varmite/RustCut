@@ -15,18 +15,18 @@ use crate::timeline::SEC;
 /// Keeps a console window from flashing up for each helper process.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// `ffmpeg.exe` or `ffprobe.exe`: DANVINCI_FFMPEG (a folder), next to the app, the app's data folder,
+/// `ffmpeg.exe` or `ffprobe.exe`: RUSTCUT_FFMPEG (a folder), next to the app, the app's data folder,
 /// PATH, then winget's links folder (PATH may predate the install).
 pub fn tool(name: &str) -> Option<PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     let dir = DIR.get_or_init(|| {
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         let path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
-        std::env::var_os("DANVINCI_FFMPEG")
+        std::env::var_os("RUSTCUT_FFMPEG")
             .map(PathBuf::from)
             .into_iter()
             .chain(std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)))
-            .chain(local.as_ref().map(|l| l.join("Danvinci Dissolve").join("ffmpeg").join("bin")))
+            .chain([crate::project::app_dir("LOCALAPPDATA").join("ffmpeg").join("bin")])
             .chain(path)
             .chain(local.map(|l| l.join("Microsoft").join("WinGet").join("Links")))
             .find(|d| d.join("ffmpeg.exe").exists() && d.join("ffprobe.exe").exists())
@@ -352,7 +352,7 @@ pub(crate) mod tests {
     /// Make a test file with ffmpeg's own generators. None when FFmpeg isn't installed.
     pub(crate) fn make(name: &str, args: &[&str]) -> Option<PathBuf> {
         tool("ffmpeg")?;
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         let ok = command("ffmpeg").unwrap().args(["-v", "error", "-y"]).args(args).arg(&path).status().unwrap().success();

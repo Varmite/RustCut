@@ -4,7 +4,7 @@ use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Rect, RichText,
 
 use super::widgets::{ago, empty_state, round_fill, round_stroke, tool_button};
 use super::{ACCENT, App, Dialog};
-use crate::project::EXT;
+use crate::project::{EXT, OLD_EXT};
 
 /// The app's mark, `2 * r` high: a play button dissolving on its left, as in the icon (tools/icon.py).
 pub fn logo(p: &egui::Painter, center: egui::Pos2, r: f32) {
@@ -31,7 +31,7 @@ impl App {
         egui::Panel::top("pm-title").exact_size(44.0).show(ui, |ui| {
             let r = ui.max_rect();
             let p = ui.painter();
-            let title = "Danvinci Dissolve";
+            let title = "RustCut";
             let w = p.layout_no_wrap(title.into(), FontId::proportional(16.0), Color32::WHITE).size().x;
             logo(p, pos2(r.center().x - w / 2.0 - 16.0, r.center().y), 7.0);
             p.text(r.center(), Align2::CENTER_CENTER, title, FontId::proportional(16.0), Color32::WHITE);
@@ -76,7 +76,7 @@ impl App {
                     act = selected.clone().map(Act::Export);
                 }
                 if ui.add(wide("Import")).on_hover_text("Add a project from an exported file").clicked()
-                    && let Some(path) = rfd::FileDialog::new().add_filter("Project", &[EXT]).pick_file()
+                    && let Some(path) = rfd::FileDialog::new().add_filter("Project", &[EXT, OLD_EXT]).pick_file()
                 {
                     match self.library.import(&path) {
                         Ok(id) => {

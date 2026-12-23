@@ -754,12 +754,12 @@ pub(crate) mod tests {
 
     #[test]
     fn hevc_without_sound_and_safe_outputs() {
-        let dir = std::env::temp_dir().join("danvinci-test").join("queue");
+        let dir = std::env::temp_dir().join("rustcut-test").join("queue");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("in.mp4");
         make_clip(&src, 1);
-        let ramp = std::env::temp_dir().join("danvinci-test").join("ramp.mp4");
+        let ramp = std::env::temp_dir().join("rustcut-test").join("ramp.mp4");
         let enc = Encoder::create(&ramp, None, &EncodeSettings { width: 1280, height: 720, fps: (30, 1), bitrate: 8_000_000, hevc: false, audio: false, ..Default::default() }).unwrap();
         let nv12: Vec<u8> = (0..1280 * 720).map(|i| (16 + i / 1280 * 200 / 720) as u8).chain(vec![128; 1280 * 360]).collect();
         for f in 0..15 {
@@ -882,7 +882,7 @@ pub(crate) mod tests {
     /// 8K at 120 fps, with a real encoder: a clip fitted up to it, and a title's worth of layers.
     #[test]
     fn exports_8k_at_120() {
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let (src, out) = (dir.join("8k-source.mp4"), dir.join("8k.mp4"));
         make_clip(&src, 1);
@@ -907,7 +907,7 @@ pub(crate) mod tests {
     #[test]
     fn exports_awkward_timelines() {
         let Some(_) = crate::ff::tool("ffmpeg") else { return eprintln!("FFmpeg not installed: skipped") };
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         let progress = AtomicI64::new(0);
         let odd = crate::ff::tests::make("odd.png", &["-f", "lavfi", "-i", "color=c=blue:size=101x75", "-frames:v", "1"]).unwrap();
         let huge = crate::ff::tests::make("huge.png", &["-f", "lavfi", "-i", "color=c=blue:size=6000x4000", "-frames:v", "1"]).unwrap();
@@ -929,7 +929,7 @@ pub(crate) mod tests {
 
     #[test]
     fn encode_split_export_roundtrip() {
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("source.mp4");
         let enc_report = make_clip(&src, 3);
@@ -1056,7 +1056,7 @@ pub(crate) mod tests {
             // Slow ones on a shorter piece: the rate is what counts.
             let p = Program { video: vec![seg], audio: vec![vec![clip(&hd)]] }.range(0, if name.contains("plain") { 6 * SEC } else { 2 * SEC });
             let t = std::time::Instant::now();
-            export(&p, &std::env::temp_dir().join("danvinci-test").join("speed.mp4"), 20_000_000, format, &AtomicI64::new(0)).unwrap();
+            export(&p, &std::env::temp_dir().join("rustcut-test").join("speed.mp4"), 20_000_000, format, &AtomicI64::new(0)).unwrap();
             println!("{name:24} {:6.0} fps", p.duration() as f64 / SEC as f64 * 30.0 / t.elapsed().as_secs_f64());
         }
     }
@@ -1099,7 +1099,7 @@ pub(crate) mod tests {
             let mut fixed = s.clone();
             fixed.fix();
             assert_eq!(fixed, s, "{name}");
-            let out = std::env::temp_dir().join("danvinci-test").join(format!("set-{name}.{}", s.ext()));
+            let out = std::env::temp_dir().join("rustcut-test").join(format!("set-{name}.{}", s.ext()));
             let t = std::time::Instant::now();
             let how = super::export(&p, &out, &s, &AtomicI64::new(0), &AtomicBool::new(false));
             let how = match how {

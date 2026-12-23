@@ -12,7 +12,9 @@ use crate::mf::Info;
 use crate::timeline::Timeline;
 
 /// File extension for exported projects.
-pub const EXT: &str = "ddproj";
+pub const EXT: &str = "rcproj";
+/// Files exported before the app got its present name.
+pub const OLD_EXT: &str = "ddproj";
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 pub struct Meta {
@@ -206,19 +208,34 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// The app's folder in `%APPDATA%` or `%LOCALAPPDATA%`.
+pub fn app_dir(var: &str) -> PathBuf {
+    settle(&std::env::var_os(var).map_or_else(std::env::temp_dir, PathBuf::from), !cfg!(test))
+}
+
+/// The app was called Danvinci Dissolve at first: a folder by that name is renamed. If it can't be (that app is open),
+/// it's used as it is until next time.
+fn settle(base: &Path, rename: bool) -> PathBuf {
+    let (old, new) = (base.join("Danvinci Dissolve"), base.join("RustCut"));
+    if rename && !new.exists() {
+        let _ = fs::rename(&old, &new);
+    }
+    // Asked again after trying: another thread may have done it meanwhile.
+    if new.exists() || !old.exists() { new } else { old }
+}
+
 #[derive(Clone)]
 pub struct Library {
     pub root: PathBuf,
 }
 
 impl Library {
-    /// `%APPDATA%\Danvinci Dissolve\Projects`, or `DANVINCI_LIBRARY` if set (tests, portable installs).
+    /// `%APPDATA%\RustCut\Projects`, or `RUSTCUT_LIBRARY` if set (tests, portable installs).
     pub fn default_root() -> PathBuf {
-        if let Some(dir) = std::env::var_os("DANVINCI_LIBRARY") {
+        if let Some(dir) = std::env::var_os("RUSTCUT_LIBRARY") {
             return PathBuf::from(dir);
         }
-        let base = std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
-        base.join("Danvinci Dissolve").join("Projects")
+        app_dir("APPDATA").join("Projects")
     }
 
     fn dir(&self, id: &str) -> PathBuf {
@@ -467,7 +484,7 @@ mod tests {
         p.timeline.video[1].subtitle = Some(Arc::new(crate::text::Text { wrap: 0.5, ..Default::default() }));
         let t = &mut p.timeline.audio[1];
         (t.name, t.color, t.eq) = ("Voices".into(), Some(4), Some(crate::afx::Eq { on: false, ..Default::default() }));
-        let root = std::env::temp_dir().join(format!("danvinci-lib-all-{}", now()));
+        let root = std::env::temp_dir().join(format!("rustcut-lib-all-{}", now()));
         let lib = Library { root: root.clone() };
         let (id, _) = lib.create("x").unwrap();
         lib.save(&id, &mut p, None).unwrap();
@@ -520,7 +537,7 @@ mod tests {
         assert!(have.contains(&(now - 7 * 3600)) && have.contains(&(now - 86_400)) && have.contains(&(now - 3 * 86_400)), "{have:?}");
         assert!(have.len() <= 6 + 8 + 4, "{}", have.len());
 
-        let lib = Library { root: std::env::temp_dir().join(format!("danvinci-lib-backup-{}", super::now())) };
+        let lib = Library { root: std::env::temp_dir().join(format!("rustcut-lib-backup-{}", super::now())) };
         let (id, mut p) = lib.create("Film").unwrap();
         p.bins.push("Before".into());
         lib.save(&id, &mut p, None).unwrap();
@@ -543,7 +560,7 @@ mod tests {
 
     #[test]
     fn library_roundtrip() {
-        let root = std::env::temp_dir().join(format!("danvinci-lib-{}", now()));
+        let root = std::env::temp_dir().join(format!("rustcut-lib-{}", now()));
         let lib = Library { root: root.clone() };
         let (id, mut p) = lib.create("Trip").unwrap();
         assert_eq!(p.name, "Trip");
@@ -567,7 +584,7 @@ mod tests {
         assert_eq!(listed.iter().find(|e| e.id == id).unwrap().thumb.as_ref().unwrap().rgba, thumb.rgba);
 
         assert_eq!(lib.rename(&id, "Holiday").unwrap(), "Holiday");
-        let file = root.join("x.ddproj");
+        let file = root.join("x.rcproj");
         lib.export(&id, &file).unwrap();
         let copy = lib.import(&file).unwrap();
         assert_eq!(lib.load(&copy).unwrap().name, "Holiday 2");
@@ -581,5 +598,27 @@ mod tests {
         lib.delete(&id).unwrap();
         assert!(lib.load(&id).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Projects made under the app's first name come along; a folder of the new name is never touched.
+    #[test]
+    fn the_old_folder_becomes_the_new_one() {
+        let base = std::env::temp_dir().join(format!("rustcut-settle-{}", now()));
+        let (old, new) = (base.join("Danvinci Dissolve"), base.join("RustCut"));
+        assert_eq!(settle(&base, true), new);
+        fs::create_dir_all(old.join("Projects")).unwrap();
+        fs::write(old.join("Projects").join("a.json"), "mine").unwrap();
+        assert_eq!(settle(&base, false), old);
+        // Something open in it: it can't be renamed, so it's used where it is.
+        let open = fs::File::open(old.join("Projects").join("a.json")).unwrap();
+        let there = settle(&base, true);
+        assert_eq!(fs::read_to_string(there.join("Projects").join("a.json")).unwrap(), "mine");
+        drop(open);
+        assert_eq!(settle(&base, true), new);
+        assert!(!old.exists() && fs::read_to_string(new.join("Projects").join("a.json")).unwrap() == "mine");
+        fs::create_dir_all(&old).unwrap();
+        assert_eq!(settle(&base, true), new);
+        assert!(old.exists() && new.join("Projects").join("a.json").exists());
+        fs::remove_dir_all(base).unwrap();
     }
 }

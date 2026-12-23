@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn importing_never_replaces_another_lut() {
-        let root = std::env::temp_dir().join("danvinci-test").join("luts");
+        let root = std::env::temp_dir().join("rustcut-test").join("luts");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("a")).unwrap();
         let (src, dest) = (root.join("a").join("look.cube"), root.join("lib"));

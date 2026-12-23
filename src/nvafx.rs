@@ -134,7 +134,7 @@ pub static STEP: Mutex<Step> = Mutex::new(Step::Idle);
 pub static CANCEL: AtomicBool = AtomicBool::new(false);
 
 fn folder() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("Danvinci Dissolve").join("nvidia")
+    crate::project::app_dir("LOCALAPPDATA").join("nvidia")
 }
 
 /// Fetch NVIDIA's installer for `card`, check it and open it (only ever because the user pressed the button).
@@ -185,9 +185,9 @@ pub fn tidy() {
 fn signed_by_nvidia(file: &std::path::Path) -> bool {
     use std::os::windows::process::CommandExt;
     // The name goes in through the environment, so nothing in it can be read as a command.
-    let ask = "$s = Get-AuthenticodeSignature -LiteralPath $env:DANVINCI_CHECK; if ($s.Status -eq 'Valid') { $s.SignerCertificate.GetNameInfo('SimpleName', $false) }";
+    let ask = "$s = Get-AuthenticodeSignature -LiteralPath $env:RUSTCUT_CHECK; if ($s.Status -eq 'Valid') { $s.SignerCertificate.GetNameInfo('SimpleName', $false) }";
     let shell = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_default().join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
-    let out = std::process::Command::new(shell).args(["-NoProfile", "-NonInteractive", "-Command", ask]).env("DANVINCI_CHECK", file).env_remove("PSModulePath").creation_flags(0x0800_0000).output();
+    let out = std::process::Command::new(shell).args(["-NoProfile", "-NonInteractive", "-Command", ask]).env("RUSTCUT_CHECK", file).env_remove("PSModulePath").creation_flags(0x0800_0000).output();
     out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "NVIDIA Corporation")
 }
 

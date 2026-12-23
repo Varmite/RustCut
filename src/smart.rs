@@ -255,13 +255,12 @@ fn box_mean(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
 
 // ---- the model ---------------------------------------------------------------------------------
 
-/// Where the model's files live (`DANVINCI_MODEL`: another folder).
+/// Where the model's files live (`RUSTCUT_MODEL`: another folder).
 pub fn dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("DANVINCI_MODEL") {
+    if let Some(d) = std::env::var_os("RUSTCUT_MODEL") {
         return d.into();
     }
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
-    base.join("Danvinci Dissolve").join("models").join("sam2.1-tiny-video")
+    crate::project::app_dir("LOCALAPPDATA").join("models").join("sam2.1-tiny-video")
 }
 
 /// The files, their sizes and SHA-256, as published at `SOURCE`.
@@ -660,7 +659,7 @@ pub(crate) mod tests {
                         (0..w).for_each(|x| (0..3).for_each(|c| out.push((px[(y * w + x) * 4 + c] as f32 * (0.15 + 0.85 * k[y * w + x])) as u8)));
                     }
                 }
-                std::fs::write(std::env::temp_dir().join("danvinci-test").join("smart.ppm"), out).unwrap();
+                std::fs::write(std::env::temp_dir().join("rustcut-test").join("smart.ppm"), out).unwrap();
             }
             println!("frame {f}: overlap {iou:.3}, {took} ms, {} bytes", mask.len());
             worst = worst.min(iou);
@@ -668,11 +667,11 @@ pub(crate) mod tests {
         assert!(worst > 0.9, "{worst}");
     }
 
-    /// Fetches what's missing in `DANVINCI_MODEL` from the internet, so it only runs when asked.
+    /// Fetches what's missing in `RUSTCUT_MODEL` from the internet, so it only runs when asked.
     #[test]
     #[ignore]
     fn download_fills_in_missing_files() {
-        assert!(std::env::var_os("DANVINCI_MODEL").is_some() && !installed());
+        assert!(std::env::var_os("RUSTCUT_MODEL").is_some() && !installed());
         download();
         assert_eq!(*DOWNLOAD.lock().unwrap(), None);
         assert!(installed() && FILES.iter().all(|f| sha256(&std::fs::read(place(f.0)).unwrap()) == f.2));

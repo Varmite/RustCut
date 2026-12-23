@@ -1,6 +1,7 @@
 [package]
-name = "danvinci-dissolve"
-version = "0.1.0-beta.1"
+name = "rustcut"
+version = "0.1.0-beta.2"
+license = "MIT"
 edition = "2024"
 
 [dependencies]

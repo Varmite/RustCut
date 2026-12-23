@@ -130,7 +130,7 @@ pub(super) fn cst_ui(ui: &mut egui::Ui, c: &mut Cst) {
             (c.in_gamut, c.out_gamut, c.in_curve, c.out_curve) = (c.out_gamut, c.in_gamut, c.out_curve, c.in_curve);
         }
     });
-    ui.weak("Work in Dissolve Wide Gamut / Dissolve Log: one transform in from the camera, grade, one out to Rec.709.");
+    ui.weak("Work in RustCut Wide Gamut / RustCut Log: one transform in from the camera, grade, one out to Rec.709.");
 }
 
 /// A thumbwheel: a ridged bar you roll sideways to change `v` (within ±`lim`). Shift moves it finely,

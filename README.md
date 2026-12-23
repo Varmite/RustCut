@@ -1,16 +1,16 @@
 <p align="center"><img src="assets/icon.svg" width="112" alt=""></p>
-<h1 align="center">Danvinci Dissolve</h1>
+<h1 align="center">RustCut</h1>
 <p align="center">A video editor for Windows, written from scratch in Rust.</p>
 
 > **This is a beta.** Expect bugs, and keep copies of projects that matter to you. Please
-> [report what goes wrong](https://github.com/Varmite/danvinci-dissolve/issues): what you clicked just before helps most.
+> [report what goes wrong](https://github.com/Varmite/RustCut/issues): what you clicked just before helps most.
 
 ![The Edit page](docs/edit.png)
 
 ## Download
 
-Get the zip from the [releases page](https://github.com/Varmite/danvinci-dissolve/releases), unpack it and run
-`danvinci-dissolve.exe`. There is no installer.
+Get the zip from the [releases page](https://github.com/Varmite/RustCut/releases), unpack it and run
+`rustcut.exe`. There is no installer.
 
 - It's made for 64-bit Windows 11 and a graphics card that decodes and encodes video. So far it has only been tried on
   one PC, with an NVIDIA RTX 4060; Windows 10 and other cards are untested.
@@ -49,5 +49,9 @@ The media tests need a graphics card and Windows Media Foundation, and a lot of 
 Noise removal uses [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) by Hendrik Schröter (MIT). The interface is
 built with [egui](https://github.com/emilk/egui). Every licence is in the zip.
 
-This is an independent project. It is not made by, connected to or endorsed by Blackmagic Design, the makers of DaVinci
-Resolve, and contains none of their code or artwork.
+RustCut is an independent project. It is not connected to or endorsed by the Rust project, or by Blackmagic Design, the
+makers of DaVinci Resolve, and contains none of their code or artwork.
+
+## License
+
+[MIT](LICENSE)

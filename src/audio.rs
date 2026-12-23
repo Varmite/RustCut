@@ -604,7 +604,7 @@ mod tests {
     /// Slow, fast and backwards sound keeps its loudness and its pitch, wherever playback starts.
     #[test]
     fn other_speeds_keep_the_pitch() {
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("speed-tone.mp4");
         crate::export::tests::make_clip(&path, 3);
@@ -641,7 +641,7 @@ mod tests {
     /// A fader moved under the running sound glides there: no step in the wave, which would be heard as a click.
     #[test]
     fn faders_move_without_clicks() {
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fader-tone.wav");
         let tone: Vec<f32> = (0..96_000).map(|i| (i as f32 * 97.0 / 48_000.0 * std::f32::consts::TAU).sin() * 0.5).collect();
@@ -664,7 +664,7 @@ mod tests {
 
     #[test]
     fn source_streams_each_segment_then_silence() {
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("audio.mp4");
         crate::export::tests::make_clip(&path, 2);
@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn mix_sums_tracks_and_gaps_are_silent() {
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mix.mp4");
         crate::export::tests::make_clip(&path, 2);

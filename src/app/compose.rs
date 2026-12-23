@@ -2007,7 +2007,7 @@ pub(super) mod tests {
 
     #[test]
     fn trackers_follow_a_pan_through_real_video() {
-        let path = std::env::temp_dir().join("danvinci-track-test.mp4");
+        let path = std::env::temp_dir().join("rustcut-track-test.mp4");
         panning_clip(&path, 20);
         let (dx, dy) = (-3.0 / 960.0, -2.0 / 540.0);
 

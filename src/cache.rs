@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn renderer_caches_a_clip_with_a_look() {
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("cache.mp4");
         crate::export::tests::make_clip(&path, 1);

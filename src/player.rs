@@ -677,7 +677,7 @@ mod tests {
 
     #[test]
     fn present_covers_forward_jump_and_backward_requests() {
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("player.mp4");
         crate::export::tests::make_clip(&path, 3);
@@ -708,7 +708,7 @@ mod tests {
     /// Backwards, slow, fast and frozen clips show the frames they should.
     #[test]
     fn other_speeds_show_the_right_frames() {
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("speed.mp4");
         crate::export::tests::make_clip(&path, 3);
@@ -734,7 +734,7 @@ mod tests {
     #[test]
     fn stacks_show_layers_and_transitions() {
         use crate::comp::Op;
-        let dir = std::env::temp_dir().join("danvinci-test");
+        let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("stack.mp4");
         crate::export::tests::make_clip(&path, 3);

@@ -243,15 +243,15 @@ impl Standard {
 
 // ---- pieces on disk ----------------------------------------------------------------------------
 
-/// Where the pieces are kept (`DANVINCI_CLEAN`: another folder).
+/// Where the pieces are kept (`RUSTCUT_CLEAN`: another folder).
 pub fn dir() -> PathBuf {
     if cfg!(test) {
-        return std::env::temp_dir().join("danvinci-test").join("clean");
+        return std::env::temp_dir().join("rustcut-test").join("clean");
     }
-    if let Some(d) = std::env::var_os("DANVINCI_CLEAN") {
+    if let Some(d) = std::env::var_os("RUSTCUT_CLEAN") {
         return d.into();
     }
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("Danvinci Dissolve").join("clean sound")
+    crate::project::app_dir("LOCALAPPDATA").join("clean sound")
 }
 
 /// Frames of [left, right, cleaned left, cleaned right].
@@ -587,7 +587,7 @@ pub mod tests {
     pub fn voice() -> Option<Vec<f32>> {
         static ONE: Mutex<()> = Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
-        let file = std::env::temp_dir().join("danvinci-test").join("voice.wav");
+        let file = std::env::temp_dir().join("rustcut-test").join("voice.wav");
         std::fs::create_dir_all(file.parent()?).ok()?;
         if !file.is_file() {
             let say = "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.SetOutputToWaveFile($env:VOICE, (New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(48000, 'Sixteen', 'Mono'))); $s.Speak('The quick brown fox jumps over the lazy dog. She sells sea shells by the sea shore, and this is a test of how well a voice survives when the noise behind it is taken away. Five, six, seven, eight. We walked along the river until the evening light had faded.'); $s.Dispose()";
@@ -667,7 +667,7 @@ pub mod tests {
     fn pieces_join_and_mix() {
         let Some(voice) = voice() else { return };
         mf::init_thread().unwrap();
-        let path = std::env::temp_dir().join("danvinci-test").join("noisy.wav");
+        let path = std::env::temp_dir().join("rustcut-test").join("noisy.wav");
         let noise = noise(voice.len(), 0.15);
         let left: Vec<f32> = voice.iter().zip(&noise).map(|(a, b)| a + b).collect();
         write_wav(&path, &left, &noise);
