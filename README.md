@@ -9,12 +9,12 @@
 
 ## Download
 
-Get the zip from the [releases page](https://github.com/Varmite/RustCut/releases), unpack it and run
-`rustcut.exe`. There is no installer.
+Get the installer from the [releases page](https://github.com/Varmite/RustCut/releases) and run it. It installs for you
+only, so it needs no administrator. Uninstalling leaves your projects where they are.
 
 - It's made for 64-bit Windows 11 and a graphics card that decodes and encodes video. So far it has only been tried on
   one PC, with an NVIDIA RTX 4060; Windows 10 and other cards are untested.
-- The program isn't signed, so Windows may show a warning the first time: *More info ▸ Run anyway*.
+- The installer isn't signed, so Windows may show a warning the first time: *More info ▸ Run anyway*.
 - [FFmpeg](https://ffmpeg.org) is optional. With it on your PC (`winget install Gyan.FFmpeg`) you can also open ProRes,
   DNxHR, Ogg, EXR and more, and render H.265, AV1, ProRes, DNxHR and MKV.
 
@@ -38,8 +38,9 @@ Mask model (from Hugging Face) or NVIDIA's Audio Effects (from NVIDIA).
 With [Rust](https://rustup.rs) and Microsoft's C++ build tools:
 
 ```sh
-cargo build --release
+cargo build --release   # target/release/rustcut.exe
 cargo test
+tools/release.ps1        # the program and its installer (needs Inno Setup 6 and Python)
 ```
 
 The media tests need a graphics card and Windows Media Foundation, and a lot of memory when they run all together.
@@ -47,7 +48,7 @@ The media tests need a graphics card and Windows Media Foundation, and a lot of 
 ## Credits
 
 Noise removal uses [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) by Hendrik Schröter (MIT). The interface is
-built with [egui](https://github.com/emilk/egui). Every licence is in the zip.
+built with [egui](https://github.com/emilk/egui). Every licence is installed next to the program.
 
 RustCut is an independent project. It is not connected to or endorsed by the Rust project, or by Blackmagic Design, the
 makers of DaVinci Resolve, and contains none of their code or artwork.

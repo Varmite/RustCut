@@ -37,6 +37,8 @@ fn icon() -> std::sync::Arc<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
+    // Says "RustCut is open" to the installer (AppMutex in tools/installer.iss); Windows drops it when the program ends.
+    let _ = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("RustCutIsOpen")) };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustCut")
