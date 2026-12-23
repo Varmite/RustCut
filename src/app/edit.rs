@@ -1503,15 +1503,7 @@ impl App {
                 // Waveform: read once per file in the background, then drawn from its peaks.
                 if row.kind == Kind::Audio && self.prefs.waveforms && body.height() > 8.0 {
                     match self.waves.get(&m.path) {
-                        None => {
-                            self.waves.insert(m.path.clone(), Default::default());
-                            let (path, tx, ctx) = (m.path.clone(), self.tx.clone(), ui.ctx().clone());
-                            std::thread::spawn(move || {
-                                let w = super::peaks(&path);
-                                let _ = tx.send(super::Msg::Wave(path, w));
-                                ctx.request_repaint();
-                            });
-                        }
+                        None => super::read_wave(&mut self.waves, &self.tx, &m.path, ui.ctx()),
                         Some(w) if !w.is_empty() => {
                             let (top, bottom) = (body.top() + 2.0, body.bottom());
                             let (mid, half) = ((top + bottom) / 2.0, (bottom - top) / 2.0);

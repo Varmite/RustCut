@@ -42,7 +42,47 @@ Filename: "{app}\rustcut.exe"; Description: "{cm:LaunchProgram,RustCut}"; Flags:
 ; An update from inside RustCut (src/update.rs) opens it again.
 Filename: "{app}\rustcut.exe"; Flags: nowait; Check: Relaunch
 
+[UninstallDelete]
+Type: files; Name: "{app}\rustcut.old*"
+
 [Code]
+{ AI apps that use RustCut keep a helper running: rustcut.exe again, which locks the file. A running program can still
+  be renamed, so the old one steps aside; it's deleted now, or by the next version if the helper still runs. }
+function Old(I: Integer): String;
+begin
+  Result := ExpandConstant('{app}\rustcut.old') + IntToStr(I);
+end;
+
+procedure Tidy;
+var I: Integer;
+begin
+  for I := 0 to 9 do DeleteFile(Old(I));
+end;
+
+var
+  Exe, Moved: String;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var I: Integer;
+begin
+  Result := '';
+  Exe := ExpandConstant('{app}\rustcut.exe');
+  Tidy;
+  for I := 0 to 9 do
+    if (Moved = '') and FileExists(Exe) and RenameFile(Exe, Old(I)) then Moved := Old(I);
+end;
+
+{ Back to how it was if nothing took its place. }
+procedure DeinitializeSetup;
+begin
+  if (Moved <> '') and not FileExists(Exe) then RenameFile(Moved, Exe);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then Tidy;
+end;
+
 function Relaunch: Boolean;
 begin
   Result := ExpandConstant('{param:RELAUNCH|0}') = '1';

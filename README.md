@@ -26,15 +26,51 @@ only, so it needs no administrator. Uninstalling leaves your projects where they
   slow motion; dynamic zoom; cutting at scene changes and removing silence; about 190 transitions, titles, generators and
   effects.
 - **Compose**: a node graph for each clip, with masks, keying, tracking, motion blur and keyframes.
+- **Smart Mask**: draw over a person or thing and it's cut out and followed, on the Color and Compose pages. Two models to
+  choose from: a fast one, and one that finds hair and soft edges up to 4K.
 - **Color**: wheels, curves, qualifiers, tracked windows, LUTs, scopes, and serial, parallel and layer nodes.
 - **Sound**: a mixer, equalizers, sound effects, noise removal and loudness.
 - **Deliver**: a render queue with H.264, H.265, AV1, ProRes and DNxHR, up to 8K at 120 fps.
+- **AI control**: Claude, ChatGPT, Gemini and other AI apps can edit for you in the open window ([how](#connect-an-ai-app)).
 
 ![The Color page](docs/color.png)
 
 Your footage stays on your PC. The program goes online for these things only: asking GitHub for a new version at the start
 (Settings ▸ General turns it off), getting FFmpeg at the first start (from GitHub), and what you ask it to download: an
-update, the Smart Mask model (from Hugging Face) or NVIDIA's Audio Effects (from NVIDIA).
+update, the Smart Mask models (from Hugging Face) or NVIDIA's Audio Effects (from NVIDIA).
+
+## Connect an AI app
+
+RustCut has an [MCP](https://modelcontextprotocol.io) server built in. An AI app you connect can look at the timeline and its
+frames, add and trim clips, titles, effects and subtitles, colour, mix and render. Every change is one step of undo.
+
+1. In RustCut, open **Settings ▸ AI** and pick your app.
+2. Press **Connect**. This also turns on *Let AI apps control RustCut*, which is off until you want it.
+3. Restart the AI app, keep RustCut open, and ask: *“What's on my RustCut timeline?”*
+
+| App | How it connects |
+|---|---|
+| Claude (desktop) | Connect, then quit Claude from its icon beside the clock and open it again |
+| ChatGPT (desktop), Codex | Connect once for both, then restart. ChatGPT in the browser can't reach programs on your PC |
+| Gemini CLI, Cursor, VS Code (Copilot) | Connect, then restart it |
+| Claude Code | Turn the switch on, then run the command Settings ▸ AI shows |
+| Anything else that starts local (stdio) MCP servers | Command: the full path of `rustcut.exe`; argument: `--mcp` |
+
+By hand, it's this in the app's MCP settings file, with your own path:
+
+```json
+{
+  "mcpServers": {
+    "rustcut": {
+      "command": "C:\\Users\\you\\AppData\\Local\\Programs\\RustCut\\rustcut.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+What the AI looks at (names, the timeline, single frames) goes to the company behind it. Only programs you run on this PC
+can reach RustCut, and only while the switch is on.
 
 ## Build it yourself
 
@@ -50,7 +86,9 @@ The media tests need a graphics card and Windows Media Foundation, and a lot of 
 
 ## Credits
 
-Noise removal uses [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) by Hendrik Schröter (MIT). The interface is
+Noise removal uses [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) by Hendrik Schröter (MIT). Smart Mask downloads
+[SAM 2.1](https://github.com/facebookresearch/sam2) by Meta and [ViTMatte](https://github.com/hustvl/ViTMatte) by HUST (both
+Apache 2.0) when asked. The interface is
 built with [egui](https://github.com/emilk/egui). Every licence is installed next to the program.
 
 RustCut is an independent project. It is not connected to or endorsed by the Rust project, or by Blackmagic Design, the

@@ -1409,7 +1409,7 @@ fn random_commands_undo_and_redo_exactly() {
                 2 => {
                     let i = super::effects::library().iter().position(|i| i.name == "Lower Third").unwrap();
                     let at = r.app.timeline_mon.playhead;
-                    r.app.place_generated(i, at, None);
+                    r.app.place_generated(i, at, r.app.generated_len(), None);
                     "title"
                 }
                 3 => {
@@ -1663,7 +1663,7 @@ fn the_first_start_says_hello_once() {
     r.app.dialog = Some(super::Dialog::Welcome);
     r.step(vec![]);
     r.step(vec![]);
-    for text in ["Welcome to RustCut", "FFmpeg", "Smart Mask model (optional)", "NVIDIA Audio Effects (optional)"] {
+    for text in ["Welcome to RustCut", "FFmpeg", "Smart Mask models", "NVIDIA Audio Effects"] {
         r.find(text);
     }
     r.click_text("Start Editing");

@@ -71,6 +71,10 @@ pub struct Prefs {
     pub check_updates: bool,
     /// The last choices in Remove Silence.
     pub silence: super::cutting::Silence,
+    /// Smart Mask works with its Best model.
+    pub smart_best: bool,
+    /// AI apps can reach this window (off until someone turns it on).
+    pub ai: bool,
 }
 
 /// Standard heights of video and audio tracks.
@@ -93,7 +97,7 @@ pub const TRACK_RANGE: std::ops::RangeInclusive<f32> = 28.0..=260.0;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { cache: cache::Settings::default(), layout: None, ui_scale: 1.0, animations: true, live_save: true, backups: true, autosave_min: 5, snapping: true, linked: true, follow_selection: false, track_h: None, clip_pictures: true, waveforms: true, safe_areas: false, ripple_speed: true, render_dir: None, still_secs: 5.0, trans_secs: 1.0, std_video: "Cross Dissolve".into(), std_audio: "Equal Power Fade".into(), favorites: Default::default(), render: Default::default(), render_presets: Default::default(), normalize: Default::default(), panels: Default::default(), open: Default::default(), welcomed: false, fetch_ffmpeg: true, check_updates: true, silence: Default::default() }
+        Self { cache: cache::Settings::default(), layout: None, ui_scale: 1.0, animations: true, live_save: true, backups: true, autosave_min: 5, snapping: true, linked: true, follow_selection: false, track_h: None, clip_pictures: true, waveforms: true, safe_areas: false, ripple_speed: true, render_dir: None, still_secs: 5.0, trans_secs: 1.0, std_video: "Cross Dissolve".into(), std_audio: "Equal Power Fade".into(), favorites: Default::default(), render: Default::default(), render_presets: Default::default(), normalize: Default::default(), panels: Default::default(), open: Default::default(), welcomed: false, fetch_ffmpeg: true, check_updates: true, silence: Default::default(), smart_best: false, ai: false }
     }
 }
 
@@ -149,16 +153,18 @@ pub enum Page {
     Editing,
     Keyboard,
     Downloads,
+    Ai,
 }
 
 impl Page {
-    pub const ALL: [(Page, &str, &str); 6] = [
+    pub const ALL: [(Page, &str, &str); 7] = [
         (Page::Project, "Project", "This project's timeline. Saved with the project; Undo covers it."),
         (Page::General, "General", "Saving and the look of the window."),
         (Page::Playback, "Playback", "The render cache: finished frames kept in memory so heavy parts play smoothly."),
         (Page::Editing, "Editing", "How the timeline behaves."),
         (Page::Keyboard, "Keyboard", "Shortcuts and presets. Click + then press a key to add one; click a shortcut to remove it."),
         (Page::Downloads, "Downloads", "Parts that don't come with the program. Once they're here, everything works offline."),
+        (Page::Ai, "AI", "Let Claude, ChatGPT, Gemini and other AI apps edit for you, in this window."),
     ];
 }
 
@@ -326,6 +332,9 @@ impl App {
             self.settings_held = held;
             egui::CentralPanel::default().show(ui, |ui| self.settings_contents(ui, &mut page));
         });
+        if page != Page::Ai || !open {
+            self.connect = Default::default(); // what's connected is looked up again
+        }
         if page != Page::Keyboard || !open {
             self.keymap_ed.capturing = None;
         }
@@ -364,6 +373,7 @@ impl App {
                     Page::Playback => self.playback_settings(ui),
                     Page::Editing => self.editing_settings(ui),
                     Page::Downloads => self.downloads_ui(ui),
+                    Page::Ai => self.connect_ui(ui),
                     Page::Keyboard => {}
                 });
             });

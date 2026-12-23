@@ -1,6 +1,8 @@
 //! Rewrites a neural network file (ONNX, a protobuf) as it's loaded: half precision, and a shorter memory. Both make
 //! it far faster on a graphics card. The file on disk stays as published.
 
+use std::collections::{HashMap, HashSet};
+
 fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
     let mut v = 0;
     for s in (0..64).step_by(7) {
@@ -148,58 +150,153 @@ fn port(b: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-/// The network in half precision, inputs and outputs too. None if the file isn't understood.
+fn message(f: &[Field]) -> Vec<u8> {
+    let mut out = Vec::new();
+    f.iter().for_each(|f| write(&mut out, *f));
+    out
+}
+
+/// The texts (or messages) in field `k`.
+fn texts<'a>(f: &[Field<'a>], k: u64) -> Vec<&'a [u8]> {
+    f.iter().filter_map(|f| if let (n, Val::Bytes(b)) = f && *n == k { Some(*b) } else { None }).collect()
+}
+
+fn int(f: &[Field], k: u64) -> Option<u64> {
+    f.iter().find_map(|f| if let (n, Val::Int(v)) = f && *n == k { Some(*v) } else { None })
+}
+
+/// The network in half precision, inputs and outputs too. What doesn't depend on the inputs (positions, sizes) stays as
+/// it was, so it's worked out once on loading: the processor, which does that, has little for halves. None if the file
+/// isn't understood.
 pub fn to_half(model: &[u8]) -> Option<Vec<u8>> {
-    let text = |fs: &[Field], k: u64| fs.iter().filter_map(|f| if let (n, Val::Bytes(b)) = f && *n == k { Some(b.to_vec()) } else { None }).collect::<Vec<_>>();
     rebuild(model, |n, graph| {
         if n != 7 {
             return Some(None);
         }
-        // Resize takes its scales as f32 whatever the picture is.
-        let mut keep: Vec<Vec<u8>> = Vec::new();
-        for (n, v) in fields(graph)? {
-            if let (1, Val::Bytes(b)) = (n, v) {
-                let f = fields(b)?;
-                if text(&f, 4).first().is_some_and(|op| op == b"Resize") {
-                    keep.extend(text(&f, 1).into_iter().skip(1));
-                }
+        let all = fields(graph)?;
+        // By value: its element type, and whether it depends on the inputs.
+        let mut known: HashMap<&[u8], (u64, bool)> = HashMap::new();
+        let mut weights: HashSet<&[u8]> = HashSet::new();
+        for t in texts(&all, 5) {
+            let f = fields(t)?;
+            let name = *texts(&f, 8).first()?;
+            known.insert(name, (int(&f, 2)?, false));
+            weights.insert(name);
+        }
+        for t in texts(&all, 11) {
+            let f = fields(t)?;
+            let kind = fields(texts(&fields(texts(&f, 2).first()?)?, 1).first()?)?;
+            known.insert(texts(&f, 1).first()?, (int(&kind, 1)?, true));
+        }
+        // What a step that stays in f32 (or takes f32 whatever the picture is) reads.
+        let mut whole: HashSet<&[u8]> = HashSet::new();
+        for b in texts(&all, 1) {
+            let f = fields(b)?;
+            let (op, inputs) = (*texts(&f, 4).first()?, texts(&f, 1));
+            let of = |i: usize| inputs.get(i).and_then(|n| known.get(n)).copied().unwrap_or((0, false));
+            let live = op != b"Shape" && (0..inputs.len()).any(|i| of(i).1);
+            let attributes = texts(&f, 5).into_iter().map(fields).collect::<Option<Vec<_>>>()?;
+            let kind = match op {
+                b"Shape" | b"Size" | b"ArgMax" | b"ArgMin" | b"NonZero" => 7,
+                b"Equal" | b"Greater" | b"GreaterOrEqual" | b"Less" | b"LessOrEqual" | b"Not" | b"And" | b"Or" => 9,
+                b"Cast" => attributes.iter().find_map(|a| int(a, 3))?,
+                b"Constant" | b"ConstantOfShape" => attributes.iter().find_map(|a| texts(a, 5).first().and_then(|t| int(&fields(t)?, 2))).unwrap_or(FLOAT),
+                b"Where" => of(1).0,
+                _ => of(0).0,
+            };
+            if live && op == b"Resize" {
+                whole.extend(inputs.iter().skip(1));
+            } else if !live {
+                whole.extend(&inputs);
             }
+            texts(&f, 2).into_iter().for_each(|o| _ = known.insert(o, (kind, live)));
         }
         let mut out = Vec::with_capacity(graph.len() / 2);
-        for (n, v) in fields(graph)? {
+        let mut halved: HashSet<&[u8]> = HashSet::new();
+        for (n, v) in all {
             let new = match (n, v) {
                 (13, _) => continue, // notes on the types in between: worked out again on loading
                 (1, Val::Bytes(b)) => {
                     let f = fields(b)?;
-                    let (op, name) = (text(&f, 4).pop().unwrap_or_default(), text(&f, 2).into_iter().next().unwrap_or_default());
-                    let cast = op == b"Cast";
-                    if !cast && (!op.starts_with(b"Constant") || keep.contains(&name)) {
+                    let (op, inputs) = (*texts(&f, 4).first()?, texts(&f, 1));
+                    if op == b"Shape" || !inputs.iter().any(|i| known.get(i).is_some_and(|k| k.1)) {
                         b.to_vec()
                     } else {
-                        rebuild(b, |n, attribute| {
-                            if n != 5 {
-                                return Some(None);
-                            }
-                            let mut out = Vec::new();
-                            for f in fields(attribute)? {
-                                match f {
-                                    (3, Val::Int(FLOAT)) if cast => write(&mut out, (3, Val::Int(FLOAT16))),
-                                    (5, Val::Bytes(t)) => write(&mut out, (5, Val::Bytes(&tensor(t)?))),
-                                    _ => write(&mut out, f),
+                        let (mut node, mut at) = (Vec::new(), 0);
+                        for f in f {
+                            match f {
+                                (1, Val::Bytes(name)) => {
+                                    let fixed = known.get(name).is_some_and(|k| *k == (FLOAT, false)) && (op != b"Resize" || at == 0);
+                                    at += 1;
+                                    // Weights only used here are halves already.
+                                    if !fixed || weights.contains(name) && !whole.contains(name) {
+                                        write(&mut node, f);
+                                        continue;
+                                    }
+                                    let small = [name, b"_half"].concat();
+                                    if halved.insert(name) {
+                                        let to = message(&[(1, Val::Bytes(b"to")), (3, Val::Int(FLOAT16)), (20, Val::Int(2))]);
+                                        write(&mut out, (1, Val::Bytes(&message(&[(1, Val::Bytes(name)), (2, Val::Bytes(&small)), (4, Val::Bytes(b"Cast")), (5, Val::Bytes(&to))]))));
+                                    }
+                                    write(&mut node, (1, Val::Bytes(&small)));
                                 }
+                                (5, Val::Bytes(a)) if op == b"Cast" => {
+                                    let a: Vec<Field> = fields(a)?.into_iter().map(|f| if matches!(f, (3, Val::Int(FLOAT))) { (3, Val::Int(FLOAT16)) } else { f }).collect();
+                                    write(&mut node, (5, Val::Bytes(&message(&a))));
+                                }
+                                _ => write(&mut node, f),
                             }
-                            Some(Some(out))
-                        })?
+                        }
+                        node
                     }
                 }
-                (5, Val::Bytes(b)) if !text(&fields(b)?, 8).first().is_some_and(|n| keep.contains(n)) => tensor(b)?,
-                (11 | 12, Val::Bytes(b)) => port(b)?,
+                (5, Val::Bytes(b)) if !texts(&fields(b)?, 8).first().is_some_and(|n| whole.contains(n)) => tensor(b)?,
+                (11, Val::Bytes(b)) => port(b)?,
+                (12, Val::Bytes(b)) if texts(&fields(b)?, 1).first().and_then(|n| known.get(n)).is_none_or(|k| k.1) => port(b)?,
                 _ => {
                     write(&mut out, (n, v));
                     continue;
                 }
             };
             write(&mut out, (n, Val::Bytes(&new)));
+        }
+        Some(Some(out))
+    })
+}
+
+/// The position lookups of a vision transformer's attention as matrix products: written as Einsum they run on the
+/// processor, with the graphics card waiting. None if there are others than these two.
+pub fn no_einsum(model: &[u8]) -> Option<Vec<u8>> {
+    // A Transpose of `from` with this order of axes.
+    let turn = |from: &[u8], to: &[u8], order: &[u64]| {
+        let mut a = vec![(1, Val::Bytes(&b"perm"[..]))];
+        a.extend(order.iter().map(|&v| (8, Val::Int(v))));
+        a.push((20, Val::Int(7)));
+        message(&[(1, Val::Bytes(from)), (2, Val::Bytes(to)), (4, Val::Bytes(b"Transpose")), (5, Val::Bytes(&message(&a)))])
+    };
+    let product = |a: &[u8], b: &[u8], to: &[u8]| message(&[(1, Val::Bytes(a)), (1, Val::Bytes(b)), (2, Val::Bytes(to)), (4, Val::Bytes(b"MatMul"))]);
+    rebuild(model, |n, graph| {
+        if n != 7 {
+            return Some(None);
+        }
+        let mut out = Vec::with_capacity(graph.len());
+        for (n, v) in fields(graph)? {
+            let f = if let (1, Val::Bytes(b)) = (n, v) { fields(b)? } else { Vec::new() };
+            if texts(&f, 4) != [b"Einsum"] {
+                write(&mut out, (n, v));
+                continue;
+            }
+            let (inputs, to) = (texts(&f, 1), *texts(&f, 2).first()?);
+            let [a, b] = inputs[..] else { return None };
+            let sum = texts(&f, 5).into_iter().find_map(|a| texts(&fields(a)?, 4).first().copied())?;
+            let name = |s: &str| [to, s.as_bytes()].concat();
+            let (b2, a2, c2) = (name("_b"), name("_a"), name("_c"));
+            let nodes = match sum {
+                b"bhwc,hkc->bhwk" => vec![turn(b, &b2, &[0, 2, 1]), product(a, &b2, to)],
+                b"bhwc,wkc->bhwk" => vec![turn(b, &b2, &[0, 2, 1]), turn(a, &a2, &[0, 2, 1, 3]), product(&a2, &b2, &c2), turn(&c2, to, &[0, 2, 1, 3])],
+                _ => return None,
+            };
+            nodes.iter().for_each(|node| write(&mut out, (1, Val::Bytes(node))));
         }
         Some(Some(out))
     })
@@ -253,5 +350,23 @@ mod tests {
         assert!(out == msg(&[(1, Val::Int(8)), (7, Val::Bytes(&msg(&[(1, Val::Bytes(&resize)), (5, Val::Bytes(&small)), (5, Val::Bytes(&s))])))]), "weights halved, scales kept");
         assert!(to_half(&model[..model.len() - 3]).is_none());
         assert!(shorten(&mut model.clone(), 4).is_none(), "not the network it was made for");
+    }
+
+    #[test]
+    fn einsum_becomes_matrix_products() {
+        let model = |sum: &[u8]| {
+            let how = message(&[(1, Val::Bytes(b"equation")), (4, Val::Bytes(sum)), (20, Val::Int(3))]);
+            let node = message(&[(1, Val::Bytes(b"a")), (1, Val::Bytes(b"b")), (2, Val::Bytes(b"out")), (4, Val::Bytes(b"Einsum")), (5, Val::Bytes(&how))]);
+            message(&[(7, Val::Bytes(&message(&[(1, Val::Bytes(&node))])))])
+        };
+        let steps = |m: &[u8]| {
+            let graph = fields(texts(&fields(m).unwrap(), 7)[0]).unwrap();
+            let nodes: Vec<_> = texts(&graph, 1).into_iter().map(|n| fields(n).unwrap()).collect();
+            assert_eq!(texts(nodes.last().unwrap(), 2), [b"out"], "the result keeps its name");
+            nodes.iter().map(|n| String::from_utf8_lossy(texts(n, 4)[0]).into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(steps(&no_einsum(&model(b"bhwc,hkc->bhwk")).unwrap()), ["Transpose", "MatMul"]);
+        assert_eq!(steps(&no_einsum(&model(b"bhwc,wkc->bhwk")).unwrap()), ["Transpose", "Transpose", "MatMul", "Transpose"]);
+        assert!(no_einsum(&model(b"ab,bc->ac")).is_none(), "one it doesn't know");
     }
 }

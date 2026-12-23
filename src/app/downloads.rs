@@ -3,17 +3,24 @@
 
 use std::sync::atomic::Ordering;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Shape, Stroke, pos2, vec2};
 
-use super::App;
-use super::settings::section;
+use super::edit::VIDEO_CLIP;
+use super::widgets::{BAR, round_button, round_fill};
+use super::{ACCENT, App};
 use crate::ff::{self, Step};
+use crate::smart::Kit;
 use crate::update;
 
 const RED: Color32 = Color32::from_rgb(230, 110, 90);
 
 fn done(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(format!("✔  {text}")).color(Color32::from_rgb(120, 190, 120)));
+    let green = Color32::from_rgb(120, 190, 120);
+    ui.horizontal(|ui| {
+        let c = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover()).0.center();
+        ui.painter().add(Shape::line(vec![c + vec2(-5.0, 0.0), c + vec2(-1.5, 4.0), c + vec2(5.0, -4.0)], Stroke::new(2.0, green)));
+        ui.colored_label(green, text);
+    });
 }
 
 impl App {
@@ -25,9 +32,11 @@ impl App {
         if self.prefs.check_updates {
             update::check(ctx);
         }
+        let root = self.library.root.clone();
+        std::thread::spawn(move || crate::matte::tidy(&root));
         if !self.prefs.welcomed {
             self.prefs.welcomed = true;
-            if !ff::installed() || !crate::smart::installed() {
+            if !ff::installed() || !crate::smart::FAST.installed() {
                 self.dialog = Some(super::Dialog::Welcome);
             }
         }
@@ -45,7 +54,7 @@ impl App {
                 if let Step::Failed(e) = &step {
                     ui.add(egui::Label::new(RichText::new(format!("Didn't work: {e}")).color(RED)).wrap());
                 }
-                if ui.button(format!("Install FFmpeg ({mb:.0} MB)")).clicked() {
+                if round_button(ui, &format!("Install ({mb:.0} MB)"), false).clicked() {
                     self.prefs.fetch_ffmpeg = true;
                     ff::get(ui.ctx());
                 }
@@ -69,6 +78,11 @@ impl App {
 
     /// Offer a new version once, and hand over to its installer when that's here.
     pub(super) fn update_step(&mut self, ctx: &egui::Context) {
+        // Tests run side by side in one process: the update one of them makes up isn't for the others.
+        #[cfg(test)]
+        if !std::thread::current().name().is_some_and(|n| n == "main" || n.contains("update")) {
+            return;
+        }
         let step = update::STEP.lock().unwrap().clone();
         match step {
             update::Step::Found(_) if !self.update_asked && self.dialog.is_none() => {
@@ -153,23 +167,93 @@ impl App {
         }
     }
 
-    /// Everything there is to download, each with its state.
+    /// Everything there is to download, each with a picture of what it does and its state.
     pub(super) fn downloads_ui(&mut self, ui: &mut egui::Ui) {
-        let text = |ui: &mut egui::Ui, t: &str| ui.add(egui::Label::new(RichText::new(t).weak()).wrap());
-        section(ui, "FFmpeg");
-        text(ui, "Opens ProRes, DNxHR, Ogg, EXR and more, and renders H.265, AV1, ProRes, DNxHR and MKV. Free software (GPL), from Gyan Doshi's builds on github.com.");
-        self.ffmpeg_ui(ui);
-        section(ui, "Smart Mask model (optional)");
-        if crate::smart::installed() {
-            text(ui, "Cuts out a person or thing you draw over, and follows it.");
-            done(ui, "Installed");
-        } else {
-            self.model_ui(ui);
-        }
-        section(ui, "NVIDIA Audio Effects (optional)");
-        if self.nvidia_ui(ui) {
-            text(ui, "Noise removal, echo removal and restoring detail, on the graphics card.");
-            done(ui, "Installed");
-        }
+        item(ui, films, "FFmpeg", "", "Opens and renders almost any video format: ProRes, DNxHR, H.265, AV1, MKV and more. Free software from github.com.", |ui| self.ffmpeg_ui(ui));
+        item(ui, person, "Smart Mask models", "Optional", "Draw over a person or thing: it's cut out of the picture and followed as it moves. Best finds single hairs, up to 4K.", |ui| {
+            for best in [false, true] {
+                if Kit::of(best).installed() { done(ui, if best { "Best installed" } else { "Fast installed" }) } else { self.model_ui(ui, best, true) }
+            }
+        });
+        item(ui, voice, "NVIDIA Audio Effects", "Optional", "Takes noise and echo out of recordings and brings lost detail back. For RTX graphics cards.", |ui| {
+            if self.nvidia_ui(ui, true) {
+                done(ui, "Installed");
+            }
+        });
     }
+}
+
+/// One thing to download: its picture, and beside it the name, what it's for and `state`.
+fn item(ui: &mut egui::Ui, picture: fn(&egui::Painter, Rect), name: &str, tag: &str, what: &str, state: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(14.0);
+    ui.horizontal_top(|ui| {
+        let rect = ui.allocate_exact_size(vec2(176.0, 99.0), Sense::hover()).0;
+        round_fill(ui.painter(), rect, 12.0, BAR);
+        picture(ui.painter(), rect);
+        ui.add_space(10.0);
+        ui.vertical(|ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).size(15.0).color(Color32::from_gray(240)));
+                ui.label(RichText::new(tag).weak());
+            });
+            ui.add(egui::Label::new(RichText::new(what).color(Color32::from_gray(165))).wrap());
+            ui.add_space(6.0);
+            state(ui);
+        });
+    });
+}
+
+/// Files of many kinds become one that plays.
+fn films(p: &egui::Painter, r: Rect) {
+    let c = r.center();
+    for (i, name) in ["ProRes", "H.265", "MKV"].into_iter().enumerate() {
+        let tile = Rect::from_center_size(c + vec2(-49.0, (i as f32 - 1.0) * 25.0), vec2(54.0, 20.0));
+        round_fill(p, tile, 5.0, Color32::from_gray(58));
+        p.text(tile.center(), Align2::CENTER_CENTER, name, FontId::proportional(11.0), Color32::from_gray(205));
+    }
+    let grey = Color32::from_gray(130);
+    p.line_segment([c + vec2(-13.0, 0.0), c + vec2(2.0, 0.0)], Stroke::new(2.0, grey));
+    p.add(Shape::convex_polygon(vec![c + vec2(1.0, -5.0), c + vec2(8.0, 0.0), c + vec2(1.0, 5.0)], grey, Stroke::NONE));
+    let screen = Rect::from_center_size(c + vec2(47.0, 0.0), vec2(60.0, 44.0));
+    round_fill(p, screen, 8.0, VIDEO_CLIP);
+    let m = screen.center();
+    p.add(Shape::convex_polygon(vec![m + vec2(-6.0, -9.0), m + vec2(10.0, 0.0), m + vec2(-6.0, 9.0)], Color32::from_gray(245), Stroke::NONE));
+}
+
+/// Someone in a landscape, picked out by one stroke (the colours the viewer uses for it).
+fn person(p: &egui::Painter, r: Rect) {
+    round_fill(p, r, 12.0, Color32::from_gray(66));
+    p.circle_filled(r.min + vec2(38.0, 28.0), 9.0, Color32::from_gray(104));
+    let below = |y: f32| p.with_clip_rect(Rect::from_min_max(pos2(r.left(), r.top() + y), r.max));
+    round_fill(&below(68.0), r, 12.0, Color32::from_gray(46));
+    let c = pos2(r.center().x + 14.0, r.top());
+    let body = Rect::from_min_max(c + vec2(-25.0, 52.0), c + vec2(25.0, 140.0));
+    // The outline first, all around; the filling then hides where head and body meet.
+    let shown = below(0.0);
+    for (grow, col) in [(2.0, Color32::from_gray(245)), (0.0, ACCENT)] {
+        round_fill(&shown, body.expand(grow), 20.0 + grow, col);
+        shown.circle_filled(c + vec2(0.0, 33.0), 15.0 + grow, col);
+    }
+    let green = Color32::from_rgb(110, 230, 120);
+    let stroke: Vec<_> = (0..=24).map(|i| i as f32 / 24.0).map(|k| c + vec2(-9.0 * (k * 4.2).sin(), 32.0 + 50.0 * k)).collect();
+    for end in [stroke[0], stroke[24]] {
+        p.circle_filled(end, 2.5, green);
+    }
+    p.add(Shape::line(stroke, Stroke::new(5.0, green)));
+}
+
+/// A recording: noise all over it, then only the voice.
+fn voice(p: &egui::Painter, r: Rect) {
+    let n = 38;
+    for i in 0..n {
+        let k = i as f32;
+        let voice = ((k * 0.42).sin() * (k * 0.13 + 0.6).sin()).abs() * 32.0;
+        let noise = 5.0 + 15.0 * (k * k * 1.7).sin().abs();
+        let clean = i >= n / 2;
+        let (h, col) = if clean { (voice.max(1.0), Color32::from_rgb(120, 200, 150)) } else { (voice * 0.6 + noise, Color32::from_gray(112)) };
+        let x = r.left() + 14.0 + (r.width() - 28.0) * k / (n - 1) as f32;
+        p.vline(x, r.center().y - h..=r.center().y + h, Stroke::new(2.0, col));
+    }
+    p.vline(r.center().x, r.top() + 10.0..=r.bottom() - 10.0, Stroke::new(1.5, ACCENT));
 }

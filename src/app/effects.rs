@@ -480,7 +480,7 @@ impl App {
         let kind = item.kind();
         let at = self.fps().snap(self.timeline_mon.playhead);
         if item.is_clip() {
-            self.place_generated(i, at, None);
+            self.place_generated(i, at, self.generated_len(), None);
         } else if item.is_transition() {
             match self.nearest_edge(kind, at) {
                 Some(cut) => self.set_cut(cut, item.name),
@@ -506,7 +506,7 @@ impl App {
         let item = &library()[i];
         if item.is_clip() {
             let on = track.filter(|t| t.0 == Kind::Video).map(|t| t.1);
-            return self.place_generated(i, t, on);
+            return self.place_generated(i, t, self.generated_len(), on);
         }
         // Dropped on the other half of a linked pair, it goes to the half it's for.
         let Some(r) = clip.and_then(|c| self.timeline.linked(c).into_iter().find(|r| r.kind == item.kind())) else {
@@ -596,7 +596,7 @@ impl App {
         self.status = if cuts.len() == 1 { "Transition added".into() } else { format!("{} transitions added", cuts.len()) };
     }
 
-    fn add_effect(&mut self, refs: &[ClipRef], i: usize) {
+    pub(super) fn add_effect(&mut self, refs: &[ClipRef], i: usize) {
         let item = &library()[i];
         if refs.is_empty() {
             return self.status = format!("Select {} clip first", if item.kind() == Kind::Video { "a video" } else { "an audio" });
@@ -632,10 +632,9 @@ impl App {
         })
     }
 
-    /// Put a title, generator or adjustment clip at `at`: on `track`, else on the lowest one above every clip there.
-    pub fn place_generated(&mut self, i: usize, at: i64, track: Option<usize>) {
+    /// Put a title, generator or adjustment clip of this length at `at`: on `track`, else on the lowest one above every clip there.
+    pub fn place_generated(&mut self, i: usize, at: i64, len: i64, track: Option<usize>) {
         let item = &library()[i];
-        let len = self.generated_len();
         // Subtitles stay on top of it.
         let tracks = &self.timeline.video[..self.timeline.under_subtitles(Kind::Video)];
         let free = || self.timeline.free_track(Kind::Video, at, at + len);

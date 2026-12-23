@@ -416,19 +416,55 @@ impl App {
                     let ext = o.set.ext();
                     let name = format!("{}.{ext}", self.file_name());
                     let Some(out) = rfd::FileDialog::new().add_filter(ext.to_uppercase(), &[ext]).set_directory(self.render_dir()).set_file_name(name).save_file() else { continue };
-                    // Only this render uses the preset; the Deliver page keeps its settings.
-                    let kept = std::mem::replace(&mut self.prefs.render, o);
                     let part = if self.render_span() == (0, self.timeline.duration()) { "" } else { " In to Out" };
-                    if self.add_job(out, self.render_span()) {
-                        let last = self.jobs.len() - 1;
-                        self.jobs[last].run = true;
-                        if self.render.is_none() { self.start_job(last, ui.ctx()) } else { self.queue_running = true }
+                    if self.export_now(o, out, self.render_span(), ui.ctx()) {
                         self.status = format!("Exporting{part}; the Deliver page's render queue shows how far it is");
                     }
-                    self.prefs.render = kept;
                 }
             });
         });
+    }
+
+    /// Render with these settings, now or after what's being rendered. The Deliver page keeps its own.
+    fn export_now(&mut self, o: Options, out: PathBuf, span: (i64, i64), ctx: &egui::Context) -> bool {
+        let kept = std::mem::replace(&mut self.prefs.render, o);
+        let added = self.add_job(out, span);
+        self.prefs.render = kept;
+        if added {
+            let last = self.jobs.len() - 1;
+            self.jobs[last].run = true;
+            if self.render.is_none() { self.start_job(last, ctx) } else { self.queue_running = true }
+        }
+        added
+    }
+
+    /// Render a stretch with a built-in preset to a new file in the render folder.
+    pub(super) fn render_preset(&mut self, preset: &str, name: &str, span: (i64, i64), ctx: &egui::Context) -> Result<PathBuf, String> {
+        let Some((_, o)) = presets().into_iter().find(|p| p.0.eq_ignore_ascii_case(preset)) else {
+            return Err(format!("There's no preset {preset:?}; there are {:?}", presets().iter().map(|p| p.0).collect::<Vec<_>>()));
+        };
+        if o.set.needs_ffmpeg() && crate::ff::tool("ffmpeg").is_none() {
+            return Err("That preset needs FFmpeg, which isn't installed: Settings > Downloads gets it".into());
+        }
+        let name = if name.is_empty() { clean_name(&self.timelines[self.current_tl].name) } else { clean_name(name) };
+        let out = free_name(&self.render_dir(), &name, o.set.ext(), |p| self.jobs.iter().any(|j| j.out == p));
+        if !self.export_now(o, out.clone(), span, ctx) {
+            return Err(self.status.clone());
+        }
+        self.status = format!("Rendering {}", out.display());
+        Ok(out)
+    }
+
+    /// The queue, for AI apps.
+    pub(super) fn renders(&self) -> Vec<serde_json::Value> {
+        let percent = self.render.as_ref().map_or(0, |(p, len, ..)| p.load(Ordering::Relaxed) * 100 / (*len).max(1));
+        let state = |j: &Job| match &j.state {
+            State::Waiting => "waiting".into(),
+            State::Rendering => format!("rendering, {percent} %"),
+            State::Done(_) => "done".into(),
+            State::Failed(e) => format!("failed: {e}"),
+        };
+        self.jobs.iter().map(|j| serde_json::json!({ "file": j.out, "state": state(j) })).collect()
     }
 
     /// Built-in and saved sets of settings.

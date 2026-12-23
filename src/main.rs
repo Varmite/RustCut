@@ -15,6 +15,8 @@ mod fx;
 mod grade;
 mod loud;
 mod lut;
+mod matte;
+mod mcp;
 mod mf;
 mod monitor;
 mod motion;
@@ -38,6 +40,11 @@ fn icon() -> std::sync::Arc<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
+    // Started by an AI app, to talk to the window that's open: no window of its own.
+    if std::env::args().nth(1).is_some_and(|a| a == "--mcp") {
+        mcp::bridge();
+        return Ok(());
+    }
     // Says "RustCut is open" to the installer (AppMutex in tools/installer.iss); Windows drops it when the program ends.
     let open = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("RustCutIsOpen")) };
     let options = eframe::NativeOptions {

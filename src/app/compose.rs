@@ -1696,9 +1696,10 @@ impl App {
         let before = self.look_before.take().unwrap_or_else(|| self.timeline.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, ctx, flag) = (self.tx.clone(), ctx.clone(), stop.clone());
-        let range = c.file_range();
+        let (range, best) = (c.file_range(), self.prefs.smart_best);
         std::thread::spawn(move || {
             let (mut result, mut tracker) = (Ok(String::new()), smart::Tracker::default());
+            tracker.best = best;
             for (from, forward, all) in passes {
                 if result.is_ok() && !flag.load(Ordering::Relaxed) {
                     result = run_track(&path, &comp, target, &op, &mut tracker, from, range, forward, all, &tx, &ctx, &flag);
@@ -1778,7 +1779,9 @@ impl App {
 fn run_track(path: &Path, comp: &Comp, target: Target, op: &Op, tracker: &mut smart::Tracker, from: i64, range: (i64, i64), forward: bool, all: bool, tx: &Sender<Msg>, ctx: &egui::Context, stop: &Arc<AtomicBool>) -> Result<String, String> {
     let e = |e: windows::core::Error| e.message();
     mf::init_thread().map_err(e)?;
-    let mut dec = Decoder::open(path, None, VideoOut::Rgb { max_width: TRACK_WIDTH }, false).map_err(e)?;
+    // Fine edges are found in the whole picture.
+    let max_width = if matches!(op, Op::Smart(_)) && tracker.best { 4096 } else { TRACK_WIDTH };
+    let mut dec = Decoder::open(path, None, VideoOut::Rgb { max_width }, false).map_err(e)?;
     let (w, h) = (dec.width as usize, dec.height as usize);
     let channel = match op {
         Op::Tracker(p) => p.channel,
@@ -1830,12 +1833,13 @@ fn run_track(path: &Path, comp: &Comp, target: Target, op: &Op, tracker: &mut sm
             };
             s.filter(|s| s.time < range.1)
         } else {
-            // Backwards: decode one-second chunks forward, then hand them out in reverse.
+            // Backwards: decode chunks forward (large frames in short ones, they take much memory), then hand them out in reverse.
+            let chunk = if w > 1920 { (SEC / 4).max(frame * 2) } else { SEC };
             if buf.is_empty() {
                 if end <= range.0 {
                     return Ok(None);
                 }
-                dec.seek((end - SEC).max(range.0)).map_err(e)?;
+                dec.seek((end - chunk).max(range.0)).map_err(e)?;
                 while let Some(s) = dec.read(VIDEO).map_err(e)? {
                     if s.time >= end {
                         break;
@@ -1860,19 +1864,32 @@ fn run_track(path: &Path, comp: &Comp, target: Target, op: &Op, tracker: &mut sm
     match op {
         Op::Smart(m) => {
             let mut held = smart::MODEL.lock().unwrap_or_else(|p| p.into_inner());
-            if held.is_none() {
-                *held = Some(smart::Model::load().map_err(|x| format!("The Smart Mask model could not start: {}", x.message()))?);
+            if held.as_ref().is_none_or(|m| m.best != tracker.best) {
+                *held = None; // its memory first
+                *held = Some(smart::Loaded::load(tracker.best).map_err(|x| format!("The Smart Mask model could not start: {}", x.message()))?);
             }
-            let model = held.as_mut().unwrap();
+            let smart::Loaded { eyes, model, edges, .. } = held.as_mut().unwrap();
             tracker.restart();
-            // The model works on one frame while this thread decodes and prepares the next.
-            let (feed, frames) = std::sync::mpsc::sync_channel::<(i64, Vec<f32>)>(1);
+            // Each on its own thread, so the graphics card never waits: this one decodes and prepares a frame, while the
+            // model looks at the one before, follows the thing in the one before that, and finds the fine edges of the
+            // one before that.
+            let (feed, frames) = std::sync::mpsc::sync_channel::<(i64, Vec<f32>, Vec<u8>)>(1);
+            let (show, views) = std::sync::mpsc::sync_channel::<(i64, windows::core::Result<smart::Seen>, Vec<u8>)>(1);
+            let (pass_on, found) = std::sync::mpsc::sync_channel::<(i64, (i64, i64), Arc<str>, Vec<u8>)>(1);
             let (send, when) = (&send, &when);
             count = std::thread::scope(|s| {
+                let looking = s.spawn(move || {
+                    let ready = mf::init_thread();
+                    for (t, picture, rgba) in frames {
+                        if show.send((t, ready.clone().and_then(|_| eyes.see(&picture)), rgba)).is_err() {
+                            break;
+                        }
+                    }
+                });
                 let model = s.spawn(move || -> Result<usize, String> {
                     mf::init_thread().map_err(e)?;
                     let mut count = 0;
-                    for (t, picture) in frames {
+                    for (t, seen, rgba) in views {
                         if count > 0 && stop.load(Ordering::Relaxed) {
                             break;
                         }
@@ -1882,17 +1899,33 @@ fn run_track(path: &Path, comp: &Comp, target: Target, op: &Op, tracker: &mut sm
                         if !tracker.knows_something() && !points.iter().any(|p| p.1) {
                             return Err("Draw over the person or thing first".into());
                         }
-                        let mask = tracker.next(model, &picture, &points).map_err(|x| format!("Smart Mask stopped {}: {}", when(t), x.message()))?;
-                        send(TrackMsg::Mask(t, span, mask));
+                        let mask = seen.and_then(|seen| tracker.next(model, seen, &points)).map_err(|x| format!("Smart Mask stopped {}: {}", when(t), x.message()))?;
+                        // Closed: the third thread stopped, and says why below.
+                        if pass_on.send((t, span, mask, rgba)).is_err() {
+                            break;
+                        }
                         count += 1;
                     }
                     Ok(count)
+                });
+                let edges = s.spawn(move || -> Result<(), String> {
+                    mf::init_thread().map_err(e)?;
+                    for (t, span, mut mask, rgba) in found {
+                        if let Some(edges) = edges {
+                            let alpha = edges.find(&rgba, w, h, &smart::unpack(&mask)).map_err(|x| format!("Smart Mask stopped {}: {}", when(t), x.message()))?;
+                            let name = crate::matte::keep(&alpha, w, h).map_err(|x| format!("The fine edges couldn't be saved: {x}"))?;
+                            mask = format!("{mask}#{name}").into();
+                        }
+                        send(TrackMsg::Mask(t, span, mask));
+                    }
+                    Ok(())
                 });
                 let prepared = (|| {
                     let mut next = Some((t0, rgba0));
                     while let Some((t, rgba)) = next {
                         // Closed: the model stopped, and says why below.
-                        if feed.send((t, smart::picture(&look(t, rgba), w, h))).is_err() {
+                        let rgba = look(t, rgba);
+                        if feed.send((t, smart::picture(&rgba, w, h), rgba)).is_err() {
                             break;
                         }
                         next = if all && !stop.load(Ordering::Relaxed) { next_frame()? } else { None };
@@ -1900,7 +1933,10 @@ fn run_track(path: &Path, comp: &Comp, target: Target, op: &Op, tracker: &mut sm
                     Ok::<_, String>(())
                 })();
                 drop(feed);
-                let count = model.join().map_err(|_| "Smart Mask stopped unexpectedly")??;
+                let count = model.join().map_err(|_| "Smart Mask stopped unexpectedly")?;
+                looking.join().map_err(|_| "Smart Mask stopped unexpectedly")?;
+                edges.join().map_err(|_| "Smart Mask stopped unexpectedly")??;
+                let count = count?;
                 prepared.map(|_| count)
             })?;
             if !all {

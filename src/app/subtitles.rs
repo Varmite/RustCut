@@ -81,6 +81,11 @@ impl App {
         if all.is_empty() {
             return self.status = format!("There are no captions in {}", path.display());
         }
+        self.lay_captions(all, bad);
+    }
+
+    /// Lay captions, sorted by start, on a track of their own. `bad`: how many couldn't be read.
+    pub(super) fn lay_captions(&mut self, all: Vec<Caption>, bad: usize) {
         let before = self.timeline.clone();
         let (fps, media) = (self.fps(), self.generator_media());
         let mut clips: Vec<Clip> = Vec::new();

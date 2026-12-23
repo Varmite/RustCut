@@ -350,6 +350,21 @@ pub fn squircle(rect: Rect, r: f32, fill: Color32, stroke: Stroke) -> egui::Shap
     egui::Shape::convex_polygon(pts, fill, stroke)
 }
 
+/// A button with squircle corners, for windows that aren't a tool's panel. `main`: the one to press, in the accent colour.
+pub fn round_button(ui: &mut egui::Ui, text: &str, main: bool) -> egui::Response {
+    let (size, pad) = if main { (14.0, vec2(26.0, 9.0)) } else { (12.5, vec2(12.0, 5.0)) };
+    let words = ui.painter().layout_no_wrap(text.into(), FontId::proportional(size), Color32::from_gray(240));
+    let (rect, resp) = ui.allocate_exact_size(words.size() + pad * 2.0, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
+    let (rest, hot) = if main { (Color32::from_rgb(190, 60, 49), ACCENT) } else { (Color32::from_gray(58), Color32::from_gray(76)) };
+    round_fill(ui.painter(), rect, 8.0, hover_fade(ui, &resp, rest, hot));
+    if resp.has_focus() {
+        round_stroke(ui.painter(), rect, 8.0, Stroke::new(1.0, Color32::from_gray(240)), StrokeKind::Inside);
+    }
+    ui.painter().galley(rect.min + pad, words, Color32::WHITE);
+    resp
+}
+
 /// A picture fitted into `rect` (aspect kept) with squircle corners of radius `r`.
 pub fn round_image(p: &egui::Painter, tex: &egui::TextureHandle, rect: Rect, r: f32) {
     let size = tex.size_vec2();

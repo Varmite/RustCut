@@ -62,7 +62,7 @@ impl App {
             }
         }
         let Some(c) = new.filter(|c| c.how.works()) else { return };
-        if c.how.engine == Engine::Nvidia && !self.nvidia_ui(ui) {
+        if c.how.engine == Engine::Nvidia && !self.nvidia_ui(ui, false) {
             return;
         }
         let (from, to) = clip.file_range();
@@ -83,7 +83,7 @@ impl App {
     }
 
     /// What's still needed for NVIDIA's effects, with the button that gets it. True: nothing.
-    pub(super) fn nvidia_ui(&mut self, ui: &mut egui::Ui) -> bool {
+    pub(super) fn nvidia_ui(&mut self, ui: &mut egui::Ui, brief: bool) -> bool {
         let step = nvafx::STEP.lock().unwrap().clone();
         if nvafx::installed() {
             if step == Step::Installing {
@@ -106,19 +106,23 @@ impl App {
             }
             Some(Ok(c)) => c,
         };
+        let mb = card.size() / 1_000_000;
+        let about = format!("Your {} can run NVIDIA Audio Effects. It needs one download from nvidia.com: {mb} MB, the version for {} cards. NVIDIA's own installer then opens, where you accept its licence. It works offline; your sound never leaves this PC.", card.name, card.series());
         let get = |ui: &mut egui::Ui, label: &str| {
-            if ui.button(label).clicked() {
+            if super::widgets::round_button(ui, label, false).on_hover_text(&about).clicked() {
                 *nvafx::STEP.lock().unwrap() = Step::Loading(0.0);
                 std::thread::spawn(|| nvafx::get(card));
             }
         };
         match step {
             Step::Idle | Step::Failed(_) => {
-                text(ui, &format!("Your {} can run NVIDIA Audio Effects. It needs one download from nvidia.com: {} MB, the version for {} cards. NVIDIA's own installer then opens, where you accept its licence. It works offline; your sound never leaves this PC.", card.name, card.size() / 1_000_000, card.series()));
+                if !brief {
+                    text(ui, &about);
+                }
                 if let Step::Failed(e) = &step {
                     ui.add(egui::Label::new(egui::RichText::new(format!("Didn't work: {e}")).color(RED)).wrap());
                 }
-                get(ui, "Download and Install");
+                get(ui, &format!("Download and Install ({mb} MB)"));
             }
             Step::Loading(p) => {
                 soon();

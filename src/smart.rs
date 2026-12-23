@@ -1,6 +1,7 @@
 //! Smart Mask: picks out a person or thing from a few strokes and follows it through a clip.
-//! The model is SAM 2.1 Tiny (Meta, Apache 2.0) with its video memory, run by the AI runtime that comes with
-//! Windows (Windows ML), on the graphics card where possible. Nothing leaves the computer.
+//! The model is SAM 2.1 (Meta, Apache 2.0) with its video memory, run by the AI runtime that comes with Windows
+//! (Windows ML), on the graphics card where possible: Tiny, or Large with fine edges (`matte.rs`). Nothing leaves the
+//! computer.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -20,8 +21,6 @@ use crate::timeline::SEC;
 pub const N: usize = 256;
 /// The model's picture size.
 const SIDE: usize = 1024;
-/// How many earlier frames it compares each frame with. It was made for 7; 4 follow as well in half the time.
-const FRAMES: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stroke {
@@ -37,7 +36,7 @@ pub struct Stroke {
 #[serde(default)]
 pub struct SmartMask {
     pub strokes: Vec<Stroke>,
-    /// The object's outline by source time (see `pack`).
+    /// The object's outline by source time (see `pack`), with `#` and the name of its fine edges if it has any (`matte.rs`).
     pub masks: BTreeMap<i64, Arc<str>>,
     /// Follow the picture's own edges, 0..1.
     pub refine: f32,
@@ -55,7 +54,7 @@ impl Default for SmartMask {
 }
 
 /// The model's certainty (-7..7: outside .. inside) as text: runs of a letter, a = -7 .. o = 7.
-fn pack(logits: &[f32]) -> Arc<str> {
+pub fn pack(logits: &[f32]) -> Arc<str> {
     let mut s = String::new();
     let level = |v: &f32| (v.clamp(-7.0, 7.0) + 7.0).round() as u8;
     for run in logits.chunk_by(|a, b| level(a) == level(b)) {
@@ -69,7 +68,7 @@ fn pack(logits: &[f32]) -> Arc<str> {
 
 pub fn unpack(s: &str) -> Vec<f32> {
     let (mut out, mut n) = (Vec::with_capacity(N * N), 0usize);
-    for c in s.bytes() {
+    for c in s.split('#').next().unwrap_or_default().bytes() {
         match c {
             b'0'..=b'9' => n = (n * 10 + (c - b'0') as usize).min(N * N),
             b'a'..=b'o' => {
@@ -99,7 +98,8 @@ impl SmartMask {
     /// `luma` is the picture's brightness by pixel index.
     pub fn coverage(&self, t: i64, w: usize, h: usize, luma: impl Fn(usize) -> f32 + Sync) -> Option<Vec<f32>> {
         // Where the model isn't sure its answer is speckled, cell by cell: even that out.
-        let mut m = box_mean(&unpack(self.at(t)?), N, N, 1);
+        let mask = self.at(t)?;
+        let mut m = box_mean(&unpack(mask), N, N, 1);
         if self.grow != 0.0 {
             let r = self.grow.abs() * N as f32;
             m = spread(&spread(&m, r * h as f32 / w.max(1) as f32, 1, self.grow > 0.0), r, N, self.grow > 0.0);
@@ -107,7 +107,10 @@ impl SmartMask {
         let mut k = resize(&m, N, N, w, h);
         crate::comp::par_chunks(&mut k, w.max(1), |_, row| row.iter_mut().for_each(|v| *v = smoothstep(-1.5, 1.5, *v)));
         if self.refine > 0.0 {
-            let fine = guided(&k, w, h, &luma);
+            let fine = match crate::matte::of(mask) {
+                Some(f) => crate::matte::widen(&f.at(w, h), w, h, (self.grow.abs() * h as f32).round() as usize, self.grow > 0.0),
+                None => guided(&k, w, h, &luma),
+            };
             k.iter_mut().zip(fine).for_each(|(a, b)| *a += (b - *a) * self.refine);
         }
         if self.soft > 0.0 {
@@ -163,7 +166,7 @@ impl SmartMask {
 }
 
 /// Bilinear resize of a grid, sampled at pixel centres.
-fn resize(m: &[f32], mw: usize, mh: usize, w: usize, h: usize) -> Vec<f32> {
+pub fn resize(m: &[f32], mw: usize, mh: usize, w: usize, h: usize) -> Vec<f32> {
     let mut out = vec![0.0; w * h];
     let at = |i: usize, n: usize, m: usize| {
         let p = ((i as f32 + 0.5) * m as f32 / n as f32 - 0.5).clamp(0.0, (m - 1) as f32);
@@ -181,7 +184,7 @@ fn resize(m: &[f32], mw: usize, mh: usize, w: usize, h: usize) -> Vec<f32> {
 }
 
 /// The largest (or smallest) value within `r` cells along one axis (`step` 1: rows, N: columns).
-fn spread(m: &[f32], r: f32, step: usize, out: bool) -> Vec<f32> {
+pub fn spread(m: &[f32], r: f32, step: usize, out: bool) -> Vec<f32> {
     let (whole, part) = (r as isize, r.fract());
     let pick = |a: f32, b: f32| if out { a.max(b) } else { a.min(b) };
     (0..N * N)
@@ -233,7 +236,7 @@ fn guided(k: &[f32], w: usize, h: usize, luma: &(impl Fn(usize) -> f32 + Sync)) 
     out
 }
 
-fn box_mean(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+pub fn box_mean(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     // A summed table; f64 keeps it exact enough.
     let mut s = vec![0f64; (w + 1) * (h + 1)];
     for y in 0..h {
@@ -255,32 +258,69 @@ fn box_mean(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
 
 // ---- the model ---------------------------------------------------------------------------------
 
-/// Where the model's files live (`RUSTCUT_MODEL`: another folder).
-pub fn dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("RUSTCUT_MODEL") {
-        return d.into();
-    }
-    crate::project::app_dir("LOCALAPPDATA").join("models").join("sam2.1-tiny-video")
+/// One of the models to choose from.
+pub struct Kit {
+    folder: &'static str,
+    /// Where each file comes from, its size and SHA-256. Pinned to one version, so what arrives is what was tested.
+    files: &'static [(&'static str, &'static str, u64, &'static str)],
+    /// How many earlier frames it compares each frame with. They were made for 7; Tiny follows as well with 4, in half the time.
+    frames: usize,
+    /// Its files are in full precision: half of it is faster on a graphics card.
+    whole: bool,
 }
 
-/// The files, their sizes and SHA-256, as published at `SOURCE`.
-const FILES: [(&str, u64, &str); 6] = [
-    ("onnx/vision_encoder.onnx", 134_335_567, "aa7a8542942f042e235a993a1ab0ccf5f049918500577802a7f10ec1b39bb873"),
-    ("onnx/mask_decoder.onnx", 17_794_355, "0461896de3db00936fe1643506f129d71cb6d5d2ae15754811756b7ea1b070c6"),
-    ("onnx/memory_attention.onnx", 32_259_165, "791e648ce8f5ef91ad00ba06e83066ff261ae5a645f0b042b4f46a89fd054baf"),
-    ("onnx/memory_encoder.onnx", 5_616_496, "580d246c109de88838f600ba7c1c0d03d1fe267f7641b06f8c88c5f0dc5834cd"),
-    ("onnx/pointer_tpos.onnx", 67_289, "7e71df1d75dba09bc18dd4ae745c2a2cceebdd14d84eadea2fe65d0205f101fc"),
-    ("constants.json", 9_922, "172edc70e892aab0aef6caedf97b8e4091fbf6c5d26dac5fd9ea69d093d927d3"),
+pub static FAST: Kit = Kit { folder: "sam2.1-tiny-video", files: &TINY, frames: 4, whole: true };
+/// Follows better, and finds fine edges (`matte.rs`).
+pub static BEST: Kit = Kit { folder: "sam2.1-large-video", files: &LARGE, frames: 7, whole: false };
+
+const TINY: [(&str, &str, u64, &str); 6] = [
+    (TINY_AT, "onnx/vision_encoder.onnx", 134_335_567, "aa7a8542942f042e235a993a1ab0ccf5f049918500577802a7f10ec1b39bb873"),
+    (TINY_AT, "onnx/mask_decoder.onnx", 17_794_355, "0461896de3db00936fe1643506f129d71cb6d5d2ae15754811756b7ea1b070c6"),
+    (TINY_AT, "onnx/memory_attention.onnx", 32_259_165, "791e648ce8f5ef91ad00ba06e83066ff261ae5a645f0b042b4f46a89fd054baf"),
+    (TINY_AT, "onnx/memory_encoder.onnx", 5_616_496, "580d246c109de88838f600ba7c1c0d03d1fe267f7641b06f8c88c5f0dc5834cd"),
+    (TINY_AT, "onnx/pointer_tpos.onnx", 67_289, "7e71df1d75dba09bc18dd4ae745c2a2cceebdd14d84eadea2fe65d0205f101fc"),
+    (TINY_AT, "constants.json", 9_922, "172edc70e892aab0aef6caedf97b8e4091fbf6c5d26dac5fd9ea69d093d927d3"),
 ];
-/// Pinned to one version, so what arrives is what was tested.
-const SOURCE: &str = "https://huggingface.co/square-zero-labs/sam2.1-tiny-video-onnx/resolve/3b2984dd865f6e9d2cc6aed0be6a5a5c2eb352ce";
+const TINY_AT: &str = "square-zero-labs/sam2.1-tiny-video-onnx/resolve/3b2984dd865f6e9d2cc6aed0be6a5a5c2eb352ce";
+const LARGE: [(&str, &str, u64, &str); 7] = [
+    (LARGE_AT, "onnx/vision_encoder.onnx", 447_430_045, "7e085aa57b605b73a264be74d8ca4772c30b07af914e3f146b05ad69c6f7aafe"),
+    (LARGE_AT, "onnx/mask_decoder.onnx", 8_910_364, "8e1d95f38f1f7e6227a0e9bf0fa32effd592bd93c039203631d0c75e5112d97d"),
+    (LARGE_AT, "onnx/memory_attention.onnx", 16_175_204, "bf1a708c2ee94f5a2177933a2559f568a3f760e8a18abe392fd7ebca346b4727"),
+    (LARGE_AT, "onnx/memory_encoder.onnx", 2_807_886, "c809462a85e2354437e705a70bbb5a74f9194e28db7443dd69f68b8ae4f4047d"),
+    (LARGE_AT, "onnx/pointer_tpos.onnx", 34_228, "d32d040ad52cc4507b2978af8c151869179e3195759801267b59443b1ac9dcf5"),
+    (LARGE_AT, "constants.json", 9_752, "87e2c0e431cc3390eadf20e9d5d454037d5355f7e771ba493cd5c2dfc7516fbb"),
+    ("Xenova/vitmatte-small-composition-1k/resolve/6bc1297f6140f055a227b6d2cfe8c093281f35d2", "onnx/model.onnx", 103_885_865, "bf28d2e0be2c073286e88d60ad649d7123da2749a2d99133fd1098d5887e0225"),
+];
+const LARGE_AT: &str = "diffusionstudio/sam2.1-large-video-onnx-fp16/resolve/98dbd222d9b3f75d15fe63a5c2a22b0b0029eea1";
 
-fn place(file: &str) -> PathBuf {
-    dir().join(file.rsplit('/').next().unwrap())
-}
+impl Kit {
+    pub fn of(best: bool) -> &'static Kit {
+        if best { &BEST } else { &FAST }
+    }
 
-pub fn installed() -> bool {
-    FILES.iter().all(|f| std::fs::metadata(place(f.0)).is_ok_and(|m| m.len() == f.1))
+    /// Where its files live (`RUSTCUT_MODEL`: the fast one's folder, the other beside it).
+    pub fn dir(&self) -> PathBuf {
+        let fast = std::env::var_os("RUSTCUT_MODEL").map_or_else(|| crate::project::app_dir("LOCALAPPDATA").join("models").join(FAST.folder), PathBuf::from);
+        if self.folder == FAST.folder { fast } else { fast.with_file_name(self.folder) }
+    }
+
+    fn place(&self, file: &str) -> PathBuf {
+        self.dir().join(file.rsplit('/').next().unwrap())
+    }
+
+    pub fn installed(&self) -> bool {
+        self.files.iter().all(|f| std::fs::metadata(self.place(f.1)).is_ok_and(|m| m.len() == f.2))
+    }
+
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.2).sum()
+    }
+
+    /// How far its download is (0..1), or why that stopped.
+    pub fn download(&self) -> &'static Mutex<Option<std::result::Result<f32, String>>> {
+        static STATE: [Mutex<Option<std::result::Result<f32, String>>>; 2] = [Mutex::new(None), Mutex::new(None)];
+        &STATE[(self.folder == BEST.folder) as usize]
+    }
 }
 
 pub fn sha256(data: &[u8]) -> String {
@@ -309,21 +349,18 @@ pub fn fetch(url: &str, to: &std::path::Path, stop: &AtomicBool, report: impl Fn
     }
 }
 
-/// A model download: how much of it is here (0..1), or why it stopped.
-pub static DOWNLOAD: Mutex<Option<std::result::Result<f32, String>>> = Mutex::new(None);
-
-/// Fetch the model's files (only ever because the user pressed the button). Runs until done.
-pub fn download() {
-    let set = |v| *DOWNLOAD.lock().unwrap() = v;
+/// Fetch a model's files (only ever because the user pressed the button). Runs until done.
+pub fn download(kit: &Kit) {
+    let set = |v| *kit.download().lock().unwrap() = v;
     set(Some(Ok(0.0)));
-    let total: u64 = FILES.iter().map(|f| f.1).sum();
+    let total = kit.size();
     let mut before = 0;
-    let mut one = |(file, size, hash): (&str, u64, &str)| -> std::io::Result<()> {
-        let (to, part) = (place(file), place(file).with_extension("part"));
+    let mut one = |&(source, file, size, hash): &(&str, &str, u64, &str)| -> std::io::Result<()> {
+        let (to, part) = (kit.place(file), kit.place(file).with_extension("part"));
         if !std::fs::read(&to).is_ok_and(|d| sha256(&d) == hash) {
-            std::fs::create_dir_all(dir())?;
+            std::fs::create_dir_all(kit.dir())?;
             let _ = std::fs::remove_file(&part);
-            let ok = fetch(&format!("{SOURCE}/{file}"), &part, &AtomicBool::new(false), |here| set(Some(Ok((before + here) as f32 / total as f32))))?;
+            let ok = fetch(&format!("https://huggingface.co/{source}/{file}"), &part, &AtomicBool::new(false), |here| set(Some(Ok((before + here) as f32 / total as f32))))?;
             let good = ok && sha256(&std::fs::read(&part)?) == hash;
             if !good {
                 let _ = std::fs::remove_file(&part);
@@ -334,7 +371,7 @@ pub fn download() {
         before += size;
         Ok(())
     };
-    let r = FILES.into_iter().try_for_each(&mut one);
+    let r = kit.files.iter().try_for_each(&mut one);
     set(r.err().map(|e| Err(e.to_string())));
 }
 
@@ -350,11 +387,11 @@ pub enum In<'a> {
 }
 
 impl Net {
-    fn load(name: &str, device: &LearningModelDevice, half: bool) -> Result<Self> {
+    fn load(kit: &Kit, name: &str, device: &LearningModelDevice, half: bool) -> Result<Self> {
         let damaged = || Error::new(E_FAIL, format!("{name} is damaged"));
-        let mut file = std::fs::read(dir().join(name)).map_err(|e| Error::new(E_FAIL, e.to_string()))?;
-        if name.contains("attention") {
-            crate::onnx::shorten(&mut file, FRAMES as u64).ok_or_else(damaged)?;
+        let mut file = std::fs::read(kit.dir().join(name)).map_err(|e| Error::new(E_FAIL, e.to_string()))?;
+        if name.contains("attention") && kit.frames < 7 {
+            crate::onnx::shorten(&mut file, kit.frames as u64).ok_or_else(damaged)?;
         }
         if half {
             file = crate::onnx::to_half(&file).ok_or_else(damaged)?;
@@ -364,13 +401,20 @@ impl Net {
 
     /// From an ONNX file's bytes; `half`: they are in half precision.
     pub fn new(file: &[u8], device: &LearningModelDevice, half: bool) -> Result<Self> {
+        Self::sized(file, device, half, &[])
+    }
+
+    /// The same for a network that takes any size, made for just one: much faster on a graphics card.
+    pub fn sized(file: &[u8], device: &LearningModelDevice, half: bool, sizes: &[(&str, u32)]) -> Result<Self> {
         let stream = InMemoryRandomAccessStream::new()?;
         let writer = DataWriter::CreateDataWriter(&stream)?;
         writer.WriteBytes(file)?;
         writer.StoreAsync()?.join()?;
         writer.DetachStream()?;
         let model = LearningModel::LoadFromStream(&RandomAccessStreamReference::CreateFromStream(&stream)?)?;
-        Ok(Self(LearningModelSession::CreateFromModelOnDevice(&model, device)?, half))
+        let set = LearningModelSessionOptions::new()?;
+        sizes.iter().try_for_each(|(name, n)| set.OverrideNamedDimension(&HSTRING::from(*name), *n))?;
+        Ok(Self(LearningModelSession::CreateFromModelOnDeviceWithSessionOptions(&model, device, &set)?, half))
     }
 
     pub fn run(&self, inputs: &[(&str, In)], outputs: &[&'static str]) -> Outputs {
@@ -406,8 +450,22 @@ fn tokens(v: &[f32]) -> Vec<f32> {
     out
 }
 
+/// The part of the model that looks at a picture. It can work on the next one while `Tracker::next` is busy.
+pub struct Eyes(Net);
+
+/// What `Eyes` made of a picture, on the graphics card.
+pub struct Seen(HashMap<&'static str, IInspectable>);
+// SAFETY: Windows ML's tensors are agile objects: any thread of the multithreaded apartment may use them, and every one here is.
+unsafe impl Send for Seen {}
+
+impl Eyes {
+    /// `picture`: from `picture()`.
+    pub fn see(&self, picture: &[f32]) -> Result<Seen> {
+        self.0.run(&[("pixel_values", In::Data(&[1, 3, SIDE as i64, SIDE as i64], picture))], &["feats0", "feats1", "feats2", "feats2_no_mem", "vision_pos_embed"]).map(Seen)
+    }
+}
+
 pub struct Model {
-    encoder: Net,
     decoder: Net,
     remember: Net,
     recall: Net,
@@ -416,15 +474,32 @@ pub struct Model {
     places: Option<Vec<f32>>,
     /// Position encodings by age: 7 rows of 64.
     ages: Vec<f32>,
+    frames: usize,
+}
+
+/// A model that's loaded, and what finds its fine edges.
+pub struct Loaded {
+    pub best: bool,
+    pub eyes: Eyes,
+    pub model: Model,
+    pub edges: Option<crate::matte::Edges>,
+}
+
+impl Loaded {
+    pub fn load(best: bool) -> Result<Self> {
+        let kit = Kit::of(best);
+        let (eyes, model) = Model::load(kit)?;
+        Ok(Self { best, eyes, model, edges: best.then(|| crate::matte::Edges::load(&kit.place("model.onnx"))).transpose()? })
+    }
 }
 
 /// The loaded model, kept for the next stroke. shortcut: it holds graphics memory until the app closes, drop it
 /// after a while if that gets in the way.
-pub static MODEL: Mutex<Option<Model>> = Mutex::new(None);
+pub static MODEL: Mutex<Option<Loaded>> = Mutex::new(None);
 
 impl Model {
-    pub fn load() -> Result<Self> {
-        let json = std::fs::read(dir().join("constants.json")).map_err(|e| Error::new(E_FAIL, e.to_string()))?;
+    fn load(kit: &Kit) -> Result<(Eyes, Self)> {
+        let json = std::fs::read(kit.dir().join("constants.json")).map_err(|e| Error::new(E_FAIL, e.to_string()))?;
         let json: serde_json::Value = serde_json::from_slice(&json).map_err(|e| Error::new(E_FAIL, e.to_string()))?;
         let ages: Vec<f32> = json["memory_temporal_positional_encoding"].as_array().into_iter().flatten().flat_map(|r| r.as_array().into_iter().flatten()).filter_map(|v| v.as_f64()).map(|v| v as f32).collect();
         if ages.len() != 7 * 64 {
@@ -433,11 +508,12 @@ impl Model {
         let cpu = LearningModelDevice::Create(LearningModelDeviceKind::Cpu)?;
         // Half precision is much faster on a graphics card; processors have no use for it.
         let load = |device: &LearningModelDevice, half: bool| -> Result<[Net; 4]> {
-            Ok([Net::load("vision_encoder.onnx", device, half)?, Net::load("mask_decoder.onnx", device, half)?, Net::load("memory_encoder.onnx", device, half)?, Net::load("memory_attention.onnx", device, half)?])
+            let net = |name| Net::load(kit, name, device, half);
+            Ok([net("vision_encoder.onnx")?, net("mask_decoder.onnx")?, net("memory_encoder.onnx")?, net("memory_attention.onnx")?])
         };
-        let gpu = LearningModelDevice::Create(LearningModelDeviceKind::DirectXHighPerformance).and_then(|d| load(&d, true));
+        let gpu = LearningModelDevice::Create(LearningModelDeviceKind::DirectXHighPerformance).and_then(|d| load(&d, kit.whole));
         let [encoder, decoder, remember, recall] = gpu.or_else(|_| load(&cpu, false))?;
-        Ok(Self { encoder, decoder, remember, recall, when: Net::load("pointer_tpos.onnx", &cpu, false)?, places: None, ages })
+        Ok((Eyes(encoder), Self { decoder, remember, recall, when: Net::load(kit, "pointer_tpos.onnx", &cpu, false)?, places: None, ages, frames: kit.frames }))
     }
 }
 
@@ -452,6 +528,8 @@ struct Memory {
 /// Follows one object through frames handed over in order (forwards or backwards).
 #[derive(Default)]
 pub struct Tracker {
+    /// With the Best model.
+    pub best: bool,
     /// Frames with strokes, then the latest others.
     drawn: Vec<Memory>,
     recent: VecDeque<Memory>,
@@ -469,9 +547,7 @@ impl Tracker {
     }
 
     /// The object on the next frame, as packed certainty. `points`: strokes on this frame (needed on the first).
-    /// `picture`: the frame, from `picture()`.
-    pub fn next(&mut self, m: &mut Model, picture: &[f32], points: &[([f32; 2], bool)]) -> Result<Arc<str>> {
-        let seen = m.encoder.run(&[("pixel_values", In::Data(&[1, 3, SIDE as i64, SIDE as i64], picture))], &["feats0", "feats1", "feats2", "feats2_no_mem", "vision_pos_embed"])?;
+    pub fn next(&mut self, m: &mut Model, Seen(seen): Seen, points: &[([f32; 2], bool)]) -> Result<Arc<str>> {
         if m.places.is_none() {
             m.places = Some(tokens(&read(&seen["vision_pos_embed"])?));
         }
@@ -507,12 +583,12 @@ impl Tracker {
     fn recall(&self, m: &mut Model, feats: &IInspectable) -> Result<IInspectable> {
         // The last two frames with strokes, and the latest others.
         let drawn = &self.drawn[self.drawn.len().saturating_sub(2)..];
-        let recent: Vec<&Memory> = self.recent.iter().filter(|r| self.index - r.index <= 6).take(FRAMES - drawn.len()).collect();
+        let recent: Vec<&Memory> = self.recent.iter().filter(|r| self.index - r.index <= 6).take(m.frames - drawn.len()).collect();
         let mut frames: Vec<(&Memory, usize)> = drawn.iter().map(|d| (d, 6)).chain(recent.into_iter().rev().map(|r| (r, (self.index - r.index) as usize - 1))).collect();
-        while frames.len() < FRAMES {
+        while frames.len() < m.frames {
             frames.push(*frames.last().unwrap());
         }
-        let all = FRAMES * 4096 + 64;
+        let all = m.frames * 4096 + 64;
         let (mut memory, mut places) = (Vec::with_capacity(all * 64), Vec::with_capacity(all * 64));
         for (f, age) in frames {
             memory.extend_from_slice(&f.tokens);
@@ -551,7 +627,8 @@ pub fn picture(rgba: &[u8], w: usize, h: usize) -> Vec<f32> {
         let level: Vec<f32> = (0..256).map(|v| (v as f32 / 255.0 - mean) / std).collect();
         let mut plane = vec![0.0; w * h];
         crate::comp::par_chunks(&mut plane, w.max(1), |y, row| row.iter_mut().zip(rgba[y * w * 4..].chunks_exact(4)).for_each(|(o, p)| *o = level[p[c] as usize]));
-        out.extend(resize(&plane, w, h, SIDE, SIDE));
+        // Large pictures are averaged, or fine patterns turn into noise.
+        out.extend(if w > SIDE && h > SIDE { crate::matte::shrink(|i| plane[i], w, h, SIDE, SIDE) } else { resize(&plane, w, h, SIDE, SIDE) });
     }
     out
 }
@@ -581,6 +658,7 @@ pub(crate) mod tests {
         assert!(text.len() < 1000, "{}", text.len());
         assert_eq!(unpack(&text), m.iter().map(|v| v.clamp(-7.0, 7.0)).collect::<Vec<_>>());
         assert_eq!(unpack("damaged 99999999999999o").len(), N * N);
+        assert_eq!(unpack("2o#abcdef0123456789abcdef01")[..4], [7.0, 7.0, -7.0, -7.0], "the name of its fine edges is no part of it");
         let s = SmartMask { refine: 0.0, masks: [(0, text.clone()), (100 * SEC, pack(&[-9.0; N * N]))].into(), ..Default::default() };
         let area = |s: &SmartMask, t| s.coverage(t, 512, 256, |i| (i % 2) as f32).unwrap().iter().sum::<f32>() / (512.0 * 256.0);
         assert!((area(&s, SEC) - 0.0625).abs() < 0.002, "{}", area(&s, SEC));
@@ -632,12 +710,12 @@ pub(crate) mod tests {
 
     #[test]
     fn model_follows_an_object() {
-        if !dir().join("vision_encoder.onnx").exists() {
+        if !FAST.installed() {
             return eprintln!("the model isn't installed: skipped");
         }
         crate::mf::init_thread().unwrap();
         let t = std::time::Instant::now();
-        let mut m = Model::load().unwrap_or_else(|e| panic!("{} {:?}", e.message(), e.code()));
+        let (eyes, mut m) = Model::load(&FAST).unwrap_or_else(|e| panic!("{} {:?}", e.message(), e.code()));
         println!("loaded in {:.1} s", t.elapsed().as_secs_f32());
         let (w, h) = (960, 540);
         let mut tracker = Tracker::default();
@@ -646,7 +724,7 @@ pub(crate) mod tests {
             let (px, c, r) = scene(w, h, f);
             let t = std::time::Instant::now();
             let points: Vec<_> = if f == 0 { [-0.7, 0.0, 0.7].map(|d| ([c[0] / w as f32 * 1024.0, (c[1] + d * r) / h as f32 * 1024.0], true)).into() } else { vec![] };
-            let mask = tracker.next(&mut m, &picture(&px, w, h), &points).unwrap_or_else(|e| panic!("frame {f}: {} {:?}", e.message(), e.code()));
+            let mask = eyes.see(&picture(&px, w, h)).and_then(|seen| tracker.next(&mut m, seen, &points)).unwrap_or_else(|e| panic!("frame {f}: {} {:?}", e.message(), e.code()));
             let took = t.elapsed().as_millis();
             let s = SmartMask { masks: [(0, mask.clone())].into(), refine: 0.0, ..Default::default() };
             let k = s.coverage(0, w, h, |_| 0.0).unwrap();
@@ -671,9 +749,11 @@ pub(crate) mod tests {
     #[test]
     #[ignore]
     fn download_fills_in_missing_files() {
-        assert!(std::env::var_os("RUSTCUT_MODEL").is_some() && !installed());
-        download();
-        assert_eq!(*DOWNLOAD.lock().unwrap(), None);
-        assert!(installed() && FILES.iter().all(|f| sha256(&std::fs::read(place(f.0)).unwrap()) == f.2));
+        assert!(std::env::var_os("RUSTCUT_MODEL").is_some());
+        for kit in [&FAST, &BEST] {
+            download(kit);
+            assert_eq!(*kit.download().lock().unwrap(), None);
+            assert!(kit.installed() && kit.files.iter().all(|f| sha256(&std::fs::read(kit.place(f.1)).unwrap()) == f.3));
+        }
     }
 }

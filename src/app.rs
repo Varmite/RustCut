@@ -1,8 +1,10 @@
 //! Application state and the frame loop. Each page lives in its own file under `app/`.
 
+mod ai;
 mod clean;
 mod color;
 mod compose;
+mod connect;
 mod cutting;
 mod deliver;
 mod downloads;
@@ -98,6 +100,8 @@ enum Msg {
     Scenes(usize, Result<cutting::Found, String>),
     /// Something finished: for the status line.
     Note(String),
+    /// An AI app wants something done.
+    Ai(crate::mcp::Call),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -365,6 +369,10 @@ pub struct App {
     drag: Option<edit::Drag>,
     /// The source viewer (not the timeline viewer) has the keyboard on the Edit page.
     source_focus: bool,
+    /// Settings ▸ AI: what AI apps reach while it's on, what they asked for, and the page that connects them.
+    ai_server: Option<crate::mcp::Server>,
+    ai_calls: VecDeque<crate::mcp::Call>,
+    connect: connect::Connect,
     /// Source viewer in and out (out is exclusive).
     source_marks: (Option<i64>, Option<i64>),
     pps: f64,
@@ -484,7 +492,7 @@ pub struct App {
     smart_show: bool,
     smart_stroke: Vec<[f32; 2]>,
     smart_go: Option<smart::Go>,
-    smart_tex: Option<(Arc<str>, egui::TextureHandle)>,
+    smart_tex: Option<((Arc<str>, bool), egui::TextureHandle)>,
 
     // color page
     desk: grading::Desk,
@@ -656,6 +664,9 @@ impl App {
             tool: Tool::Select,
             drag: None,
             source_focus: false,
+            ai_server: None,
+            ai_calls: VecDeque::new(),
+            connect: Default::default(),
             source_marks: (None, None),
             pps: 40.0,
             scroll: 0.0,
@@ -1989,6 +2000,7 @@ impl App {
                 }
                 Msg::Relinked(found) => self.apply_relink(found),
                 Msg::Note(s) => self.status = s,
+                Msg::Ai(c) => self.ai_calls.push_back(c),
                 Msg::Scenes(tl, found) => self.on_scenes(tl, found),
                 Msg::Skimmed(path, f) => self.skimmed(path, f, ctx),
                 Msg::Loudness { tl, found, how } if tl == self.current_tl => self.normalize_to(found, how),
@@ -1999,6 +2011,7 @@ impl App {
             }
         }
         self.drain_imports();
+        self.ai_step(ctx);
     }
 
     /// The monitor the transport keys drive on this page.
@@ -2713,7 +2726,9 @@ impl App {
     fn dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.dialog.take() else { return };
         let mut done = false;
-        let modal = egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
+        let margin = if matches!(dialog, Dialog::Welcome) { 30.0 } else { 16.0 };
+        let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(egui::Frame::new().inner_margin(margin)).show(ctx, |ui| {
+            let back = ui.painter().add(egui::Shape::Noop); // the window itself, once its size is known
             ui.set_width(340.0);
             let enter = ui.input(|i| i.key_pressed(Key::Enter));
             let buttons = |ui: &mut egui::Ui, ok: &str| -> (bool, bool) {
@@ -2729,12 +2744,20 @@ impl App {
             };
             match &mut dialog {
                 Dialog::Welcome => {
-                    ui.set_width(460.0);
-                    ui.heading("Welcome to RustCut");
-                    ui.label("FFmpeg installs by itself. The other two are up to you, now or later in Settings ▸ Downloads. You can start working right away.");
-                    self.downloads_ui(ui);
+                    ui.set_width(600.0);
+                    ui.vertical_centered(|ui| {
+                        let logo = ui.allocate_exact_size(vec2(60.0, 40.0), egui::Sense::hover()).0;
+                        manager::logo(ui.painter(), logo.center(), 17.0);
+                        ui.label(RichText::new("Welcome to RustCut").size(30.0).color(Color32::from_gray(245)));
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("FFmpeg installs by itself. The other two are up to you, now or later in the settings.").size(13.5).weak());
+                    });
                     ui.add_space(12.0);
-                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| done |= ui.button("Start Editing").clicked());
+                    // All of it in sight, or scrolled in a small window.
+                    let room = (ctx.content_rect().height() - 270.0).max(100.0);
+                    egui::ScrollArea::vertical().max_height(room).show(ui, |ui| self.downloads_ui(ui));
+                    ui.add_space(22.0);
+                    ui.vertical_centered(|ui| done |= widgets::round_button(ui, "Start Editing", true).clicked());
                 }
                 Dialog::Update => {
                     ui.set_width(460.0);
@@ -2937,6 +2960,9 @@ impl App {
                     done |= cancel;
                 }
             }
+            let (rect, r) = (ui.min_rect().expand(margin), 8.0 + margin);
+            let shadow = ui.visuals().popup_shadow.as_shape(rect, r).into();
+            ui.painter().set(back, egui::Shape::Vec(vec![shadow, widgets::squircle(rect, r, widgets::PANEL, egui::Stroke::new(1.0, Color32::from_gray(62)))]));
         });
         if done {
             // The page underneath, drawn next, would take the same Enter: the project manager opens a project with it.
@@ -2948,6 +2974,14 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Also runs while the window is minimized, when `ui` doesn't: an AI app may be working in it.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_messages(ctx);
+        if self.prefs.live_save {
+            self.live_save(ctx);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_messages(&ctx);
@@ -3158,6 +3192,20 @@ fn all_exts() -> Vec<&'static str> {
 
 /// Peaks per second in `App::waves`.
 pub const WAVE_RATE: i64 = 100;
+
+/// Read a file's waveform on a thread, unless that was done: it's empty until it's there.
+fn read_wave(waves: &mut HashMap<PathBuf, Arc<Vec<u8>>>, tx: &Sender<Msg>, path: &Path, ctx: &egui::Context) {
+    if waves.contains_key(path) {
+        return;
+    }
+    waves.insert(path.into(), Default::default());
+    let (path, tx, ctx) = (path.to_path_buf(), tx.clone(), ctx.clone());
+    std::thread::spawn(move || {
+        let w = peaks(&path);
+        let _ = tx.send(Msg::Wave(path, w));
+        ctx.request_repaint();
+    });
+}
 
 /// The loudest sample of each 1/WAVE_RATE s of a file's sound, scaled to 0..255.
 pub fn peaks(path: &std::path::Path) -> Vec<u8> {
@@ -5522,19 +5570,30 @@ mod tests {
     /// it, undo, save; then the same mask as a Compose node.
     #[test]
     fn smart_mask_works_end_to_end() {
+        smart_mask_works(false);
+    }
+
+    #[test]
+    fn best_smart_mask_works_end_to_end() {
+        smart_mask_works(true);
+    }
+
+    fn smart_mask_works(best: bool) {
         use crate::comp::Op;
         use crate::smart::{self, tests::scene};
         use crate::timeline::{ClipRef, Kind, SEC};
-        if !smart::installed() {
+        if !smart::Kit::of(best).installed() {
             return eprintln!("the model isn't installed: skipped");
         }
         let dir = std::env::temp_dir().join("rustcut-test");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("smart.mp4");
+        let name = if best { "smart-best" } else { "smart" };
+        let path = dir.join(name).with_extension("mp4");
         let (w, h) = (640, 360);
         let made = path.clone();
         std::thread::spawn(move || smart::tests::clip(&made, w, h, 12)).join().unwrap();
-        let mut r = Rig::new(&dir.join("smart-library"));
+        let mut r = Rig::new(&dir.join(format!("{name}-library")));
+        r.app.prefs.smart_best = best;
         fn wait(r: &mut Rig, what: &str, done: fn(&super::App) -> bool) {
             let t0 = std::time::Instant::now();
             while !done(&r.app) {
@@ -5578,9 +5637,10 @@ mod tests {
         }
         r.step(vec![]);
         if let [_, first, .., last] = &seen[..] {
-            println!("tracking: {:.0} ms a frame", (last.1 - first.1).as_secs_f64() * 1e3 / (last.0 - first.0) as f64);
+            println!("tracking, {name}: {:.0} ms a frame", (last.1 - first.1).as_secs_f64() * 1e3 / (last.0 - first.0) as f64);
         }
         assert_eq!((mask(&r).masks.len(), r.app.undo.len()), (12, undo + 2), "{}", r.app.status);
+        assert!(mask(&r).masks.values().all(|m| crate::matte::of(m).is_some() == best), "fine edges on every frame, or on none");
         let hit = |k: &[f32], f: usize| {
             let (_, c, rad) = scene(w, h, f);
             smart::tests::overlap(k, w, c, rad)
@@ -5614,7 +5674,7 @@ mod tests {
         g.gain[3] = -0.9;
         r.app.set_grade(clip, g);
         r.step(vec![]);
-        let (program, out) = (r.app.timeline_program(), dir.join("smart-out.mp4"));
+        let (program, out) = (r.app.timeline_program(), dir.join(format!("{name}-out.mp4")));
         let check = |program: crate::player::Program, out: std::path::PathBuf, dark_ball: bool| {
             std::thread::spawn(move || {
                 let set = crate::export::Settings { sound: crate::export::Sound::None, ..Default::default() };

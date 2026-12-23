@@ -7,7 +7,7 @@ use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, RichText, Stroke as Li
 use super::App;
 use super::compose::Target;
 use super::widgets::dial;
-use crate::smart::{self, N, SmartMask, Stroke};
+use crate::smart::{self, Kit, N, SmartMask, Stroke};
 use crate::timeline::{ClipRef, SEC};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -29,8 +29,16 @@ pub fn edge_ui(ui: &mut egui::Ui, m: &mut SmartMask) {
 impl App {
     /// Strokes, tracking and Invert. Returns what to run.
     pub(super) fn smart_ui(&mut self, ui: &mut egui::Ui, m: &mut SmartMask, r: ClipRef) -> Option<Go> {
-        if !smart::installed() {
-            self.model_ui(ui);
+        ui.add_enabled_ui(self.track_job.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Model");
+                ui.selectable_value(&mut self.prefs.smart_best, false, "Fast").on_hover_text("Follows a thing quickly. Its edges come from a small mask and the picture's brightness");
+                ui.selectable_value(&mut self.prefs.smart_best, true, "Best").on_hover_text("A bigger model that loses things less often, and a second one that finds hair, fur and soft edges in the full picture, up to 4K. Slower; made for graphics cards");
+            });
+        });
+        let best = self.prefs.smart_best;
+        if !Kit::of(best).installed() {
+            self.model_ui(ui, best, false);
             return None;
         }
         let mut go = None;
@@ -73,21 +81,32 @@ impl App {
         go
     }
 
-    /// Offer the model when it isn't here yet.
-    pub(super) fn model_ui(&mut self, ui: &mut egui::Ui) {
-        let now = smart::DOWNLOAD.lock().unwrap().clone();
-        ui.add(egui::Label::new("Smart Mask needs its model once: about 190 MB (SAM 2.1 Tiny by Meta, Apache 2.0, converted by square-zero-labs) from huggingface.co. It then works offline; your video never leaves this PC.").wrap());
+    /// Getting a model. `brief`: the details are in the button's hint.
+    pub(super) fn model_ui(&mut self, ui: &mut egui::Ui, best: bool, brief: bool) {
+        let kit = Kit::of(best);
+        let now = kit.download().lock().unwrap().clone();
+        let (name, made) = if best {
+            ("Best", "SAM 2.1 Large by Meta, converted by Diffusion Studio, and ViTMatte by HUST, converted by Xenova; both Apache 2.0")
+        } else {
+            ("Fast", "SAM 2.1 Tiny by Meta, Apache 2.0, converted by square-zero-labs")
+        };
+        let mb = kit.size() as f32 / 1e6;
+        let about = format!("Smart Mask needs this model once: about {mb:.0} MB ({made}) from huggingface.co. It then works offline; your video never leaves this PC.");
+        if !brief {
+            ui.add(egui::Label::new(&about).wrap());
+        }
         if let Some(Ok(p)) = now {
-            ui.add(egui::ProgressBar::new(p).show_percentage());
+            ui.add(egui::ProgressBar::new(p).text(format!("{name}  {:.0} of {mb:.0} MB", p * mb)));
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
             return;
         }
         if let Some(Err(e)) = now {
             ui.colored_label(Color32::from_rgb(230, 110, 90), format!("Didn't work: {e}"));
         }
-        if ui.button("Download the Model").clicked() {
-            *smart::DOWNLOAD.lock().unwrap() = Some(Ok(0.0));
-            std::thread::spawn(smart::download);
+        if super::widgets::round_button(ui, &format!("Download {name} ({mb:.0} MB)"), false).on_hover_text(about).clicked() {
+            *kit.download().lock().unwrap() = Some(Ok(0.0));
+            std::thread::spawn(|| smart::download(kit));
+            self.prefs.smart_best = best;
         }
     }
 
@@ -100,9 +119,14 @@ impl App {
             // The frame on screen is the last one that has begun, not the nearest.
             && let Some(mask) = m.masks.range(..=t).next_back().map(|k| k.1).or(m.at(t))
         {
-            if self.smart_tex.as_ref().is_none_or(|s| s.0 != *mask) {
-                let px = smart::unpack(mask).into_iter().map(|v| if (v > 0.0) != m.invert { Color32::from_rgba_unmultiplied(255, 70, 40, 110) } else { Color32::TRANSPARENT }).collect();
-                self.smart_tex = Some((mask.clone(), ui.ctx().load_texture("smart-mask", ColorImage::new([N, N], px), egui::TextureOptions::LINEAR)));
+            let key = (mask.clone(), m.invert);
+            if self.smart_tex.as_ref().is_none_or(|s| s.0 != key) {
+                let (size, k) = match crate::matte::of(mask) {
+                    Some(f) => f.small(1280),
+                    None => ([N, N], smart::unpack(mask).into_iter().map(|v| (v > 0.0) as u8 as f32).collect()),
+                };
+                let px = k.into_iter().map(|k| Color32::from_rgba_unmultiplied(255, 70, 40, (110.0 * if m.invert { 1.0 - k } else { k }) as u8)).collect();
+                self.smart_tex = Some((key, ui.ctx().load_texture("smart-mask", ColorImage::new(size, px), egui::TextureOptions::LINEAR)));
             }
             let tex = &self.smart_tex.as_ref().unwrap().1;
             painter.image(tex.id(), img, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
@@ -118,7 +142,7 @@ impl App {
         for s in m.strokes.iter().filter(|s| s.t <= t + SEC / 1000 && t - s.t < frame) {
             draw(&s.points, s.add);
         }
-        if self.track_job.is_some() || !smart::installed() {
+        if self.track_job.is_some() || !Kit::of(self.prefs.smart_best).installed() {
             self.smart_stroke.clear();
             return false;
         }
