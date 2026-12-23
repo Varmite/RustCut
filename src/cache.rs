@@ -188,8 +188,8 @@ impl Cache {
 pub fn key(s: &Seg) -> Option<u64> {
     let Some(stack) = &s.stack else { return s.path.as_ref().map(|p| source_key(p, &(s.comp.clone(), s.view, s.grade.clone()))) };
     let mut h = DefaultHasher::new();
-    let layer = |l: &Layer, h: &mut DefaultHasher| (key(&l.seg), l.seg.src_in, l.adjust, l.blend, l.seg.rate.speed.to_bits(), l.seg.rate.from, l.seg.rate.blend).hash(h);
-    (stack.size, stack.fps.0, stack.fps.1).hash(&mut h);
+    let layer = |l: &Layer, h: &mut DefaultHasher| (key(&l.seg), l.seg.src_in, l.adjust, l.blend, serde_json::to_string(&l.seg.rate).unwrap_or_default()).hash(h);
+    (stack.size, stack.fps.0, stack.fps.1, stack.phase).hash(&mut h);
     for l in &stack.layers {
         layer(l, &mut h);
         if let Some((from, fx, a, b)) = l.from.as_deref() {
@@ -287,12 +287,12 @@ fn run(shared: &(Mutex<Vec<Seg>>, Condvar), active: &AtomicBool, generation: &At
         let mut finished = true;
         'segs: for seg in &work {
             let Some(k) = key(seg) else { continue };
-            if CACHE.ranges(k, seg.src_in, seg.src_out).first().is_some_and(|r| r.0 <= seg.src_in && r.1 >= seg.src_out) {
+            if CACHE.ranges(k, seg.src_in, seg.src_out).first().is_some_and(|r| r.0 <= seg.src_in && r.1 >= seg.src_out - 1) {
                 continue;
             }
             if let Some(stack) = &seg.stack {
                 let mut t = seg.src_in.max(0);
-                while t < seg.src_out {
+                while t < seg.src_out - 1 { // a frame may start a tick early, the one after the last too
                     if stop() {
                         finished = false;
                         break 'segs;

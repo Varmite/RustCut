@@ -4,12 +4,13 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 
 use eframe::egui;
 
 use crate::cache::{self, CACHE};
-use crate::comp::{self, Blend, Comp, Img};
+use crate::comp::{self, Blend, Comp, Img, Need, Pic, Source};
 use crate::fx::{self, Fx};
 use crate::grade::Grade;
 use crate::decode::{Decoder, Sample, VIDEO, VideoOut, is_generator};
@@ -63,6 +64,8 @@ pub struct Stack {
     /// The timeline's picture size and frame rate.
     pub size: (u32, u32),
     pub fps: Fps,
+    /// How far into a frame of the timeline it starts.
+    pub phase: i64,
     /// Bottom to top.
     pub layers: Vec<Layer>,
 }
@@ -78,43 +81,55 @@ pub struct Layer {
     pub from: Option<Box<(Layer, Fx, i64, i64)>>,
 }
 
+/// A frame as it was decoded.
+#[derive(Clone)]
+pub struct Shot {
+    pub frame: Arc<Frame>,
+    /// When it starts in its file.
+    pub start: i64,
+    /// The frame after it, when that starts, and how far (0..1) the moment asked for is on the way there.
+    pub next: Option<(Arc<Frame>, i64, f32)>,
+}
+
+impl Shot {
+    fn shrink(&self, n: usize) -> Shot {
+        Shot { frame: shrink(&self.frame, n).into(), start: self.start, next: self.next.as_ref().map(|(f, b, k)| (shrink(f, n).into(), *b, *k)) }
+    }
+}
+
 impl Stack {
     /// The finished picture at stack time `t`, `w`×`h`, clear where nothing covers it.
     pub fn render(&self, reels: &mut Reels, t: i64, w: usize, h: usize) -> Result<Img, String> {
         Ok(self.compose(&self.fetch(reels, t)?, t, w, h))
     }
 
-    /// The files its pictures come from, in the order `Layer::picture` takes them: the layer's own, then the other
-    /// ones its composition shows, with how much later in the file those are.
-    fn sources(&self) -> impl Iterator<Item = (&Layer, &PathBuf, i64)> {
+    /// The pictures it needs at `t`, in the order `Layer::picture` takes them.
+    fn needs(&self, t: i64) -> impl Iterator<Item = (&Layer, Need<'_>)> {
         let layers = self.layers.iter().flat_map(|l| std::iter::once(l).chain(l.from.as_deref().map(|f| &f.0)));
-        layers.filter(|l| l.seg.path.is_some()).flat_map(|l| {
-            let own = l.seg.path.iter().filter(|p| !l.adjust && !is_generator(p)).map(|p| (p, 0));
-            own.chain(l.seg.comp.iter().flat_map(|c| c.clips()).map(|(_, p, shift)| (p, shift))).map(move |(p, shift)| (l, p, shift))
-        })
+        layers.flat_map(move |l| l.needs(t).into_iter().map(move |n| (l, n)))
     }
 
-    /// The source frames `compose` needs for `t`, with their source times.
-    pub fn fetch(&self, reels: &mut Reels, t: i64) -> Result<Vec<(Frame, i64)>, String> {
+    /// The source frames `compose` needs for `t`.
+    pub fn fetch(&self, reels: &mut Reels, t: i64) -> Result<Vec<Shot>, String> {
         reels.rest();
-        let mut out = Vec::new();
-        for (l, path, shift) in self.sources() {
+        self.needs(t).map(|(l, need)| {
+            let Some(path) = need.path.or(l.seg.path.as_ref()) else { return Err("Nothing to decode".into()) };
             // Playheads are rounded to ticks: look a hair later, so a frame's own start always finds that frame.
-            let (rate, at) = (l.seg.rate, l.seg.rate.file(l.seg.src_in + t) + shift + if l.seg.rate.speed < 0.0 { 0 } else { SEC / 1000 });
+            let (rate, at) = (&l.seg.rate, need.at + need.shift + if l.seg.rate.speed < 0.0 { 0 } else { SEC / 1000 });
             let shown = match rate.speed {
-                s if s < 0.0 => reels.present_back(path, at.max(0)),
-                _ if rate.is_slow() => reels.present_slow(path, at.max(0), rate.blend),
-                _ => reels.present(path, at.max(0)),
+                s if need.pair => reels.present_pair(path, need.at + need.shift, s < 0.0),
+                s if s < 0.0 => reels.present_back(path, at.max(0)).map(|(f, a, _)| (f, a, None)),
+                _ if rate.is_slow() => reels.present_slow(path, at.max(0), rate.blend && rate.at(l.seg.src_in + t) < 1.0).map(|(f, a, _)| (f, a, None)),
+                _ => reels.present(path, at.max(0)).map(|(f, a, _)| (f.map(Arc::new), a, None)),
             };
-            let (f, start, _) = shown.map_err(|e| format!("{}: {e}", path.display()))?;
+            let (f, start, next) = shown.map_err(|e| format!("{}: {e}", path.display()))?;
             // Before a source's first frame and past its last one, those frames hold.
-            out.push((f.unwrap_or_else(black), start));
-        }
-        Ok(out)
+            Ok(Shot { frame: f.unwrap_or_else(|| black().into()), start, next })
+        }).collect()
     }
 
     /// Put `fetch`'s frames together. Needs no decoder, so it can run on any thread.
-    pub fn compose(&self, frames: &[(Frame, i64)], t: i64, w: usize, h: usize) -> Img {
+    pub fn compose(&self, frames: &[Shot], t: i64, w: usize, h: usize) -> Img {
         let (mut frames, mut out) = (frames.iter(), Img::new(w, h));
         for l in &self.layers {
             let mut top = l.picture(&mut frames, t, &out);
@@ -122,15 +137,21 @@ impl Stack {
                 let old = from.picture(&mut frames, t, &out);
                 top = fx::transition(fx, &old, &top, (t - a) as f32 / (b - a).max(1) as f32, fx.shutter as f32 / (b - a).max(1) as f32, t);
             }
-            out = if l.blend == Blend::Normal && top.px.iter().all(|p| p[3] >= 1.0) { top } else { comp::merge(out, &top, l.blend, 1.0, None) };
+            out = if l.blend == Blend::Normal && top.solid() { top } else { comp::merge(out, &top, l.blend, 1.0, None) };
         }
         out
     }
 
     /// The stretch of stack time one timeline frame at `t` covers.
+    /// Stack time counts from where the stack starts, and both that and `t` are rounded: a frame may start a tick early.
     fn frame(&self, t: i64) -> (i64, i64) {
-        let n = self.fps.frame_of(t);
-        (self.fps.time_of(n), self.fps.time_of(n + 1))
+        let n = self.fps.frame_of(t + self.phase + 1);
+        (self.fps.time_of(n) - self.phase - 1, self.fps.time_of(n + 1) - self.phase - 1)
+    }
+
+    /// The moment the timeline frame at `t` is rendered at, wherever in it `t` is.
+    fn moment(&self, t: i64) -> i64 {
+        (self.fps.snap(t + self.phase + 1) - self.phase).max(0)
     }
 
     /// The size viewers show it at.
@@ -143,30 +164,64 @@ impl Stack {
     /// One finished viewer frame at `t`.
     pub fn show(&self, reels: &mut Reels, t: i64) -> Result<(Frame, i64, i64), String> {
         let ((w, h), (a, b)) = (self.preview(), self.frame(t));
-        let img = self.render(reels, t, w, h)?;
+        let img = self.render(reels, self.moment(t), w, h)?;
         Ok((Frame { width: w, height: h, rgba: img.to_rgba(), on_gpu: false }, a, b))
     }
 }
 
 impl Layer {
-    fn picture<'a>(&self, frames: &mut impl Iterator<Item = &'a (Frame, i64)>, t: i64, below: &Img) -> Img {
+    /// Its own picture is that of a file, not a title's or what's under it.
+    fn filmed(&self) -> bool {
+        !self.adjust && self.seg.path.as_ref().is_some_and(|p| !is_generator(p))
+    }
+
+    /// The composition's time at stack time `t`, however far that is into a frame.
+    fn now(&self, t: i64) -> i64 {
+        if self.filmed() { self.seg.rate.file(self.seg.src_in + t) } else { self.seg.src_in + t }
+    }
+
+    fn comp(&self) -> Option<&Comp> {
+        self.seg.comp.as_deref().filter(|c| !c.is_passthrough(self.seg.view))
+    }
+
+    fn needs(&self, t: i64) -> Vec<Need<'_>> {
+        if self.seg.path.is_none() {
+            return Vec::new();
+        }
+        let now = self.now(t);
+        let mut all = self.comp().map_or_else(|| vec![Need { node: None, path: None, at: now, shift: 0, pair: false }], |c| c.needs(self.seg.view, now));
+        all.retain(|n| n.node.is_some() || self.filmed());
+        all
+    }
+
+    fn picture<'a>(&self, shots: &mut impl Iterator<Item = &'a Shot>, t: i64, below: &Img) -> Img {
         let (w, h) = (below.w, below.h);
-        let Some(path) = &self.seg.path else { return Img::new(w, h) };
-        let t = self.seg.src_in + t;
-        let (img, at) = if self.adjust {
-            (below.clone(), t)
-        } else if is_generator(path) {
-            (Img::new(w, h), t)
-        } else {
-            // No frame: `fetch` found none, which it reports itself.
-            // shortcut: slowed-down keyframes step at the file's frame rate; use `rate.look(t)` if that's seen (tracks go by whole frames).
-            let at = |start: i64| if self.seg.rate.speed == 0.0 { t } else { start };
-            frames.next().map_or_else(|| (Img::new(w, h), t), |(f, start)| (Img::from_rgba(&f.rgba, f.width, f.height), at(*start)))
+        if self.seg.path.is_none() {
+            return Img::new(w, h);
+        }
+        let (now, needs) = (self.now(t), self.needs(t));
+        let shots: Vec<(Need, &Shot)> = needs.into_iter().zip(shots).collect();
+        let own = shots.iter().find(|s| s.0.node.is_none()).map(|s| s.1);
+        let stretched = self.comp().is_some_and(|c| c.stretches(self.seg.view));
+        // shortcut: slowed-down keyframes step at the file's frame rate; use `rate.look(t)` if that's seen (tracks go by whole frames).
+        let at = match own {
+            _ if self.seg.rate.speed == 0.0 => self.seg.src_in + t,
+            Some(s) if !stretched => s.start,
+            _ => now,
         };
-        let clips = self.seg.comp.iter().flat_map(|c| c.clips()).zip(frames).map(|((id, ..), (f, _))| (id, Img::from_rgba(&f.rgba, f.width, f.height))).collect();
-        let img = match &self.seg.comp {
-            Some(c) if !c.is_passthrough(self.seg.view) => c.render_with(img, clips, at, self.seg.view),
-            _ => img,
+        let size = own.map_or((w, h), |s| (s.frame.width, s.frame.height));
+        let mut pics: Vec<Pic> = Vec::new();
+        if !self.filmed() {
+            pics.push(Pic { node: None, at: now, pair: false, img: Source::Made(Rc::new(if self.adjust { below.clone() } else { Img::new(w, h) })), start: now, next: None });
+        }
+        pics.extend(shots.iter().map(|(n, s)| Pic { node: n.node, at: n.at, pair: n.pair, img: Source::Raw(&s.frame), start: s.start - n.shift, next: s.next.as_ref().map(|(f, b, k)| (Source::Raw(f), b - n.shift, *k)) }));
+        let img = match self.comp() {
+            Some(c) => c.render_with(size, pics, now, at, self.seg.view),
+            _ => match pics.pop().map(|p| p.img) {
+                Some(Source::Raw(f)) => Img::from_rgba(&f.rgba, f.width, f.height),
+                Some(Source::Made(i)) => Rc::unwrap_or_clone(i),
+                None => Img::new(w, h),
+            },
         };
         let img = match &self.seg.grade {
             Some(g) if !g.is_identity() => img.graded(g, at),
@@ -178,14 +233,20 @@ impl Layer {
 
 /// The program's picture at `t` at full size, `size`: what a render would show there. For a thread of its own.
 pub fn still(p: &Program, t: i64, size: (u32, u32), fps: Fps) -> Result<Frame, String> {
+    let img = still_img(p, t, size, fps)?;
+    Ok(Frame { width: img.w, height: img.h, rgba: img.to_rgba(), on_gpu: false })
+}
+
+/// `still`, with what's transparent in it.
+pub fn still_img(p: &Program, t: i64, size: (u32, u32), fps: Fps) -> Result<Img, String> {
     crate::mf::init_thread().map_err(|e| e.message())?;
     let st = State { segs: p.video.clone(), t, ..State::default() };
     let (seg, at) = want(&st).ok_or("There's no picture here")?;
-    let own = || Arc::new(Stack { size, fps, layers: vec![Layer { seg: seg.clone(), ..Layer::default() }] });
+    let start = st.t.min((total(&st.segs) - 2).max(0)) - (at - seg.src_in);
+    let own = || Arc::new(Stack { size, fps, phase: start - fps.snap(start), layers: vec![Layer { seg: seg.clone(), ..Layer::default() }] });
     let stack = seg.stack.clone().unwrap_or_else(own);
     let (w, h) = (size.0 as usize, size.1 as usize);
-    let img = stack.render(&mut Reels::new(Gpu::new().ok(), size.0.max(8192)), at - seg.src_in, w, h)?;
-    Ok(Frame { width: w, height: h, rgba: img.to_rgba(), on_gpu: false })
+    stack.render(&mut Reels::new(Gpu::new().ok(), size.0.max(8192)), stack.moment(at - seg.src_in), w, h)
 }
 
 /// Viewers decode at most this wide (the render cache holds frames at this size too).
@@ -279,7 +340,7 @@ impl Player {
 /// The segment under the timeline time, and the time in its source.
 fn want(st: &State) -> Option<(&Seg, i64)> {
     let mut start = 0;
-    let t = st.t.clamp(0, (total(&st.segs) - 1).max(0)); // at the very end, keep showing the last frame
+    let t = st.t.clamp(0, (total(&st.segs) - 2).max(0)); // at the very end, keep showing the last frame (see `Stack::frame`)
     for s in &st.segs {
         let len = s.src_out - s.src_in;
         if t < start + len {
@@ -303,7 +364,7 @@ pub struct Open {
     /// The file's last frame and its time, kept once reached: it holds for as long as it's asked for.
     held: Option<(Frame, i64)>,
     /// The last stretch decoded for `present_back`: frames with their start and end.
-    back: Vec<(Frame, i64, i64)>,
+    back: Vec<(Arc<Frame>, i64, i64)>,
 }
 
 /// Every open picture decoder. A file has more than one when several layers show different parts of it at once.
@@ -331,7 +392,7 @@ impl Reels {
 
     /// `present` for a clip playing backwards. Files only decode forwards, so it decodes a stretch and hands that out
     /// from its end.
-    pub fn present_back(&mut self, path: &Path, t: i64) -> windows::core::Result<(Option<Frame>, i64, i64)> {
+    pub fn present_back(&mut self, path: &Path, t: i64) -> windows::core::Result<(Option<Arc<Frame>>, i64, i64)> {
         let has = |o: &Open| o.back.iter().find(|f| f.1 <= t && t < f.2).map(|(f, a, b)| (Some(f.clone()), *a, *b));
         if let Some(f) = self.open.get(path).and_then(|l| l.iter().find_map(has)) {
             return Ok(f);
@@ -343,7 +404,7 @@ impl Reels {
             let mut at = (t - if big { SEC / 4 } else { SEC / 2 }).max(0);
             loop {
                 let (f, a, b) = present(o, at)?;
-                let Some(f) = f else { return Ok((None, a, b)) };
+                let Some(f) = f.map(Arc::new) else { return Ok((None, a, b)) };
                 if t < b {
                     o.back.push((f.clone(), a, b));
                     return Ok((Some(f), a, b));
@@ -356,12 +417,12 @@ impl Reels {
 
     /// `present` for slow motion: a frame asked for again is kept instead of decoded again. `blend`: mixed with the next
     /// one, by how far `t` is between the two.
-    pub fn present_slow(&mut self, path: &Path, t: i64, blend: bool) -> windows::core::Result<(Option<Frame>, i64, i64)> {
+    pub fn present_slow(&mut self, path: &Path, t: i64, blend: bool) -> windows::core::Result<(Option<Arc<Frame>>, i64, i64)> {
         self.with(path, t, |o| {
             let old = std::mem::take(&mut o.back);
             let get = |o: &mut Open, t: i64| match old.iter().find(|f| f.1 <= t && t < f.2) {
                 Some((f, a, b)) => Ok((Some(f.clone()), *a, *b)),
-                None => present(o, t),
+                None => present(o, t).map(|(f, a, b)| (f.map(Arc::new), a, b)),
             };
             let (f, a, b) = get(o, t)?;
             let Some(f) = f else { return Ok((None, a, b)) };
@@ -371,19 +432,58 @@ impl Reels {
             }
             let (Some(next), a2, b2) = get(o, b)? else { return Ok((Some(f), a, b)) };
             let k = ((t - a) as f32 / (b - a).max(1) as f32 * 256.0) as u32;
-            let mut mix = f;
+            let mut mix = Frame::clone(&f);
             comp::par_chunks(&mut mix.rgba, next.width * 4, |y, row| {
                 let at = y * next.width * 4;
                 row.iter_mut().zip(&next.rgba[at..]).for_each(|(p, q)| *p = ((*p as u32 * (256 - k) + *q as u32 * k + 128) >> 8) as u8);
             });
             o.back.push((next, a2, b2));
-            Ok((Some(mix), a, b))
+            Ok((Some(mix.into()), a, b))
+        })
+    }
+
+    /// The frames before and after `t`, for a picture between the two: the first one's start, and the second with its start and
+    /// how far it is to there. Only the nearer one if that's all but there. Those frames are kept, so slow motion decodes
+    /// nothing twice. `back`: it plays backwards.
+    pub fn present_pair(&mut self, path: &Path, t: i64, back: bool) -> windows::core::Result<(Option<Arc<Frame>>, i64, Option<(Arc<Frame>, i64, f32)>)> {
+        let near = (t + SEC / 1000).max(0);
+        self.with(path, near, |o| {
+            let find = |l: &[(Arc<Frame>, i64, i64)], t: i64| l.iter().position(|f| f.1 <= t && t < f.2);
+            let mut old = std::mem::take(&mut o.back);
+            // Files only decode forwards: for backwards a stretch that ends here, as in `present_back`.
+            if back && find(&old, near).is_none_or(|i| old[i].2 != i64::MAX && find(&old, old[i].2).is_none()) {
+                let big = o.dec.width as usize * o.dec.height as usize > 1920 * 1200;
+                old.clear(); // its memory first
+                old = near_stretch(o, near, if big { SEC / 4 } else { SEC / 2 })?;
+            }
+            let get = |o: &mut Open, t: i64| match find(&old, t) {
+                Some(i) => Ok((Some(old[i].0.clone()), old[i].1, old[i].2)),
+                None => present(o, t).map(|(f, a, b)| (f.map(Arc::new), a, b)),
+            };
+            let (first, a, b) = get(o, near)?;
+            let Some(first) = first else { return Ok((None, a, None)) };
+            let k = if b == i64::MAX { 0.0 } else { (t - a) as f32 / (b - a).max(1) as f32 };
+            if k < 0.02 {
+                o.back = if back { old } else { vec![(first.clone(), a, b)] };
+                return Ok((Some(first), a, None));
+            }
+            let (next, start, end) = get(o, b)?;
+            if back {
+                o.back = old;
+            } else {
+                o.back.push((first.clone(), a, b));
+                o.back.extend(next.clone().map(|f| (f, start, end)));
+            }
+            Ok(match next {
+                Some(f) if k > 0.98 => (Some(f), start, None),
+                next => (Some(first), a, next.map(|f| (f, b, k))),
+            })
         })
     }
 
     fn with<T>(&mut self, path: &Path, t: i64, f: impl FnOnce(&mut Open) -> windows::core::Result<T>) -> windows::core::Result<T> {
         let list = self.open.entry(path.to_path_buf()).or_default();
-        let near = |o: &Open| o.last.filter(|l| t >= *l && t <= l + 2 * SEC).map_or(i64::MAX, |l| t - l);
+        let near = |o: &Open| if o.back.iter().any(|f| f.1 <= t && t < f.2) { -1 } else { o.last.filter(|l| t >= *l && t <= l + 2 * SEC).map_or(i64::MAX, |l| t - l) };
         let i = match (0..list.len()).filter(|&i| !list[i].busy).min_by_key(|&i| near(&list[i])) {
             Some(i) => i,
             None => {
@@ -422,59 +522,60 @@ const QUICK: std::time::Duration = std::time::Duration::from_millis(12);
 
 /// The decoded frames a moment is made of, before any look: an edit of the look needs no decoding.
 struct Raw {
-    of: Vec<(PathBuf, i64, Rate, i64)>,
+    of: Vec<(PathBuf, i64, bool, Rate)>,
     a: i64,
     b: i64,
-    frames: Vec<(Frame, i64)>,
+    frames: Vec<Shot>,
     /// The same, this many times smaller.
-    small: Option<(usize, Vec<(Frame, i64)>)>,
+    small: Option<(usize, Vec<Shot>)>,
 }
 
 impl Raw {
-    /// The files `seg` shows and where in them, whatever its look.
-    fn sources(seg: &Seg) -> Vec<(PathBuf, i64, Rate, i64)> {
+    /// The files `seg` shows at `t` and where in them, whatever its look.
+    fn sources(seg: &Seg, t: i64) -> Vec<(PathBuf, i64, bool, Rate)> {
         match &seg.stack {
-            Some(k) => k.sources().map(|(l, p, shift)| (p.clone(), l.seg.src_in, l.seg.rate, shift)).collect(),
-            None => seg.path.iter().map(|p| (p.clone(), 0, seg.rate, 0)).collect(),
+            Some(k) => k.needs(k.moment(t)).map(|(l, n)| (n.path.or(l.seg.path.as_ref()).cloned().unwrap_or_default(), n.at + n.shift, n.pair, l.seg.rate.clone())).collect(),
+            None => seg.path.iter().map(|p| (p.clone(), 0, false, seg.rate.clone())).collect(),
         }
     }
 
     fn holds(&self, seg: &Seg, t: i64) -> bool {
-        self.a <= t && t < self.b && self.of == Self::sources(seg) && seg.stack.as_ref().is_none_or(|k| k.frame(t).0 == self.a)
+        self.a <= t && t < self.b && self.of == Self::sources(seg, t) && seg.stack.as_ref().is_none_or(|k| k.frame(t).0 == self.a)
     }
 
     fn load(reels: &mut Reels, seg: &Seg, t: i64) -> Result<Raw, String> {
-        let of = Self::sources(seg);
+        let of = Self::sources(seg, t);
         if let Some(stack) = &seg.stack {
+            // As a render shows it: the clock that plays runs on between frames.
             let (a, b) = stack.frame(t);
-            return Ok(Raw { of, a, b, frames: stack.fetch(reels, t)?, small: None });
+            return Ok(Raw { of, a, b, frames: stack.fetch(reels, stack.moment(t))?, small: None });
         }
         let Some(path) = &seg.path else { return Err("Nothing to decode".into()) };
         reels.rest();
         let (f, a, b) = reels.present(path, t).map_err(|e| format!("{}: {e}", path.display()))?;
         // Sound-only files have no picture: black.
-        Ok(Raw { of, a, b, frames: vec![(f.unwrap_or_else(black), a)], small: None })
+        Ok(Raw { of, a, b, frames: vec![Shot { frame: f.unwrap_or_else(black).into(), start: a, next: None }], small: None })
     }
 
     /// The finished picture, `n` times smaller than usual.
     fn show(&mut self, seg: &Seg, t: i64, n: usize) -> Frame {
         if n > 1 && self.small.as_ref().is_none_or(|s| s.0 != n) {
-            self.small = Some((n, self.frames.iter().map(|(f, at)| (shrink(f, n), *at)).collect()));
+            self.small = Some((n, self.frames.iter().map(|s| s.shrink(n)).collect()));
         }
         let frames = if n > 1 { self.small.as_ref().map_or(&self.frames, |s| &s.1) } else { &self.frames };
         if let Some(stack) = &seg.stack {
             let (w, h) = stack.preview();
             let (w, h) = ((w / n).max(2), (h / n).max(2));
-            return Frame { width: w, height: h, rgba: stack.compose(frames, t, w, h).to_rgba(), on_gpu: false };
+            return Frame { width: w, height: h, rgba: stack.compose(frames, stack.moment(t), w, h).to_rgba(), on_gpu: false };
         }
         // Looks are keyed by the frame's own source time, as the trackers saw it.
-        let Some((f, at)) = frames.first() else { return black() };
-        Frame { rgba: comp::process(Cow::Borrowed(&f.rgba), f.width, f.height, *at, seg.comp.as_deref(), seg.view, seg.grade.as_deref()), ..*f }
+        let Some(Shot { frame: f, start: at, .. }) = frames.first() else { return black() };
+        Frame { rgba: comp::process(Cow::Borrowed(&f.rgba), f.width, f.height, *at, seg.comp.as_deref(), seg.view, seg.grade.as_deref()), ..**f }
     }
 
     /// How many times smaller the picture may get and still be worth looking at.
     fn most(&self) -> usize {
-        self.frames.iter().map(|(f, _)| f.width.min(f.height) / 240).max().unwrap_or(4).clamp(1, 4)
+        self.frames.iter().map(|s| s.frame.width.min(s.frame.height) / 240).max().unwrap_or(4).clamp(1, 4)
     }
 }
 
@@ -609,6 +710,20 @@ fn last_frame(o: &mut Open) -> windows::core::Result<(Option<Frame>, i64, i64)> 
     Ok((Some(frame), s.time, i64::MAX))
 }
 
+/// The frames from `len` before `t` to the one after it, with their starts and ends.
+fn near_stretch(o: &mut Open, t: i64, len: i64) -> windows::core::Result<Vec<(Arc<Frame>, i64, i64)>> {
+    let (mut at, mut out) = ((t - len).max(0), Vec::new());
+    loop {
+        let (f, a, b) = present(o, at)?;
+        let Some(f) = f else { return Ok(out) };
+        out.push((f.into(), a, b));
+        if a > t || b == i64::MAX {
+            return Ok(out);
+        }
+        at = b;
+    }
+}
+
 /// Decode the frame showing at source time `t`. Returns it with the range it covers.
 fn present(o: &mut Open, t: i64) -> windows::core::Result<(Option<Frame>, i64, i64)> {
     if let Some((f, start)) = o.held.as_ref().filter(|h| t >= h.1) {
@@ -661,6 +776,29 @@ fn present(o: &mut Open, t: i64) -> windows::core::Result<(Option<Frame>, i64, i
 mod tests {
     use super::*;
 
+    /// Every timeline frame of a stack is that frame, wherever the stack starts on the timeline.
+    #[test]
+    fn stack_frames_follow_the_timelines() {
+        for fps in [Fps(30, 1), Fps(30000, 1001), Fps(24, 1), Fps(60, 1)] {
+            let stack = Stack { size: (64, 36), fps, phase: 0, layers: Vec::new() };
+            // Starting 0.4 of a frame late: it's still the timeline's frames that count.
+            let (one, late) = (fps.time_of(1), Stack { phase: fps.time_of(1) * 2 / 5, ..stack.clone() });
+            assert!(late.moment(0) == 0 && (1..60).all(|n| late.moment(fps.time_of(n) - late.phase + one / 2) == fps.time_of(n) - late.phase));
+            // At the very end the last frame stays.
+            let seg = Seg { src_out: fps.time_of(50), stack: Some(Arc::new(stack.clone())), ..Seg::default() };
+            let end = want(&State { t: seg.src_out, segs: vec![seg.clone()], ..State::default() }).unwrap().1;
+            assert_eq!(stack.moment(end), fps.time_of(49));
+            for start in 0..40 {
+                for n in 0..90 {
+                    let t = fps.time_of(start + n) - fps.time_of(start);
+                    let (a, b) = stack.frame(t);
+                    assert!(stack.moment(t) == fps.time_of(n) && a <= t && t < b, "{fps:?} {start}+{n}");
+                    assert_eq!(stack.moment(b - 1), stack.moment(t));
+                }
+            }
+        }
+    }
+
     /// While a control is dragged a slow picture gets smaller, never wrong, and it's whole again when let go.
     #[test]
     fn quick_pictures_shrink_and_come_back() {
@@ -673,7 +811,7 @@ mod tests {
             c.add_effect(comp::Op::Blur { size: [v; 2], lock: true });
             c.add_effect(comp::Op::Fx(Fx::named("Bokeh Lights")));
             let look = Seg { path: Some(crate::decode::GENERATOR.into()), src_out: SEC, comp: Some(Arc::new(c)), ..Seg::default() };
-            Seg { src_out: SEC, stack: Some(Arc::new(Stack { size: (1920, 1080), fps: Fps(30, 1), layers: vec![Layer { seg: look, ..Layer::default() }] })), ..Seg::default() }
+            Seg { src_out: SEC, stack: Some(Arc::new(Stack { size: (1920, 1080), fps: Fps(30, 1), phase: 0, layers: vec![Layer { seg: look, ..Layer::default() }] })), ..Seg::default() }
         };
         let p = Player::new(egui::Context::default());
         let show = |v: f32, quick: bool| {
@@ -746,18 +884,24 @@ mod tests {
         let mut reels = Reels::new(Gpu::new().ok(), PREVIEW_WIDTH);
         let mut at = |rate: Rate, src_in: i64, n: i64| {
             let seg = Seg { path: Some(path.clone()), src_in, src_out: src_in + SEC, rate, ..Seg::default() };
-            let stack = Stack { size: (640, 360), fps: Fps(30, 1), layers: vec![Layer { seg, ..Layer::default() }] };
-            stack.fetch(&mut reels, Fps(30, 1).time_of(n)).unwrap()[0].1
+            let stack = Stack { size: (640, 360), fps: Fps(30, 1), phase: 0, layers: vec![Layer { seg, ..Layer::default() }] };
+            stack.fetch(&mut reels, Fps(30, 1).time_of(n)).unwrap()[0].start
         };
         let frame = |t: i64| Fps(30, 1).frame_of(t + SEC / 100);
         for n in 0..30 {
-            assert_eq!(frame(at(Rate { speed: -1.0, from: 3 * SEC, blend: false }, SEC, n)), 59 - n);
-            assert_eq!(frame(at(Rate { speed: -0.5, from: 3 * SEC, blend: false }, 0, n)), 89 - n / 2);
+            assert_eq!(frame(at(Rate { speed: -1.0, from: 3 * SEC, ..Rate::default() }, SEC, n)), 59 - n);
+            assert_eq!(frame(at(Rate { speed: -0.5, from: 3 * SEC, ..Rate::default() }, 0, n)), 89 - n / 2);
         }
         for n in 0..30 {
-            assert_eq!(frame(at(Rate { speed: 0.5, from: 0, blend: false }, 0, n)), n / 2);
-            assert_eq!(frame(at(Rate { speed: 2.0, from: 0, blend: false }, 0, n)), n * 2);
-            assert_eq!(frame(at(Rate { speed: 0.0, from: 2 * SEC, blend: false }, 0, n)), 60);
+            assert_eq!(frame(at(Rate { speed: 0.5, ..Rate::default() }, 0, n)), n / 2);
+            assert_eq!(frame(at(Rate { speed: 2.0, ..Rate::default() }, 0, n)), n * 2);
+            assert_eq!(frame(at(Rate { speed: 0.0, from: 2 * SEC, ..Rate::default() }, 0, n)), 60);
+        }
+        // A ramp from half to double speed.
+        let ramp = Rate::ramp(false, 3 * SEC, &[(0, 0.5), (2 * SEC, 2.0)], true, false);
+        for n in 0..45 {
+            let t = ramp.file(Fps(30, 1).time_of(n)) + SEC / 1000;
+            assert_eq!(frame(at(ramp.clone(), 0, n)), Fps(30, 1).frame_of(t), "{n}");
         }
     }
 
@@ -777,7 +921,7 @@ mod tests {
             c.connect(id, out, 0);
             Layer { seg: Seg { path: Some(crate::decode::GENERATOR.into()), src_out: SEC, comp: Some(Arc::new(c)), ..Seg::default() }, ..Layer::default() }
         };
-        let stack = |layers| Stack { size: (640, 360), fps: Fps(30, 1), layers };
+        let stack = |layers| Stack { size: (640, 360), fps: Fps(30, 1), phase: 0, layers };
         let mean = |i: &Img| i.px.iter().map(|p| p[1]).sum::<f32>() / i.px.len() as f32;
         let diff = |a: &Img, b: &Img| a.px.iter().zip(&b.px).map(|(a, b)| (a[1] - b[1]).abs()).sum::<f32>() / a.px.len() as f32;
 

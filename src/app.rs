@@ -17,6 +17,7 @@ mod gallery;
 mod icons;
 mod grading;
 mod keymap;
+mod listen;
 mod sound;
 mod subtitles;
 mod transcribe;
@@ -102,6 +103,12 @@ enum Msg {
     Transcribed { tl: usize, words: Result<Vec<crate::speech::Word>, String>, stop: Arc<std::sync::atomic::AtomicBool> },
     /// Scene cuts found in clips of a timeline.
     Scenes(usize, Result<cutting::Found, String>),
+    /// The beats in clips of timeline .0, in its time.
+    Beats(usize, Vec<(ClipRef, Clip, Vec<i64>)>),
+    /// How much later than `still` the sound of each clip begins (None: nothing in common).
+    LinedUp { tl: usize, still: (ClipRef, Clip), found: Vec<(ClipRef, Clip, Option<i64>)> },
+    /// Grades worked out from the picture, for clips of timeline .0, and how many clips had none to measure.
+    Graded(usize, grading::Found, usize),
     /// Something finished: for the status line.
     Note(String),
     /// An AI app wants something done.
@@ -274,6 +281,12 @@ pub enum Dialog {
     Normalize(Vec<ClipRef>),
     /// Cut the silence out of these audio clips.
     Silence(Vec<ClipRef>),
+    /// Which of the copied clip's settings to paste.
+    PasteAttributes,
+    /// How long the selected clips should last, as typed.
+    ClipDuration(String),
+    /// Turn these audio clips down while another track (None: any) is heard.
+    Duck(Vec<ClipRef>, Option<usize>, Option<(listen::Duck, Option<usize>, String)>),
     /// A project's backups: what each is, and its file.
     Backups { id: String, list: Vec<(String, PathBuf)> },
     /// The window was closed, but saving failed.
@@ -410,6 +423,10 @@ pub struct App {
     scenes: Option<cutting::Scenes>,
     /// The running transcription, and what one heard for a timeline (by number) that isn't open.
     listening: Option<crate::speech::Job>,
+    /// Dynamic Zoom's boxes show in the timeline viewer.
+    zoom_edit: bool,
+    /// Results that came during a drag.
+    msgs_held: Vec<Msg>,
     transcript: Option<(usize, Vec<crate::speech::Word>)>,
     /// The new version was offered.
     update_asked: bool,
@@ -460,7 +477,7 @@ pub struct App {
     /// The node being Shift-dragged out of its wires.
     comp_pull: Option<u32>,
     /// Nodes copied on the Compose page, and where their clip's source began (keys keep their place in the clip).
-    node_board: (Vec<Node>, i64),
+    node_board: (Vec<Node>, (i64, (i64, bool))),
     /// The node being renamed on its tile, and the name so far.
     node_rename: Option<(u32, String)>,
     overlay_drag: Option<compose::Handle>,
@@ -695,7 +712,7 @@ impl App {
             comp_zoom: 1.0,
             comp_wire: None,
             comp_pull: None,
-            node_board: (Vec::new(), 0),
+            node_board: Default::default(),
             node_rename: None,
             overlay_drag: None,
             track_job: None,
@@ -746,6 +763,8 @@ impl App {
             time_entry: None,
             scenes: None,
             listening: None,
+            msgs_held: Vec::new(),
+            zoom_edit: false,
             transcript: None,
             update_asked: false,
             tl_glide: None,
@@ -812,6 +831,20 @@ impl App {
                 app.selection = vec![r];
                 app.comp_sel = app.comp_of(r).nodes.last().map(|n| n.id);
                 app.timeline_mon.playhead = at;
+            }
+            // RUSTCUT_SHOW=duck, paste, duration, ramp or zoom: that window, or that on the clip.
+            let first = app.selection.clone();
+            match std::env::var("RUSTCUT_SHOW").as_deref() {
+                Ok("duck") => app.dialog = Some(Dialog::Duck(app.heard(), None, None)),
+                Ok("paste") => (app.clip_board, app.dialog) = (app.timeline.copy(&first), Some(Dialog::PasteAttributes)),
+                Ok("duration") => app.dialog = Some(Dialog::ClipDuration(String::new())),
+                Ok("ramp") => app.speed_ramp(&first, &[2.0, 0.4, 2.0]),
+                Ok("zoom") => {
+                    if let Some(c) = first.first().and_then(|&r| app.timeline.get_mut(r)) {
+                        (c.zoom, app.zoom_edit) = (Some(crate::timeline::Zoom { from: ([0.4, 0.4], 1.3), to: ([0.65, 0.6], 2.2), ease: true }), true);
+                    }
+                }
+                _ => {}
             }
         }
         // Open straight on a page (e.g. RUSTCUT_PAGE=color) for screenshots and demos without any input.
@@ -1252,7 +1285,7 @@ impl App {
 
     /// What the timeline viewer of this page shows.
     pub fn timeline_program(&self) -> Program {
-        self.program_showing(self.right_node(), self.page == Page::Color, false)
+        self.program_showing(self.right_node(), self.page == Page::Color, false, self.zoom_clip())
     }
 
     /// The node in the Compose page's right viewer; None: the output.
@@ -1263,22 +1296,24 @@ impl App {
 
     /// The timeline as it renders: without the Color page's highlight, colour picking and bypass.
     pub fn output_program(&self) -> Program {
-        self.program_showing(None, false, false)
+        self.program_showing(None, false, false, None)
     }
 
     /// The timeline with the current clip as the selected colour node receives it.
     fn input_program(&self) -> Program {
-        self.program_showing(None, false, true)
+        self.program_showing(None, false, true, None)
     }
 
     /// What the Compose page's left viewer shows: the node being looked at.
     fn node_program(&self) -> Program {
-        if self.comp_view.is_some() { self.program_showing(self.comp_view, false, false) } else { Program::default() }
+        if self.comp_view.is_some() { self.program_showing(self.comp_view, false, false, None) } else { Program::default() }
     }
 
     /// The timeline, with one node of the current clip's composition in place of its output, or with the Color page's
-    /// viewing aids (`color`), or with just the colour nodes before the selected one (`input`).
-    fn program_showing(&self, node: Option<u32>, color: bool, input: bool) -> Program {
+    /// viewing aids (`color`), or with just the colour nodes before the selected one (`input`), or with clip `flat` standing still instead of
+    /// moving by its Dynamic Zoom.
+    fn program_showing(&self, node: Option<u32>, color: bool, input: bool, flat: Option<ClipRef>) -> Program {
+        let flat = flat.and_then(|r| self.timeline.get(r));
         let current = self.look_clip().and_then(|r| self.timeline.get(r)).and_then(|c| c.comp.clone());
         let viewing = |c: &Option<Arc<Comp>>| match (c, &current) {
             (Some(a), Some(b)) if Arc::ptr_eq(a, b) => node,
@@ -1292,11 +1327,7 @@ impl App {
                 g.node_mut(node).highlight = true;
                 g.node_mut(node).highlight_matte = self.desk.matte;
             } else {
-                // The nodes of a group all receive the same.
-                match g.group(node).start {
-                    0 => return None,
-                    first => g.more.truncate(first - 1),
-                }
+                return g.before(node).map(Arc::new);
             }
             Some(Arc::new(g))
         };
@@ -1310,19 +1341,21 @@ impl App {
             let look = if c.caption { Some(self.caption_comp(c)) } else { c.comp.clone() };
             let view = viewing(&look);
             // shortcut: a fresh Arc per call makes cache::key re-hash the comp; memo by content if it shows in profiles.
+            // A held frame stays the one it is.
+            let look = look.map(|l| if c.rate.speed == 0.0 && l.stretches(view) { Arc::new(l.unstretched()) } else { l });
             let comp = match c.look_fade() {
                 [0, 0, 0, 0] => look.clone(),
                 f => Some(Arc::new(look.as_deref().cloned().unwrap_or_default().with_fade(f))),
             };
             // One node on its own is shown as it is.
-            let comp = match c.look_zoom().filter(|_| view.is_none()) {
+            let comp = match c.look_zoom().filter(|_| view.is_none() && !flat.is_some_and(|f| std::ptr::eq(f, c))) {
                 Some((z, a, b)) if a != b => Some(Arc::new(comp.as_deref().cloned().unwrap_or_default().with_zoom(&z, a, b))),
                 _ => comp,
             };
             let heavy = c.zoom.is_some() || look.as_ref().is_some_and(|c| !c.is_passthrough(view)) || grade.as_ref().is_some_and(|g| !g.is_identity());
             let cache = !temporary && self.caches(heavy || c.cache, c.cache);
             let src_in = c.src_in + at - c.start;
-            Seg { path: Some(self.media[c.media].path.clone()), src_in, src_out: src_in + len, comp, view, grade, cache, rate: c.rate, ..Seg::default() }
+            Seg { path: Some(self.media[c.media].path.clone()), src_in, src_out: src_in + len, comp, view, grade, cache, rate: c.rate.clone(), ..Seg::default() }
         };
         let shape = canvas[0] as f32 / canvas[1].max(1) as f32;
         let opaque = |c: &Clip| {
@@ -1336,7 +1369,7 @@ impl App {
             match &s.layers[..] {
                 [] => return Seg { src_out: s.len, ..Seg::default() },
                 // One clip with nothing under it plays straight from its file.
-                [Shown { clip: Some(c), cut: None }] if !c.adjust && c.comp.as_ref().is_none_or(|c| c.clips().next().is_none()) && c.rate.is_normal() && !is_generator(&self.media[c.media].path) => return seg(c, s.start, s.len),
+                [Shown { clip: Some(c), cut: None }] if !c.adjust && c.comp.as_ref().is_none_or(|c| c.clips().next().is_none() && !c.stretches(None) && !c.stretches(node)) && c.rate.is_normal() && !is_generator(&self.media[c.media].path) => return seg(c, s.start, s.len),
                 _ => {}
             }
             let layer = |c: &Clip| Layer { seg: seg(c, s.start, s.len), adjust: c.adjust, blend: c.blend, from: None };
@@ -1349,7 +1382,7 @@ impl App {
             let clips = || s.layers.iter().flat_map(|l| [l.clip, l.cut.and_then(|c| c.from)]).flatten();
             let temporary = picked.is_some() && clips().any(|c| matches!((&c.grade, &picked), (Some(a), Some(b)) if Arc::ptr_eq(a, b)));
             let cache = !temporary && self.caches(true, clips().any(|c| c.cache));
-            Seg { src_out: s.len, cache, stack: Some(Arc::new(Stack { size: (canvas[0], canvas[1]), fps, layers })), ..Seg::default() }
+            Seg { src_out: s.len, cache, stack: Some(Arc::new(Stack { size: (canvas[0], canvas[1]), fps, phase: s.start - fps.snap(s.start), layers })), ..Seg::default() }
         };
         let audio_seg = |p: &Piece| Seg {
             path: p.media.map(|m| self.media[m].path.clone()),
@@ -1362,7 +1395,7 @@ impl App {
             sound_fx: p.sound_fx.clone(),
             clean: p.clean,
             eq: p.eq,
-            rate: p.rate,
+            rate: p.rate.clone(),
             track: p.track.clone(),
             cross: p.cross.clone(),
             ..Seg::default()
@@ -1398,6 +1431,21 @@ impl App {
         })
     }
 
+    /// Where a key of a node with this `op` goes in clip `r`'s composition for timeline time `t`: on the file's frame that shows. A
+    /// Time Stretcher goes by every frame of the timeline: in slow motion several of those share one of the file's.
+    pub fn key_time(&self, r: ClipRef, op: &crate::comp::Op, t: i64) -> i64 {
+        let (Some(c), fps) = (self.timeline.get(r), self.clip_fps(r)) else { return 0 };
+        let (a, b) = c.file_range();
+        let within = |t: i64| t.clamp(a, (b - 1).max(a));
+        if !matches!(op, crate::comp::Op::Stretch { .. }) {
+            return fps.snap(within(c.look_at(t)));
+        }
+        let at = within(c.look_at(self.fps().snap(t).max(c.start)));
+        let at = if c.rate.speed < 0.0 { at + SEC / 1000 - fps.time_of(1) } else { at }; // see `Comp::moment`
+        let near = fps.snap(at + SEC / 2000);
+        if (near - at).abs() < SEC / 2000 { near } else { at }
+    }
+
     /// The frame rate a clip's keyframes sit on: its source's, or the timeline's for a title or generator.
     pub fn clip_fps(&self, r: ClipRef) -> Fps {
         match self.timeline.get(r).map(|c| &self.media[c.media]) {
@@ -1423,9 +1471,11 @@ impl App {
     }
 
     /// Store an edited composition. Edits until the pointer is released make one undo step.
-    pub fn set_comp(&mut self, r: ClipRef, comp: Comp) {
+    pub fn set_comp(&mut self, r: ClipRef, mut comp: Comp) {
         self.look_before.get_or_insert_with(|| self.timeline.clone());
+        let fps = self.clip_fps(r);
         if let Some(c) = self.timeline.get_mut(r) {
+            comp.settle(c.file_range(), c.rate.speed < 0.0, fps);
             c.comp = Some(Arc::new(comp));
         }
     }
@@ -1518,15 +1568,40 @@ impl App {
         }
     }
 
+    /// Ask which of the first copied clip's settings the selected clips should get.
+    fn ask_attributes(&mut self) {
+        if self.clip_board.is_empty() || self.selection.is_empty() {
+            self.status = "Copy a clip, select others, then paste its attributes".into();
+        } else {
+            self.dialog = Some(Dialog::PasteAttributes);
+        }
+    }
+
     /// Give the selected clips the first copied clip's look and sound settings.
-    pub fn paste_attributes(&mut self) {
+    pub fn paste_attributes(&mut self, what: crate::timeline::Attributes) {
         if self.clip_board.is_empty() || self.selection.is_empty() {
             return self.status = "Copy a clip, select others, then paste its attributes".into();
         }
-        let before = self.timeline.clone();
-        self.timeline.paste_attributes(&self.clip_board, &self.selection);
+        self.one_step(|app| {
+            // The speed first: volume keys and fades then land where they are in the copied clip.
+            if what.speed {
+                app.paste_speed();
+            }
+            let before = app.timeline.clone();
+            app.timeline.paste_attributes(&app.clip_board, &app.selection, what);
+            for r in app.selection.clone() {
+                let fps = app.clip_fps(r);
+                if let Some(c) = app.timeline.get_mut(r).filter(|c| c.comp.as_ref().is_some_and(|k| k.stretches(None))) {
+                    let (range, back) = (c.file_range(), c.rate.speed < 0.0);
+                    c.comp.as_mut().map(Arc::make_mut).unwrap().settle(range, back, fps);
+                }
+            }
+            app.commit(before);
+        });
+        if what.grade {
+            self.color_node = 0;
+        }
         self.status = "Pasted attributes".into();
-        self.commit(before);
     }
 
     /// Move the selected clips by whole frames.
@@ -1613,7 +1688,12 @@ impl App {
         }
         self.source_marks = c.file_marks();
         let audio = self.audio.clone();
-        self.source_mon.seek(&audio, c.rate.file(c.src_in + t - c.start));
+        // With a Time Stretcher that's another one than the clip's own.
+        let slow = !c.rate.is_normal() || c.comp.as_ref().is_some_and(|k| k.stretches(None));
+        let t = if slow { self.fps().snap(t).max(c.start) } else { t }; // as the viewer shows it, wherever in a frame it was paused
+        let at = c.rate.file(c.src_in + t - c.start);
+        let at = c.comp.as_ref().filter(|_| c.rate.speed != 0.0).map_or(at, |k| k.shown_at(at).max(0));
+        self.source_mon.seek(&audio, at);
         self.source_focus = true;
         self.selected_media = Some(c.media);
     }
@@ -1991,8 +2071,14 @@ impl App {
     // ---- per-frame plumbing -------------------------------------------------------------------
 
     fn handle_messages(&mut self, ctx: &egui::Context) {
+        // What changes clips waits for a drag to end: the drag works from the clips as they were.
+        let busy = self.drag.is_some() || self.look_before.is_some();
+        if !busy {
+            std::mem::take(&mut self.msgs_held).into_iter().for_each(|m| self.tx.send(m).unwrap_or(()));
+        }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                Msg::Loudness { .. } | Msg::Beats(..) | Msg::LinedUp { .. } | Msg::Scenes(..) | Msg::Graded(..) if busy => self.msgs_held.push(msg),
                 Msg::Probed(path, Ok((info, frame))) => {
                     let px = frame.map(|f| Thumb { width: f.width, height: f.height, rgba: f.rgba });
                     let thumb = px.as_ref().map(|t| {
@@ -2022,6 +2108,9 @@ impl App {
                     self.waves.insert(p, Arc::new(w));
                 }
                 Msg::Relinked(found) => self.apply_relink(found),
+                Msg::Beats(tl, found) => self.on_beats(tl, found),
+                Msg::LinedUp { tl, still, found } => self.on_lined_up(tl, still, found),
+                Msg::Graded(tl, found, failed) => self.on_graded(tl, found, failed),
                 Msg::Note(s) => self.status = s,
                 Msg::Ai(c) => self.ai_calls.push_back(c),
                 Msg::Scenes(tl, found) => self.on_scenes(tl, found),
@@ -2225,7 +2314,14 @@ impl App {
                     self.delete_selected(id == "ripple_cut");
                 }
             }
-            "paste_attributes" => self.paste_attributes(),
+            "paste_attributes" => self.ask_attributes(),
+            "clip_duration" => {
+                if self.selection.is_empty() {
+                    self.status = "Select the clips to change first".into();
+                } else {
+                    self.dialog = Some(Dialog::ClipDuration(String::new()));
+                }
+            }
             "extend_edit" => self.extend_edit(),
             "goto_time" => self.time_entry = Some((self.source_active(), String::new())),
             "trim_start" | "trim_end" => self.trim_to_playhead(id == "trim_start"),
@@ -2441,8 +2537,8 @@ impl App {
                         self.run_action(id, &ctx);
                     }
                 }
-                if item(ui, here("paste_attributes") && selected && copied, "Paste Attributes", &self.keymap.label("paste_attributes")) {
-                    self.paste_attributes();
+                if item(ui, here("paste_attributes") && selected && copied, "Paste Attributes…", &self.keymap.label("paste_attributes")) {
+                    self.ask_attributes();
                 }
                 ui.separator();
                 for (id, text) in [("swap_left", "Swap Clips Towards Left"), ("swap_right", "Swap Clips Towards Right")] {
@@ -2470,7 +2566,7 @@ impl App {
                 if ui.add(egui::Button::new("Join Clips").shortcut_text(self.keymap.label("join"))).on_hover_text("Take back cuts that change nothing (shown dashed): between the selected clips, or at the playhead").clicked() {
                     self.run_action("join", &ctx);
                 }
-                for (id, text, tip) in [("trim_start", "Trim Start to Playhead", "Clips after it close up"), ("trim_end", "Trim End to Playhead", "Clips after it close up"), ("extend_edit", "Extend Edit to Playhead", "The nearest cut or clip end moves to the playhead; nothing else moves")] {
+                for (id, text, tip) in [("trim_start", "Trim Start to Playhead", "Clips after it close up"), ("trim_end", "Trim End to Playhead", "Clips after it close up"), ("extend_edit", "Extend Edit to Playhead", "The nearest cut or clip end moves to the playhead; nothing else moves"), ("clip_duration", "Change Clip Duration…", "Type how long the selected clips should last")] {
                     if ui.add(egui::Button::new(text).shortcut_text(self.keymap.label(id))).on_hover_text(tip).clicked() {
                         self.run_action(id, &ctx);
                     }
@@ -2953,6 +3049,36 @@ impl App {
                     }
                     done |= cancel;
                 }
+                Dialog::PasteAttributes => {
+                    ui.heading("Paste Attributes");
+                    self.attributes_ui(ui);
+                    let (ok, cancel) = buttons(ui, "Paste");
+                    if ok || enter {
+                        self.paste_attributes(self.prefs.paste);
+                        done = true;
+                    }
+                    done |= cancel;
+                }
+                Dialog::ClipDuration(text) => {
+                    ui.heading("Change Clip Duration");
+                    let good = self.duration_ui(ui, text);
+                    let (ok, cancel) = buttons(ui, "Change");
+                    if (ok || enter) && good {
+                        self.change_duration(text);
+                        done = true;
+                    }
+                    done |= cancel;
+                }
+                Dialog::Duck(refs, over, seen) => {
+                    ui.heading("Duck Under Other Sound");
+                    self.duck_ui(ui, refs, over, seen);
+                    let (ok, cancel) = buttons(ui, "Duck");
+                    if ok || enter {
+                        self.duck(refs, *over, ctx);
+                        done = true;
+                    }
+                    done |= cancel;
+                }
                 Dialog::Backups { id, list } => {
                     let name = self.library.load(id).map(|p| p.name).unwrap_or_default();
                     ui.heading("Project Backups");
@@ -3120,7 +3246,7 @@ impl eframe::App for App {
         if self.page != Page::Media {
             let p = self.timeline_program();
             // The background renderer fills the cache whenever the timeline isn't playing.
-            let output = if self.right_node().is_some() { self.output_program().video } else { p.video.clone() };
+            let output = if self.right_node().is_some() || self.zoom_clip().is_some() { self.output_program().video } else { p.video.clone() };
             self.renderer.set(output, self.prefs.cache.mode != cache::Mode::Off && !self.timeline_mon.is_playing() && !editing);
             crate::clean::want(crate::clean::wants(&p.audio, self.timeline_mon.playhead), &ctx);
             self.timeline_mon.tick(&ctx, &audio, p);
@@ -3244,7 +3370,10 @@ fn read_wave(waves: &mut HashMap<PathBuf, Arc<Vec<u8>>>, tx: &Sender<Msg>, path:
     waves.insert(path.into(), Default::default());
     let (path, tx, ctx) = (path.to_path_buf(), tx.clone(), ctx.clone());
     std::thread::spawn(move || {
-        let w = peaks(&path);
+        let mut w = peaks(&path);
+        if w.is_empty() {
+            w.push(0); // unreadable or no sound: empty means it's still being read
+        }
         let _ = tx.send(Msg::Wave(path, w));
         ctx.request_repaint();
     });
@@ -4919,6 +5048,97 @@ mod tests {
         }
         let starts: Vec<i64> = r.app.timeline.video[0].clips.iter().map(|c| c.start).collect();
         (r, std::array::from_fn(|i| ClipRef { kind: Kind::Video, track: 0, start: starts[i] }))
+    }
+
+    /// Auto Color and Shot Match look at the picture themselves: one node changes, in one undo step; locked or changed
+    /// clips are left alone.
+    #[test]
+    fn grades_are_worked_out_from_the_picture() {
+        use crate::grade::Grade;
+        let (mut r, [a, b, c]) = color_rig("autocolor");
+        let ctx = r.ctx.clone();
+        let wait = |r: &mut Rig| {
+            let t0 = std::time::Instant::now();
+            while r.app.status.starts_with("Looking") {
+                assert!(t0.elapsed().as_secs() < 20, "waited in vain");
+                r.step(vec![]);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r.step(vec![]);
+        };
+        assert_eq!(r.app.look_clip(), Some(a));
+        // The picture is a grey ramp; node 1 warms it, node 2 takes that out again.
+        let warm = Grade { temperature: 0.4, more: vec![Grade::default()], ..Grade::default() };
+        r.app.set_grade(a, warm.clone());
+        r.step(vec![]);
+        (r.app.color_node, r.app.status) = (1, String::new());
+        let undo = r.app.undo.len();
+        assert!(r.app.color_action("auto_color", &ctx));
+        wait(&mut r);
+        let g = r.app.grade_of(a);
+        assert!((g.more[0].temperature + 0.4).abs() < 0.08 && g.more[0].tint.abs() < 0.08, "{} {}", g.more[0].temperature, r.app.status);
+        assert!(g.temperature == 0.4 && r.app.color_node == 1 && r.app.undo.len() == undo + 1);
+
+        // Two clips after a third one's look, all at the same frame of the moving ramp. The clips are a hair shorter than 60
+        // frames, so the middle of the later ones, in timeline frames, is their frame 29.
+        r.app.timeline_mon.playhead = r.app.fps().time_of(29);
+        r.app.set_grade(c, Grade { gain: [0.1, 0.0, -0.2, -0.2], lift: [0.0, 0.0, 0.0, 0.06], ..Grade::default() });
+        r.step(vec![]);
+        let undo = r.app.undo.len();
+        let shot = |r: &mut Rig, like| {
+            r.app.desk.picked = vec![a, b];
+            r.app.desk.like = Some(like);
+            r.step(vec![]);
+            wait(r);
+        };
+        shot(&mut r, super::grading::Like::Clip(c));
+        let nodes = |r: &Rig| [a, b].map(|x| { let g = r.app.grade_of(x); (g.more.len(), g.nodes().last().unwrap().label.clone()) });
+        assert_eq!(nodes(&r), [(2, "Match".into()), (0, "Match".into())], "{}", r.app.status);
+        assert_eq!(r.app.undo.len(), undo + 1);
+        let look = |r: &mut Rig, x: ClipRef| {
+            let g = r.app.grade_of(x);
+            let (p, t) = r.app.by_itself(x, g).unwrap();
+            let f = std::thread::spawn(move || crate::player::still(&p, t, (160, 90), crate::monitor::Fps(30, 1)).unwrap()).join().unwrap();
+            [20, 60, 100, 140].map(|x| <[u8; 3]>::try_from(&f.rgba[(45 * 160 + x) * 4..][..3]).unwrap())
+        };
+        let (like, one, two) = (look(&mut r, c), look(&mut r, a), look(&mut r, b));
+        let near = |p: [[u8; 3]; 4], q: [[u8; 3]; 4]| p.iter().flatten().zip(q.iter().flatten()).all(|(p, q)| p.abs_diff(*q) < 16);
+        assert!(near(one, like) && near(two, like), "{like:?}\n{one:?}\n{two:?}");
+        // Again: the same node, with the setting made on it since. On a locked track, or changed meanwhile: nothing.
+        let mut g = r.app.grade_of(b);
+        g.key_gain = 0.9;
+        r.app.set_grade(b, g);
+        r.step(vec![]);
+        shot(&mut r, super::grading::Like::Clip(c));
+        assert_eq!(nodes(&r).map(|n| n.0), [2, 0]);
+        assert!(r.app.grade_of(b).key_gain == 0.9);
+        // Half see-through, it's measured at its full colours; one clip that can't be read doesn't stop the other.
+        let was = r.app.timeline.clone();
+        r.app.set_grade(a, Grade::default());
+        let mut comp = r.app.comp_of(a);
+        let id = comp.inspector();
+        let crate::comp::Op::Inspector(f) = &mut comp.nodes.iter_mut().find(|n| n.id == id).unwrap().op else { panic!() };
+        f.opacity = 0.5;
+        r.app.timeline.get_mut(a).unwrap().comp = Some(comp.into());
+        r.step(vec![]);
+        r.app.color_action("auto_color", &ctx);
+        wait(&mut r);
+        assert!(r.app.grade_of(a).gain[3] < 0.3, "{:?} {}", r.app.grade_of(a).gain, r.app.status);
+        r.app.timeline = was;
+        r.step(vec![]);
+        r.app.timeline.video[0].locked = true;
+        let was = r.app.timeline.clone();
+        shot(&mut r, super::grading::Like::Clip(c));
+        r.app.color_action("auto_color", &ctx);
+        wait(&mut r);
+        assert_eq!(r.app.timeline, was);
+        r.app.timeline.video[0].locked = false;
+        r.app.color_node = 1;
+        r.app.color_action("auto_color", &ctx);
+        r.app.timeline.get_mut(a).unwrap().volume = -3.0;
+        let was = r.app.timeline.clone();
+        wait(&mut r);
+        assert_eq!(r.app.timeline, was);
     }
 
     /// Enter in a dialog of the project manager is for the dialog alone.

@@ -179,7 +179,7 @@ impl App {
     }
 
     /// What this clip sounds like by itself, at 0 dB: with its effects, but no fades.
-    fn alone(&mut self, c: &Clip) -> Vec<Seg> {
+    pub(super) fn alone(&mut self, c: &Clip) -> Vec<Seg> {
         let mut c = Clip { start: 0, volume: 0.0, pan: 0.0, fade_in: 0, fade_out: 0, trans_in: None, trans_out: None, disabled: false, ..c.clone() };
         let top = level_of(&c);
         c.volume_keys.keys.iter_mut().for_each(|k| k.v -= top);
@@ -318,7 +318,7 @@ impl Normalize {
 }
 
 /// A clip's level, or that of its loudest key.
-fn level_of(c: &Clip) -> f32 {
+pub(super) fn level_of(c: &Clip) -> f32 {
     c.volume_keys.keys.iter().map(|k| k.v).reduce(f32::max).unwrap_or(c.volume)
 }
 

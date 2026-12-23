@@ -276,6 +276,7 @@ pub fn paint_icon(p: &egui::Painter, name: &str, c: egui::Pos2, s: f32, col: Col
         "glow" => vec![Shape::circle_filled(c, s * 0.4, col), Shape::circle_stroke(c, s * 0.85, Stroke::new(1.2, col))],
         "blackpoint" => vec![Shape::circle_stroke(c, s * 0.75, Stroke::new(1.3, col)), Shape::circle_filled(c, s * 0.45, Color32::BLACK)],
         "whitepoint" => vec![Shape::circle_stroke(c, s * 0.75, Stroke::new(1.3, col)), Shape::circle_filled(c, s * 0.45, Color32::WHITE)],
+        "autocolor" => vec![Shape::circle_stroke(c, s * 0.95, Stroke::new(1.3, col)), line(&[(-0.42, 0.5), (0.0, -0.55), (0.42, 0.5)], 1.4), line(&[(-0.25, 0.15), (0.25, 0.15)], 1.2)],
         "wipe" => vec![boxed(-1.0, -0.7, 1.0, 0.7), Shape::rect_filled(Rect::from_min_max(at(-1.0, -0.7), at(0.0, 0.7)), 0.0, col.gamma_multiply(0.6)), line(&[(0.0, -1.0), (0.0, 1.0)], 1.3)],
         "still" => vec![boxed(-1.0, -0.6, 1.0, 0.8), Shape::circle_stroke(at(0.0, 0.1), s * 0.38, Stroke::new(1.3, col)), bar(-0.35, -0.85, 0.35, -0.6)],
         // Tracks.
@@ -309,6 +310,7 @@ pub fn paint_icon(p: &egui::Painter, name: &str, c: egui::Pos2, s: f32, col: Col
         "Merge" => vec![boxed(-1.0, -0.8, 0.35, 0.35), bar(-0.3, -0.2, 1.0, 0.85)],
         "Transform" => vec![boxed(-0.6, -0.6, 0.6, 0.6), bar(-0.9, -0.9, -0.5, -0.5), bar(0.5, -0.9, 0.9, -0.5), bar(-0.9, 0.5, -0.5, 0.9), bar(0.5, 0.5, 0.9, 0.9)],
         "Camera Shake" => vec![boxed(-0.5, -0.4, 0.5, 0.45), line(&[(-0.75, -0.6), (-0.95, 0.0), (-0.75, 0.65)], 1.3), line(&[(0.75, -0.6), (0.95, 0.0), (0.75, 0.65)], 1.3), Shape::circle_filled(c, s * 0.2, col)],
+        "Time Stretcher" => vec![Shape::circle_stroke(c, s * 0.85, Stroke::new(1.3, col)), line(&[(0.0, -0.5), (0.0, 0.0), (0.4, 0.25)], 1.4)],
         "Blur" => vec![Shape::convex_polygon((0..=20).map(|i| (i as f32 * 18.0).to_radians()).map(|a| at(0.6 * a.sin() * if a.cos() > 0.0 { 1.0 - 0.75 * a.cos() } else { 1.0 }, 0.25 - a.cos() * if a.cos() > 0.0 { 1.2 } else { 0.6 })).collect(), col, Stroke::NONE)],
         "Color Correct" => vec![Shape::circle_stroke(c, s * 0.85, Stroke::new(1.3, col)), Shape::convex_polygon(arc(0.8, -90.0, 90.0).iter().map(|&(x, y)| at(x, y)).collect(), col, Stroke::NONE)],
         "Rectangle" => vec![boxed(-0.85, -0.7, 0.85, 0.7)],

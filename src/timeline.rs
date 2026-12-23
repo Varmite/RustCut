@@ -17,37 +17,128 @@ pub const SEC: i64 = 10_000_000;
 
 /// How a clip plays its file. Everything about a clip (`src_in`, trims, volume keys) counts in the time it plays;
 /// this says which moment of the file that is. Compositions, grades and tracks go by the file's own time.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rate {
-    /// Times normal speed. Negative: backwards. 0: one frame, held.
+    /// Times normal speed. Negative: backwards. 0: one frame, held. With speed points its size is their average.
     pub speed: f64,
     /// The file's moment at 0: its end when playing backwards, the held frame when frozen.
     pub from: i64,
     /// Slow motion: mix the two frames around each moment instead of repeating them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blend: bool,
+    /// Speed points: a played time and the speed there (0.1 to 8, whichever way it plays), in order. The speed changes
+    /// evenly from one to the next and stays before the first and after the last. Empty: `speed` all along.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<(i64, f64)>,
+    /// Go gently from point to point instead of evenly. Takes just as long.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ease: bool,
 }
 
 impl Default for Rate {
     fn default() -> Self {
-        Self { speed: 1.0, from: 0, blend: false }
+        Self { speed: 1.0, from: 0, blend: false, points: Vec::new(), ease: false }
     }
 }
 
 impl Rate {
-    pub fn is_normal(&self) -> bool {
-        (self.speed, self.from) == (1.0, 0)
+    /// Goes through `points` (a moment of the file and the speed there; at least one) in a file `len` long.
+    pub fn ramp(back: bool, len: i64, points: &[(i64, f64)], ease: bool, blend: bool) -> Rate {
+        let mut way: Vec<(i64, f64)> = points.iter().map(|&(at, v)| (if back { len - at } else { at }, v.clamp(0.1, 8.0))).collect();
+        way.sort_by_key(|p| p.0);
+        way.dedup_by_key(|p| p.0);
+        let (mut t, mut out) = (0.0, vec![(0, way[0].1)]);
+        for w in way.windows(2) {
+            t += (w[1].0 - w[0].0) as f64 * 2.0 / (w[0].1 + w[1].1);
+            out.push((t.round() as i64, w[1].1));
+        }
+        let mut r = Rate { from: if back { len } else { 0 }, blend, points: out, ease, ..Rate::default() };
+        // Played time 0 is the file's start, or its end.
+        let zero = r.time(-way[0].0 as f64).round() as i64;
+        r.points.iter_mut().for_each(|p| p.0 -= zero);
+        // Rounded, so it reads back from a file as it was written.
+        let average = ((len as f64 / r.time(len as f64).max(1.0)).clamp(0.1, 8.0) * 1e4).round() / 1e4;
+        r.speed = if back { -average } else { average };
+        r
     }
 
-    /// Slow and forwards: where there are moments between two frames.
+    pub fn is_normal(&self) -> bool {
+        (self.speed, self.from) == (1.0, 0) && self.points.is_empty()
+    }
+
+    /// Forwards and slow somewhere: where there are moments between two frames.
     pub fn is_slow(&self) -> bool {
-        0.0 < self.speed && self.speed < 1.0
+        self.speed > 0.0 && if self.points.is_empty() { self.speed < 1.0 } else { self.points.iter().any(|p| p.1 < 1.0) }
+    }
+
+    /// How fast it plays at `t`, whichever way.
+    pub fn at(&self, t: i64) -> f64 {
+        let p = &self.points;
+        match p.partition_point(|p| p.0 <= t) {
+            _ if p.is_empty() => self.speed.abs(),
+            0 => p[0].1,
+            i if i == p.len() => p[i - 1].1,
+            i => {
+                let (a, b) = (p[i - 1], p[i]);
+                let s = (t - a.0) as f64 / (b.0 - a.0) as f64;
+                a.1 + (b.1 - a.1) * if self.ease { s * s * (3.0 - 2.0 * s) } else { s }
+            }
+        }
+    }
+
+    /// How far it gets in the file from played time 0 to `t`, whichever way: the area under `at`.
+    pub fn travel(&self, t: f64) -> f64 {
+        let Some(&first) = self.points.first() else { return t * self.speed.abs() };
+        let walk = |t: f64| {
+            let (mut a, mut d) = (first, 0.0);
+            if t > a.0 as f64 {
+                for &b in &self.points[1..] {
+                    let len = (b.0 - a.0) as f64;
+                    if len <= 0.0 {
+                        a = b;
+                        continue;
+                    }
+                    let s = ((t - a.0 as f64) / len).min(1.0);
+                    d += len * (a.1 * s + (b.1 - a.1) * if self.ease { s * s * s * (1.0 - s / 2.0) } else { s * s / 2.0 });
+                    if s < 1.0 {
+                        return d;
+                    }
+                    a = b;
+                }
+            }
+            d + (t - a.0 as f64) * a.1
+        };
+        walk(t) - walk(0.0)
+    }
+
+    /// The played time at which `travel` is `d`.
+    pub fn time(&self, d: f64) -> f64 {
+        if self.points.is_empty() {
+            return d / self.speed.abs();
+        }
+        // Speeds are 0.1 to 8, so it lies between these.
+        let (mut lo, mut hi) = ((d / 8.0).min(d / 0.1), (d / 8.0).max(d / 0.1));
+        for _ in 0..64 {
+            let mid = (lo + hi) / 2.0;
+            if self.travel(mid) < d { lo = mid } else { hi = mid }
+        }
+        hi
+    }
+
+    /// `file`, without the hair that playing backwards needs.
+    pub fn edge(&self, t: i64) -> i64 {
+        self.from + (self.travel(t as f64) * self.speed.signum()) as i64
+    }
+
+    /// The speed points by their moment in the file.
+    pub fn file_points(&self) -> Vec<(i64, f64)> {
+        self.points.iter().map(|&(t, v)| (self.edge(t), v)).collect()
     }
 
     /// The moment of the file shown at `t`.
     pub fn file(&self, t: i64) -> i64 {
         // Backwards a frame shows while the time runs down through it: a hair earlier is inside it.
-        if self.is_normal() { t } else { self.from + (t as f64 * self.speed) as i64 - if self.speed < 0.0 { SEC / 1000 } else { 0 } }
+        if self.is_normal() { t } else { self.edge(t) - if self.speed < 0.0 { SEC / 1000 } else { 0 } }
     }
 
     /// The time keyframes and masks go by at `t`: the file's, but a held frame can still be animated.
@@ -57,12 +148,12 @@ impl Rate {
 
     /// When `look` is at `at`.
     pub fn when(&self, at: i64) -> i64 {
-        if self.is_normal() || self.speed == 0.0 { at } else { ((at - self.from) as f64 / self.speed) as i64 - if self.speed < 0.0 { SEC / 500 } else { 0 } }
+        if self.is_normal() || self.speed == 0.0 { at } else { self.time((at - self.from) as f64 * self.speed.signum()) as i64 - if self.speed < 0.0 { SEC / 500 } else { 0 } }
     }
 
     /// How much there is to play of a file `len` long.
     pub fn room(&self, len: i64) -> i64 {
-        if self.is_normal() { len } else if self.speed == 0.0 { 3600 * SEC } else { (len as f64 / self.speed.abs()) as i64 }
+        if self.is_normal() { len } else if self.speed == 0.0 { 3600 * SEC } else { self.time(len as f64) as i64 }
     }
 }
 
@@ -169,12 +260,17 @@ impl Default for Zoom {
 }
 
 impl Zoom {
-    /// Where the picture's middle goes and its size, at the start and the end. Never past the picture's own edges.
-    pub fn ends(&self) -> [([f32; 2], f32); 2] {
+    /// The parts of the picture shown at the start and the end: the middle, kept inside its edges, and how many times bigger.
+    pub fn parts(&self) -> [([f32; 2], f32); 2] {
         [self.from, self.to].map(|(mid, size)| {
             let size = size.max(1.0);
-            (mid.map(|c| 0.5 + (0.5 - c.clamp(0.5 / size, 1.0 - 0.5 / size)) * size), size)
+            (mid.map(|c| c.clamp(0.5 / size, 1.0 - 0.5 / size)), size)
         })
+    }
+
+    /// Where the picture's middle goes and its size, at the start and the end. Never past the picture's own edges.
+    pub fn ends(&self) -> [([f32; 2], f32); 2] {
+        self.parts().map(|(mid, size)| (mid.map(|c| 0.5 + (0.5 - c) * size), size))
     }
 }
 
@@ -292,6 +388,12 @@ impl Clip {
         (Some(a), Some(b))
     }
 
+    /// Its first moment in the file, and whether it plays backwards from there.
+    pub fn first(&self) -> (i64, bool) {
+        let ((a, b), back) = (self.file_range(), self.rate.speed < 0.0);
+        (if back { b + SEC / 1000 } else { a }, back) // see `Rate::file`
+    }
+
     /// The composition's time at timeline time `t`.
     pub fn look_at(&self, t: i64) -> i64 {
         self.rate.look(self.src_in + t - self.start)
@@ -308,9 +410,25 @@ impl Clip {
         if fin + fout == 0 || self.rate.is_normal() || self.rate.speed == 0.0 {
             return [a, fin, b, fout];
         }
-        let (s, (a, b)) = (self.rate.speed, self.file_range());
-        let (fin, fout) = ((fin as f64 * s.abs()) as i64, (fout as f64 * s.abs()) as i64);
-        if s < 0.0 { [a, fout, b, fin] } else { [a, fin, b, fout] }
+        let (a, b) = self.file_range();
+        let far = |x: i64, y: i64| (self.rate.edge(x) - self.rate.edge(y)).abs();
+        let (fin, fout) = (far(self.src_in + fin, self.src_in), far(self.src_out, self.src_out - fout));
+        if self.rate.speed < 0.0 { [a, fout, b, fin] } else { [a, fin, b, fout] }
+    }
+
+    /// The rate that gives `k`, which is linked to this clip, the same speed `points` (moments of this clip's file).
+    pub fn ramp_for(&self, k: &Clip, media: i64, back: bool, points: &[(i64, f64)], ease: bool) -> Rate {
+        // The same moments of the same file, unless one half was slipped: then the same moments of the timeline.
+        let near = |t: i64| (k.look_at(t) - self.look_at(t)).abs() < SEC / 100;
+        let same = k.media == self.media && near(self.start) && near(self.end());
+        let own = |at: i64| {
+            if same || k.rate.speed == 0.0 || self.rate.speed == 0.0 {
+                return at;
+            }
+            let t = self.start - self.src_in + self.rate.time((at - self.rate.from) as f64 * self.rate.speed.signum()) as i64;
+            k.rate.edge(k.src_in + t - k.start)
+        };
+        Rate::ramp(back, media, &points.iter().map(|p| (own(p.0), p.1)).collect::<Vec<_>>(), ease, self.rate.blend)
     }
 
     /// Dynamic Zoom with when it starts and ends, in the time compositions go by (backwards for a clip that is).
@@ -431,6 +549,31 @@ pub struct Marker {
 /// Copied clips: where each sat (kind, track) and the clip, its start counted from the earliest one.
 pub type Clipboard = Vec<(Kind, usize, Clip)>;
 
+/// What Paste Attributes gives to other clips.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Attributes {
+    /// The composition with its effects, but for the inspector's transform, crop and opacity: those are `inspector`.
+    pub effects: bool,
+    pub inspector: bool,
+    pub grade: bool,
+    pub blend: bool,
+    pub zoom: bool,
+    pub volume: bool,
+    pub pan: bool,
+    pub eq: bool,
+    pub clean: bool,
+    pub sound_fx: bool,
+    pub speed: bool,
+    pub fades: bool,
+}
+
+impl Default for Attributes {
+    fn default() -> Self {
+        Self { effects: true, inspector: true, grade: true, blend: true, zoom: true, volume: true, pan: true, eq: true, clean: true, sound_fx: true, speed: false, fades: false }
+    }
+}
+
 /// Pool item `index` is being removed: drop copied clips that use it and renumber the rest.
 pub fn forget_media(clips: &mut Clipboard, index: usize) {
     clips.retain(|(_, _, c)| c.media != index);
@@ -481,7 +624,7 @@ impl Shown<'_> {
             && match (self.clip, next.clip) {
                 (Some(a), Some(b)) => {
                     std::ptr::eq(a, b)
-                        || (a.media == b.media && a.src_in - a.start == b.src_in - b.start && a.comp == b.comp && a.grade == b.grade && (a.cache, a.rate, a.blend) == (b.cache, b.rate, b.blend) && a.fade() == b.fade() && a.look_zoom() == b.look_zoom() && a.adjust == b.adjust)
+                        || (a.media == b.media && a.src_in - a.start == b.src_in - b.start && a.comp == b.comp && a.grade == b.grade && (a.cache, &a.rate, a.blend) == (b.cache, &b.rate, b.blend) && a.fade() == b.fade() && a.look_zoom() == b.look_zoom() && a.adjust == b.adjust)
                 }
                 (None, None) => true,
                 _ => false,
@@ -1214,15 +1357,35 @@ impl Timeline {
         ClipRef { start: r.start + d, ..r }
     }
 
-    /// Play a clip and its links at `speed` (negative: backwards), showing the same part of the file, so they get
-    /// longer or shorter. `ripple`: the clips after them move along, on the other tracks too; else a clip that grows
-    /// stops at the next one. `snap` puts ends on frames.
+    /// Play a clip and its links at `speed` (negative: backwards); see `retime`.
     pub fn set_speed(&mut self, r: ClipRef, speed: f64, ripple: bool, media_len: impl Fn(usize) -> i64, snap: impl Fn(i64) -> i64) {
-        let Some(c) = self.get(r) else { return };
-        let span = |c: &Clip| if c.rate.speed == 0.0 { c.len() } else { (c.len() as f64 * c.rate.speed.abs()) as i64 };
-        let (len, start) = (c.len(), c.start);
-        let longer = |t: i64| (t as f64 * span(c) as f64 / speed.abs() / len.max(1) as f64) as i64;
-        // Everything linked stretches around this clip's start by the same amount.
+        let rate = |k: &Clip, media| if speed == 1.0 { Rate::default() } else { Rate { speed, from: if speed < 0.0 { media } else { 0 }, blend: k.rate.blend, ..Rate::default() } };
+        self.retime(r, rate, ripple, media_len, snap);
+    }
+
+    /// Give a clip and its links another rate (`rate`: from the clip and its file's length), showing the same part of
+    /// the file, so they get longer or shorter. `ripple`: the clips after them move along, on the other tracks too; else
+    /// a clip that grows stops at the next one. `snap` puts ends on frames.
+    pub fn retime(&mut self, r: ClipRef, rate: impl Fn(&Clip, i64) -> Rate, ripple: bool, media_len: impl Fn(usize) -> i64, snap: impl Fn(i64) -> i64) {
+        let Some(lead) = self.get(r).cloned() else { return };
+        // The part of the file a clip plays; a held frame counts as playing on from there.
+        let part = |c: &Clip| {
+            let (a, b) = (c.rate.edge(c.src_in), c.rate.edge(c.src_out));
+            if c.rate.speed == 0.0 { (a, a + c.len()) } else { (a.min(b).max(0), a.max(b)) }
+        };
+        // How far into the file, the way it will play, that part begins.
+        let first = |c: &Clip, next: &Rate| (if next.speed < 0.0 { media_len(c.media) - part(c).1 } else { part(c).0 }) as f64;
+        let (len, start) = (lead.len(), lead.start);
+        let next = rate(&lead, media_len(lead.media));
+        let (d, (from, to)) = (first(&lead, &next), part(&lead));
+        let zero = next.time(d);
+        let whole = next.time(d + (to - from) as f64) - zero;
+        let same_way = lead.rate.speed * next.speed > 0.0;
+        // Everything linked stretches around this clip's start as this clip does.
+        let longer = |t: i64| {
+            let new = if same_way { next.time(d + lead.rate.travel((lead.src_in + t) as f64) - lead.rate.travel(lead.src_in as f64)) - zero } else { t as f64 * whole / len.max(1) as f64 };
+            new.round() as i64
+        };
         let mut new: Vec<(ClipRef, i64, i64)> = (self.with_links(r).into_iter())
             .filter_map(|x| {
                 let c = self.get(x)?;
@@ -1245,16 +1408,15 @@ impl Timeline {
             if b <= a {
                 continue; // too short to show even one frame at this speed
             }
+            let next = rate(&clips[i], media);
+            let at = next.time(first(&clips[i], &next)).round() as i64;
             let k = &mut clips[i];
-            let was = k.rate;
-            let edge = |t: i64| was.from + (t as f64 * was.speed) as i64;
-            let from = edge(k.src_in).min(edge(k.src_out)).max(0);
-            let to = from + span(k);
-            k.rate = if speed == 1.0 { Rate::default() } else { Rate { speed, from: if speed < 0.0 { media } else { 0 }, blend: was.blend } };
-            let first = if speed < 0.0 { media - to } else { from } as f64 / speed.abs();
-            k.src_in = (first as i64).min(k.rate.room(media) - (b - a)).max(0);
+            let was = std::mem::replace(&mut k.rate, next);
+            k.src_in = at.min(k.rate.room(media) - (b - a)).max(0);
             (k.start, k.src_out) = (a, k.src_in + b - a);
-            k.volume_keys.keys.iter_mut().for_each(|key| key.t = k.rate.when(was.file(key.t)));
+            for key in &mut k.volume_keys.keys {
+                key.t = k.rate.when(was.file(key.t));
+            }
             k.volume_keys.keys.sort_by_key(|key| key.t);
             if ripple {
                 clips[i + 1..].iter_mut().for_each(|n| n.start += by);
@@ -1268,15 +1430,17 @@ impl Timeline {
             return;
         }
         if let Some(c) = self.get_mut(r).filter(|c| c.rate.speed != 0.0) {
-            let (len, first) = (c.len(), c.file_range().0);
-            c.rate = Rate { speed: 0.0, from: c.look_at(t).max(0), blend: false };
+            let (len, first, at) = (c.len(), c.file_range().0, c.look_at(t));
+            // With a Time Stretcher that's another one than the clip's own.
+            let at = c.comp.as_ref().map_or(at, |c| c.shown_at(at));
+            c.rate = Rate { speed: 0.0, from: at.max(0), ..Rate::default() };
             (c.src_in, c.src_out) = (first, first + len); // where its keyframes are
         }
     }
 
-    /// Give `refs` (and their links) the look and sound settings of the first copied clip of each kind:
-    /// composition and grade for picture, volume and pan for sound.
-    pub fn paste_attributes(&mut self, from: &Clipboard, refs: &[ClipRef]) {
+    /// Give `refs` (and their links) what's asked for of the first copied clip of each kind. Not the speed, which
+    /// changes how long clips are: `App::paste_attributes` does that.
+    pub fn paste_attributes(&mut self, from: &Clipboard, refs: &[ClipRef], what: Attributes) {
         for r in refs.iter().flat_map(|&r| self.with_links(r)).collect::<Vec<_>>() {
             let Some((_, _, src)) = from.iter().find(|(k, ..)| *k == r.kind) else { continue };
             // A caption has no composition of its own.
@@ -1284,20 +1448,57 @@ impl Timeline {
             match r.kind {
                 Kind::Video => {
                     // Keyframes are in source time: keep them at the same place in the clip.
-                    let d = c.file_range().0 - src.file_range().0;
-                    (c.blend, c.zoom) = (src.blend, src.zoom);
-                    c.comp = src.comp.clone();
-                    if let Some(comp) = c.comp.as_mut().filter(|c| d != 0 && c.nodes.iter().any(|n| n.animated() || matches!(n.op, Op::Clip { .. }))) {
-                        Arc::make_mut(comp).nodes.iter_mut().for_each(|n| n.shift(d));
+                    let (d, was, now) = (c.file_range().0 - src.file_range().0, src.first(), c.first());
+                    if what.blend {
+                        c.blend = src.blend;
                     }
-                    let own = c.media == src.media;
-                    c.grade = src.grade.clone().map(|g| if own { g } else { Arc::new(Grade::clone(&g).portable()) }).filter(|g| **g != Grade::default());
+                    if what.zoom {
+                        c.zoom = src.zoom;
+                    }
+                    let mut theirs = src.comp.clone();
+                    if let Some(comp) = theirs.as_mut().filter(|c| (d != 0 || was != now) && c.nodes.iter().any(|n| n.animated() || matches!(n.op, Op::Clip { .. } | Op::Stretch { .. }))) {
+                        Arc::make_mut(comp).nodes.iter_mut().for_each(|n| n.shift(d, was, now));
+                    }
+                    let (new, other) = if what.effects { (theirs, c.comp.take()) } else { (c.comp.take(), theirs) };
+                    c.comp = match (new, other) {
+                        (None, None) => None,
+                        (new, _) if what.effects == what.inspector => new,
+                        (new, other) => {
+                            let mut comp = new.as_deref().cloned().unwrap_or_default();
+                            comp.copy_inspector(&other.as_deref().cloned().unwrap_or_default());
+                            Some(Arc::new(comp))
+                        }
+                    };
+                    if what.grade {
+                        let own = c.media == src.media;
+                        c.grade = src.grade.clone().map(|g| if own { g } else { Arc::new(Grade::clone(&g).portable()) }).filter(|g| **g != Grade::default());
+                    }
+                    if what.speed && c.rate.is_slow() {
+                        c.rate.blend = src.rate.blend;
+                    }
                 }
                 Kind::Audio => {
-                    let d = c.src_in - src.src_in;
-                    (c.volume, c.volume_keys, c.pan, c.sound_fx, c.clean, c.eq) = (src.volume, src.volume_keys.clone(), src.pan, src.sound_fx.clone(), src.clean, src.eq);
-                    c.volume_keys.keys.iter_mut().for_each(|k| k.t += d);
+                    if what.volume {
+                        let d = c.src_in - src.src_in;
+                        (c.volume, c.volume_keys) = (src.volume, src.volume_keys.clone());
+                        c.volume_keys.keys.iter_mut().for_each(|k| k.t += d);
+                    }
+                    if what.pan {
+                        c.pan = src.pan;
+                    }
+                    if what.eq {
+                        c.eq = src.eq;
+                    }
+                    if what.clean {
+                        c.clean = src.clean;
+                    }
+                    if what.sound_fx {
+                        c.sound_fx = src.sound_fx.clone();
+                    }
                 }
+            }
+            if what.fades {
+                (c.fade_in, c.fade_out) = (src.fade_in.min(c.len()), src.fade_out.min(c.len()));
             }
         }
     }
@@ -1421,7 +1622,7 @@ impl Timeline {
                 if a > *at {
                     out.push(Piece { len: a - *at, ..Piece::default() });
                 }
-                out.push(Piece { media: Some(c.media), src_in: src(a), len: b - a, volume: volume + if c.volume_keys.is_empty() { c.volume } else { 0.0 }, volume_keys: c.volume_keys.clone(), pan: (c.pan + pan).clamp(-1.0, 1.0), fade: c.fade(), sound_fx: c.sound_fx.clone(), clean: c.clean, eq: c.eq, rate: c.rate, cross, ..Piece::default() });
+                out.push(Piece { media: Some(c.media), src_in: src(a), len: b - a, volume: volume + if c.volume_keys.is_empty() { c.volume } else { 0.0 }, volume_keys: c.volume_keys.clone(), pan: (c.pan + pan).clamp(-1.0, 1.0), fade: c.fade(), sound_fx: c.sound_fx.clone(), clean: c.clean, eq: c.eq, rate: c.rate.clone(), cross, ..Piece::default() });
                 *at = b;
             }
             let [first, second] = lanes;
@@ -1614,7 +1815,7 @@ mod tests {
         t.place(Kind::Audio, 0, c.clone());
         t.place(Kind::Audio, 0, Clip { start: 10 * SEC, src_out: 4 * SEC, ..Clip::default() });
         let to = ClipRef { kind: Kind::Audio, track: 0, start: 10 * SEC };
-        t.paste_attributes(&vec![(Kind::Audio, 0, c.clone())], &[to]);
+        t.paste_attributes(&vec![(Kind::Audio, 0, c.clone())], &[to], Attributes::default());
         assert_eq!(t.get(to).unwrap().volume_at(2 * SEC), -16.0);
         // Both halves of a cut sound as before, and the last key leaves its level behind.
         t.split(ClipRef { start: 0, ..to }, 2 * SEC);
@@ -1711,12 +1912,35 @@ mod tests {
         t.audio[0].clips[0].volume = -6.0;
         let r = |start| ClipRef { kind: Kind::Video, track: 0, start };
         let copied = t.copy(&[r(0)]);
-        t.paste_attributes(&copied, &[r(20)]);
+        let plain = t.clone();
+        t.paste_attributes(&copied, &[r(20)], Attributes::default());
         let c = &t.video[0].clips[1];
         assert_eq!((c.media, c.start, c.src_in, c.grade.as_ref().unwrap().contrast), (1, 20, 5, 1.5));
         assert_eq!(c.comp.as_ref().unwrap().node(id).unwrap().anim["Size"].keys[0].t, 7, "two ticks into the clip, as copied");
         assert!(c.grade.as_ref().unwrap().smart.is_none(), "a mask of the other file's picture stays behind");
         assert_eq!(t.audio[0].clips[1].volume, -6.0);
+
+        // Only some of it. The clip has a place of its own; the copied one a keyed transform node and no place.
+        let none = Attributes { effects: false, inspector: false, grade: false, blend: false, zoom: false, volume: false, pan: false, eq: false, clean: false, sound_fx: false, ..Default::default() };
+        let mut own = Comp::new();
+        let place = own.inspector();
+        if let Op::Inspector(f) = &mut own.node_mut(place).unwrap().op {
+            f.xform.size = 0.5;
+        }
+        t = plain;
+        t.video[0].clips[1].comp = Some(Arc::new(own));
+        let mine = t.clone();
+        let size = |t: &Timeline| t.video[0].clips[1].comp.as_ref().unwrap().nodes.iter().find_map(|n| if let Op::Inspector(f) = &n.op { Some(f.xform.size) } else { None });
+        let keyed = |t: &Timeline| t.video[0].clips[1].comp.as_ref().unwrap().nodes.iter().any(|n| n.anim.contains_key("Size"));
+        t.paste_attributes(&copied, &[r(20)], none);
+        assert_eq!(t, mine);
+        t.paste_attributes(&copied, &[r(20)], Attributes { effects: true, ..none });
+        assert_eq!((size(&t), keyed(&t), t.audio[0].clips[1].volume), (Some(0.5), true, 0.0));
+        assert!(t.video[0].clips[1].grade.is_none());
+        t = mine.clone();
+        t.paste_attributes(&copied, &[r(20)], Attributes { inspector: true, volume: true, ..none });
+        assert_eq!((size(&t), keyed(&t), t.audio[0].clips[1].volume), (Some(1.0), false, -6.0));
+
         // Removing pool item 0 leaves only item 1's clips on the clipboard, renumbered.
         let mut copied = t.copy(&[r(0), r(20)]);
         forget_media(&mut copied, 0);
@@ -1805,7 +2029,7 @@ mod tests {
         assert_eq!((to.track, to.start), (2, 5));
         let mut look = clip(1, 0, 0, 5, 0);
         look.comp = Some(Arc::new(Comp::new()));
-        t.paste_attributes(&vec![(Kind::Video, 0, look)], &[to]);
+        t.paste_attributes(&vec![(Kind::Video, 0, look)], &[to], Attributes::default());
         assert!(t.get(to).unwrap().comp.is_none());
     }
 
@@ -2333,7 +2557,12 @@ mod tests {
                         if let Some(r) = any(&t, &mut rnd).filter(|&r| !t.get(r).unwrap().caption) {
                             let (speed, ripple) = ([0.25, 0.5, 1.0, 2.0, 4.0, -1.0, -2.0][rnd(7) as usize], rnd(2) == 0);
                             log.push(format!("speed {r:?} {speed} ripple={ripple}"));
-                            t.set_speed(r, speed, ripple, media_len, |t| t);
+                            if rnd(2) == 0 {
+                                t.set_speed(r, speed, ripple, media_len, |t| t);
+                            } else {
+                                let (lead, points) = (t.get(r).unwrap().clone(), [(rnd(200), speed.abs()), (rnd(200), 0.5), (rnd(200), 3.0)]);
+                                t.retime(r, |k, media| lead.ramp_for(k, media, speed < 0.0, &points, ripple), ripple, media_len, |t| t);
+                            }
                         }
                     }
                     28 => {
@@ -2480,6 +2709,64 @@ mod tests {
         assert_eq!((p[0][0].src_in, p[0][0].len, p[0][0].cross[1].as_ref().map(|c| (c.1, c.2))), (50, 110, Some((140, 160))));
         // The second has only 5 of the 10 it needs before its start.
         assert_eq!((p[1][0].len, p[1][1].src_in, p[1][1].len), (95, 0, 105));
+    }
+
+    /// A ramp passes its points at their speeds, covers the whole file and can be read both ways.
+    #[test]
+    fn speed_ramps_add_up() {
+        let near = |a: i64, b: i64, by: i64| (a - b).abs() <= by;
+        for (back, ease) in [(false, false), (false, true), (true, false), (true, true)] {
+            let points = [(2 * SEC, 0.5), (4 * SEC, 2.0), (7 * SEC, 1.0)];
+            let r = Rate::ramp(back, 10 * SEC, &points, ease, false);
+            let mut own = r.file_points();
+            own.sort_by_key(|p| p.0);
+            assert!(own.iter().zip(&points).all(|(a, b)| near(a.0, b.0, 10) && a.1 == b.1), "{own:?}");
+            let end = r.room(10 * SEC);
+            assert!(near(r.edge(end), if back { 0 } else { 10 * SEC }, 20) && near(r.edge(0), if back { 10 * SEC } else { 0 }, 20));
+            assert!((r.speed.abs() - 10.0 * SEC as f64 / end as f64).abs() < 1e-3 && (r.speed < 0.0) == back);
+            // Adding up the speed gives the way.
+            let (mut sum, step) = (0.0, end / 10_000);
+            for i in 0..10_000 {
+                sum += r.at(i * step + step / 2) * step as f64;
+                if i % 500 == 0 {
+                    let t = (i + 1) * step;
+                    assert!((sum - r.travel(t as f64)).abs() < SEC as f64 / 1000.0, "{back} {ease} {i}");
+                    assert!(near(r.when(r.look(t)), t, SEC / 150));
+                }
+            }
+        }
+        // One point is that speed all along.
+        let r = Rate::ramp(false, 10 * SEC, &[(3 * SEC, 2.0)], false, false);
+        assert!(near(r.room(10 * SEC), 5 * SEC, 2) && r.speed == 2.0 && !r.is_normal());
+    }
+
+    /// A ramp keeps a clip's part of the file, and what's linked to it in step, also where it starts elsewhere.
+    #[test]
+    fn speed_ramps_keep_linked_clips_together() {
+        let mut t = Timeline::default();
+        let clip = |media, start, a, b| Clip { media, start, src_in: a, src_out: b, link: 1, ..Clip::default() };
+        t.place(Kind::Video, 0, clip(0, 2 * SEC, 2 * SEC, 8 * SEC));
+        t.place(Kind::Audio, 0, clip(0, SEC, SEC, 8 * SEC)); // the sound comes in a second early
+        t.place(Kind::Audio, 1, clip(1, 2 * SEC, 5 * SEC, 11 * SEC)); // another file, 3 s further in
+        t.place(Kind::Video, 0, Clip { link: 0, ..clip(0, 8 * SEC, 0, SEC) });
+        t.audio[0].clips[0].volume_keys.set(5 * SEC, -6.0);
+        let (r, len) = (ClipRef { kind: Kind::Video, track: 0, start: 2 * SEC }, 20 * SEC);
+        for (back, points) in [(false, vec![(3 * SEC, 1.0), (5 * SEC, 0.25), (7 * SEC, 4.0)]), (false, vec![(5 * SEC, 3.0), (6 * SEC, 0.5)])] {
+            let lead = t.get(r).unwrap().clone();
+            t.retime(r, |k, media| lead.ramp_for(k, media, back, &points, true), true, |_| len, |t| t);
+            let (v, a, b) = (&t.video[0].clips, &t.audio[0].clips[0], &t.audio[1].clips[0]);
+            let near = |x: i64, y: i64| assert!((x - y).abs() < SEC / 200, "{x} {y}");
+            near(v[0].file_range().0, 2 * SEC);
+            near(v[0].file_range().1, 8 * SEC);
+            assert_eq!(v[0].end(), v[1].start);
+            near(a.end(), v[0].end());
+            near(a.rate.file(a.volume_keys.keys[0].t), 5 * SEC);
+            for i in 0..20 {
+                let at = v[0].start + v[0].len() * i / 20;
+                near(a.look_at(at), v[0].look_at(at));
+                near(b.look_at(at), v[0].look_at(at) + 3 * SEC);
+            }
+        }
     }
 
     /// Speed changes keep showing the same part of the file, take linked clips along and never overlap others.

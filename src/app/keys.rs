@@ -242,10 +242,12 @@ impl App {
         let mut times = Vec::new();
         for r in self.timeline.linked(r) {
             let Some(c) = self.timeline.get(r) else { continue };
-            let on = self.clip_fps(r).snap(self.clip_time(r));
-            let nodes = c.comp.iter().flat_map(|c| &c.nodes).flat_map(|n| key_times(n, &[]));
+            let nodes = c.comp.iter().flat_map(|c| &c.nodes).flat_map(|n| {
+                let on = self.key_time(r, &n.op, now);
+                key_times(n, &[]).into_iter().filter(move |t| *t != on)
+            });
             // The key a frame is on may be a hair off it.
-            times.extend(nodes.filter(|t| *t != on).map(|t| c.when(t)).filter(|t| (c.start..c.end()).contains(t)));
+            times.extend(nodes.map(|t| c.when(t)).filter(|t| (c.start..c.end()).contains(t)));
             times.extend(c.volume_keys.keys.iter().map(|k| c.start + k.t - c.src_in).filter(|t| (c.start..c.end()).contains(t)));
         }
         match around(times.into_iter(), now)[forward as usize] {

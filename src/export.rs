@@ -887,7 +887,7 @@ pub(crate) mod tests {
         let (src, out) = (dir.join("8k-source.mp4"), dir.join("8k.mp4"));
         make_clip(&src, 1);
         let clip = Seg { path: Some(src), src_out: SEC / 20, ..Seg::default() };
-        let stack = crate::player::Stack { size: (7680, 4320), fps: crate::monitor::Fps(120, 1), layers: vec![crate::player::Layer { seg: clip.clone(), ..Default::default() }] };
+        let stack = crate::player::Stack { size: (7680, 4320), fps: crate::monitor::Fps(120, 1), phase: 0, layers: vec![crate::player::Layer { seg: clip.clone(), ..Default::default() }] };
         let layered = Seg { src_out: SEC / 60, stack: Some(std::sync::Arc::new(stack)), ..Seg::default() };
         let p = Program { video: vec![clip, layered], audio: vec![] };
         let s = Settings { bitrate: 100_000_000, format: Some(Format { width: 7680, height: 4320, fps: (120, 1) }), codec: Codec::H265, sound: Sound::None, ..Default::default() };
@@ -1040,7 +1040,7 @@ pub(crate) mod tests {
             let (id, out) = (c.add(Op::Text(Default::default()), [0.0; 2]), c.output().unwrap());
             c.connect(id, out, 0);
             let t = Seg { path: Some(crate::decode::GENERATOR.into()), src_out: 8 * SEC, comp: Some(Arc::new(c)), ..Seg::default() };
-            Seg { src_out: 8 * SEC, stack: Some(Arc::new(Stack { size, fps: crate::monitor::Fps(30, 1), layers: [clip(p), t].map(|seg| Layer { seg, ..Default::default() }).into() })), ..Seg::default() }
+            Seg { src_out: 8 * SEC, stack: Some(Arc::new(Stack { size, fps: crate::monitor::Fps(30, 1), phase: 0, layers: [clip(p), t].map(|seg| Layer { seg, ..Default::default() }).into() })), ..Seg::default() }
         };
         let hd_format = Format { width: 1920, height: 1080, fps: (30, 1) };
         for (name, seg, format) in [

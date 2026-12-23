@@ -1146,7 +1146,7 @@ mod tests {
         let seg = |path, comp| crate::player::Seg { path: Some(path), src_out: 2 * SEC, comp, ..Default::default() };
         let title = library().iter().find(|i| i.name == "Lower Third").and_then(|i| i.comp(2 * SEC)).map(Arc::new);
         let layers = [seg(path, None), seg(GENERATOR.into(), title)].map(|seg| crate::player::Layer { seg, ..Default::default() }).into();
-        let stack = crate::player::Stack { size: (1920, 1080), fps: crate::monitor::Fps(30, 1), layers };
+        let stack = crate::player::Stack { size: (1920, 1080), fps: crate::monitor::Fps(30, 1), phase: 0, layers };
         let t = std::time::Instant::now();
         (0..30).for_each(|n| drop(stack.render(&mut reels, n * SEC / 30, 1920, 1080).unwrap()));
         println!("[(lower third over 1080p: {} ms a frame", t.elapsed().as_millis() / 30);

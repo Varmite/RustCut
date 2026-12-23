@@ -69,6 +69,7 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("paste", "Paste Clips at Playhead, or Nodes", &["Ctrl+V"]),
     ("paste_insert", "Paste Insert", &["Ctrl+Shift+V"]),
     ("paste_attributes", "Paste Attributes", &["Alt+V"]),
+    ("clip_duration", "Change Clip Duration", &["Ctrl+D"]),
     ("match_frame", "Match Frame", &["F"]),
     ("freeze", "Freeze Frame", &["Shift+R"]),
     ("zoom_fit", "Zoom to Fit", &["Shift+Z"]),
@@ -128,6 +129,7 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("node_circle", "Add Node with Circle Window (Color)", &["Alt+C"]),
     ("node_rect", "Add Node with Rectangle Window (Color)", &["Alt+Q"]),
     ("node_toggle", "Enable / Disable Node (Color)", &["Ctrl+D"]),
+    ("auto_color", "Auto Color (Color)", &[]),
     ("nodes_toggle", "Enable / Disable All Nodes (Color)", &["Alt+D"]),
     ("node_prev", "Previous Node (Color)", &["Shift+Alt+Semicolon", "Shift+Alt+Colon"]),
     ("node_next", "Next Node (Color)", &["Shift+Alt+Quote"]),
@@ -163,7 +165,7 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
 pub fn pages(id: &str) -> Option<&'static [Page]> {
     Some(match id {
         "split" | "goto_time" | "extend_edit" | "marker" | "marker_new" | "marker_edit" | "marker_delete" | "insert" | "overwrite" | "append" | "replace" | "on_top" | "ripple_overwrite" | "fit_to_fill" | "toggle_clip" | "select_forward" | "select_backward" | "select_tool" | "blade_tool" | "snapping"
-        | "add_transition" | "add_transition_video" | "add_transition_audio" | "transform_box" | "ripple_cut" | "paste_insert" | "paste_attributes" | "trim_start" | "trim_end" | "trim_tool" | "nudge_left" | "nudge_right" | "match_frame" | "freeze" | "prev_marker" | "next_marker"
+        | "add_transition" | "add_transition_video" | "add_transition_audio" | "transform_box" | "ripple_cut" | "paste_insert" | "paste_attributes" | "clip_duration" | "trim_start" | "trim_end" | "trim_tool" | "nudge_left" | "nudge_right" | "match_frame" | "freeze" | "prev_marker" | "next_marker"
         | "prev_gap" | "next_gap" | "close_gaps" | "clip_first" | "clip_last" | "mark_selection" | "nudge_left_5" | "nudge_right_5" | "join" | "transcribe" | "swap_left" | "swap_right" | "dest_up" | "dest_down" | "move_up" | "move_down" | "select_at" | "select_forward_track" => &[Page::Edit, Page::Sound],
         "zoom_in" | "zoom_out" => &[Page::Edit, Page::Sound, Page::Deliver],
         "mark_clip" => &[Page::Edit, Page::Sound, Page::Media],
@@ -179,7 +181,7 @@ pub fn pages(id: &str) -> Option<&'static [Page]> {
         "copy" | "paste" => &[Page::Edit, Page::Sound, Page::Compose, Page::Color],
         "prev_edit" | "next_edit" => &[Page::Edit, Page::Sound, Page::Color],
         "prev_key" | "next_key" => &[Page::Edit, Page::Sound, Page::Compose],
-        "grade_prior1" | "grade_prior2" | "node_before" | "node_append" | "node_parallel" | "node_layer" | "node_circle" | "node_rect" | "node_toggle" | "nodes_toggle" | "node_prev" | "node_next" | "alpha_output" | "node_reset" | "grades_reset_keep"
+        "grade_prior1" | "grade_prior2" | "node_before" | "node_append" | "node_parallel" | "node_layer" | "node_circle" | "node_rect" | "auto_color" | "node_toggle" | "nodes_toggle" | "node_prev" | "node_next" | "alpha_output" | "node_reset" | "grades_reset_keep"
         | "grades_reset" | "highlight" | "highlight_bw" | "bypass" | "grab_still" | "wipe" | "wipe_invert" | "still_prev" | "still_next"
         | "version_add" | "version_prev" | "version_next" => &[Page::Color],
         "find_node" | "swap_inputs" | "view_left" | "view_right" | "key_smooth" | "key_linear" | "bypass_node" | "rename_node" | "select_nodes" => &[Page::Compose],

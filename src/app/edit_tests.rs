@@ -6,7 +6,7 @@ use eframe::egui::{self, Key, Modifiers};
 use super::tests::Rig;
 use super::{Media, Page};
 use crate::mf::Info;
-use crate::timeline::{ClipRef, Kind, SEC};
+use crate::timeline::{Clip, ClipRef, Kind, SEC};
 
 /// Pool: 0 and 1 have picture and sound (10 s), 2 is a minute of music, 3 a photo.
 fn rig(name: &str) -> Rig {
@@ -1403,7 +1403,15 @@ fn random_commands_undo_and_redo_exactly() {
                     let speed = [0.5, 2.0, -1.0, 1.0][rnd(4)];
                     r.app.prefs.ripple_speed = rnd(2) == 0;
                     let refs = r.app.selection.clone();
-                    r.app.change_speed(&refs, speed);
+                    match rnd(4) {
+                        0 => r.app.speed_ramp(&refs, &[0.5, 2.0, 0.7]),
+                        1 => r.app.add_speed_point(&refs),
+                        2 => {
+                            r.app.prefs.ripple_duration = rnd(2) == 0;
+                            r.app.change_duration(["1:00", "7:10", "+20", "-2:00"][rnd(4)]);
+                        }
+                        _ => r.app.change_speed(&refs, speed),
+                    }
                     "speed"
                 }
                 2 => {
@@ -1433,7 +1441,11 @@ fn random_commands_undo_and_redo_exactly() {
                 }
                 _ => {
                     let id = ACTIONS[rnd(ACTIONS.len())];
-                    r.app.run_action(id, &ctx);
+                    if id == "paste_attributes" {
+                        r.app.paste_attributes(crate::timeline::Attributes { speed: rnd(2) == 0, fades: rnd(2) == 0, inspector: rnd(2) == 0, ..Default::default() });
+                    } else {
+                        r.app.run_action(id, &ctx);
+                    }
                     id
                 }
             };
@@ -1794,4 +1806,191 @@ fn a_recording_is_transcribed_from_the_window() {
     println!("{:?}", t.clips.iter().map(|c| (c.start as f64 / SEC as f64, &c.name)).collect::<Vec<_>>());
     assert!(t.clips.iter().any(|c| c.name.contains("watching")), "the end is missing");
     assert!(t.clips.len() > 2 && t.clips.iter().all(|c| c.start >= 7 * SEC && c.end() <= end + SEC));
+}
+
+/// Type a length for the selected clips: what follows moves along or not, linked halves change together, one undo step.
+#[test]
+fn clip_durations_are_typed() {
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let mut r = rig("duration");
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    put(&mut r, 1, 5, (0, 5), 0, 0);
+    put(&mut r, 3, 10, (0, 5), 0, 0);
+    let all = r.app.timeline.clone();
+    r.app.undo.clear();
+    let refs: Vec<ClipRef> = [0, 5].map(|t| ClipRef { kind: Kind::Video, track: 0, start: t * SEC }).to_vec();
+    let go = |r: &mut Rig, refs: &[ClipRef], text: &str| {
+        r.app.selection = refs.to_vec();
+        key(r, Key::D, ctrl);
+        assert!(matches!(r.app.dialog, Some(super::Dialog::ClipDuration(_))));
+        r.step(vec![]);
+        r.step(vec![egui::Event::Text(text.into())]);
+        key(r, Key::Enter, Modifiers::NONE);
+    };
+    go(&mut r, &refs, "2:00");
+    assert!(r.app.dialog.is_none());
+    assert_eq!(row(&r, Kind::Video, 0), [(0, 0.0, 2.0), (1, 2.0, 4.0), (3, 4.0, 9.0)]);
+    assert_eq!(row(&r, Kind::Audio, 0), [(0, 0.0, 2.0), (1, 2.0, 4.0)]);
+    assert_eq!(r.app.selection.iter().map(|r| r.start).collect::<Vec<_>>(), [0, 2 * SEC]);
+    assert_eq!(r.app.undo.len(), 1);
+    r.app.undo();
+    // Not a time: the window stays.
+    go(&mut r, &refs, "two");
+    assert!(r.app.dialog.take().is_some() && r.app.timeline == all);
+    r.step(vec![]);
+    r.step(vec![]);
+    // Without moving the rest: a gap, or up to the next clip. A photo gets as long as asked, a file only so long.
+    r.app.prefs.ripple_duration = false;
+    go(&mut r, &refs[..1], "-1:00");
+    assert_eq!(row(&r, Kind::Video, 0)[..2], [(0, 0.0, 4.0), (1, 5.0, 10.0)]);
+    go(&mut r, &refs[..1], "9:00");
+    assert_eq!(row(&r, Kind::Video, 0)[0], (0, 0.0, 5.0));
+    r.app.prefs.ripple_duration = true;
+    go(&mut r, &refs[1..], "1:00:00");
+    assert_eq!(row(&r, Kind::Video, 0)[1..], [(1, 5.0, 15.0), (3, 15.0, 20.0)]);
+    go(&mut r, &[ClipRef { start: 15 * SEC, ..refs[0] }], "1:00:00");
+    assert_eq!(row(&r, Kind::Video, 0)[2], (3, 15.0, 75.0));
+    // A lock keeps its track as it is.
+    r.app.timeline.video[0].locked = true;
+    let was = r.app.timeline.clone();
+    r.app.selection = refs[..1].to_vec();
+    r.app.change_duration("1:00");
+    assert_eq!(r.app.timeline, was);
+}
+
+/// Speed points from the inspector and the ready-made ramps: same part of the file, clips after it follow, and
+/// Paste Attributes takes them (and the volume keys, where they were) to another clip.
+#[test]
+fn speed_ramps_and_picked_attributes_work_from_the_interface() {
+    let mut r = rig("ramps");
+    put(&mut r, 0, 0, (1, 9), 0, 0);
+    put(&mut r, 1, 8, (0, 6), 0, 0);
+    let (v, a) = (ClipRef { kind: Kind::Video, track: 0, start: 0 }, ClipRef { kind: Kind::Audio, track: 0, start: 0 });
+    r.app.selection = vec![v];
+    r.app.show_inspector = true;
+    r.app.undo.clear();
+    let whole = r.app.timeline.clone();
+    r.app.timeline_mon.playhead = 2 * SEC;
+    r.app.add_speed_point(&[v]);
+    r.app.timeline_mon.playhead = 6 * SEC;
+    r.app.add_speed_point(&[v]);
+    let clip = |r: &Rig, x: ClipRef| r.app.timeline.get(x).unwrap().clone();
+    assert_eq!((clip(&r, v).rate.points.len(), clip(&r, v).len(), r.app.undo.len()), (2, 8 * SEC, 2), "points alone change nothing");
+    r.app.add_speed_point(&[v]);
+    assert_eq!(clip(&r, v).rate.points.len(), 2, "there's one already");
+    (0..3).for_each(|_| r.step(vec![]));
+    wheel(&mut r, Modifiers::NONE, egui::pos2(1500.0, 300.0), -5000.0);
+    r.find("Change speed gently");
+    r.app.undo();
+    r.app.undo();
+    assert_eq!(r.app.timeline, whole);
+
+    r.app.timeline.get_mut(a).unwrap().volume_keys.set(5 * SEC, -6.0);
+    r.app.speed_ramp(&[v], &[0.5, 2.0]);
+    let near = |a: i64, b: i64| assert!((a - b).abs() < SEC / 25, "{a} {b}");
+    let (c, s) = (clip(&r, v), clip(&r, a));
+    near(c.file_range().0, SEC);
+    near(c.file_range().1, 9 * SEC);
+    near(c.len(), 8 * SEC * 4 / 5); // on average 1.25 times as fast
+    assert_eq!((s.len(), r.app.timeline.video[0].clips[1].start), (c.len(), c.end()));
+    near(s.rate.file(s.volume_keys.keys[0].t), 5 * SEC);
+    assert!((c.rate.at(c.src_in) - 0.5).abs() < 0.01 && (c.rate.at(c.src_out) - 2.0).abs() < 0.01);
+    (0..3).for_each(|_| r.step(vec![]));
+
+    let ctx = r.ctx().clone();
+    r.app.selection = vec![v];
+    r.app.copy_clips(&ctx);
+    let next = ClipRef { start: c.end(), ..v };
+    r.app.selection = vec![next];
+    let undo = r.app.undo.len();
+    key(&mut r, Key::V, Modifiers::ALT);
+    assert!(matches!(r.app.dialog, Some(super::Dialog::PasteAttributes)));
+    r.step(vec![]);
+    r.step(vec![]);
+    let p = r.find_all("Speed").pop().unwrap(); // the window's, on top
+    r.drag(p, p);
+    key(&mut r, Key::Enter, Modifiers::NONE);
+    assert!(r.app.dialog.is_none() && r.app.prefs.paste.speed);
+    let (c, s) = (clip(&r, next), clip(&r, ClipRef { kind: Kind::Audio, ..next }));
+    assert_eq!((c.rate.points.len(), r.app.undo.len()), (2, undo + 1));
+    near(c.file_range().1, 6 * SEC);
+    assert_eq!(s.volume_keys.keys[0].v, -6.0);
+    near(s.rate.file(s.volume_keys.keys[0].t), 4 * SEC);
+    // A plain speed takes the ramp away again.
+    r.app.change_speed(&[v], 1.0);
+    near(clip(&r, v).len(), 8 * SEC);
+    assert!(clip(&r, v).rate.is_normal());
+}
+
+/// Speeds on several clips at once, on halves that were slipped, on ramps that are there already, and backwards.
+#[test]
+fn ramps_hold_together_on_awkward_clips() {
+    let mut r = rig("awkward-ramps");
+    let near = |a: i64, b: i64| assert!((a - b).abs() < SEC / 20, "{a} {b}");
+    let get = |r: &Rig, x: ClipRef| r.app.timeline.get(x).unwrap().clone();
+    let v = |track, start: i64| ClipRef { kind: Kind::Video, track, start: start * SEC };
+    // The first clip's ramp moves the second, which is still waiting for its own.
+    let clip = |media, start: i64, a: i64, b: i64, link| Clip { media, start: start * SEC, src_in: a * SEC, src_out: b * SEC, link, ..Clip::default() };
+    r.app.timeline.video.resize_with(2, Default::default);
+    r.app.timeline.audio.resize_with(2, Default::default);
+    r.app.timeline.video[0].clips = vec![clip(0, 5, 0, 5, 0)];
+    r.app.timeline.video[1].clips = vec![clip(1, 4, 0, 6, 7)];
+    r.app.timeline.audio[1].clips = vec![clip(1, 10, 6, 9, 7)];
+    r.app.timeline.solo.0 = true;
+    r.app.selection = vec![v(0, 5), v(1, 4)];
+    r.app.speed_ramp(&[v(0, 5), v(1, 4)], &[0.5, 2.0]);
+    assert!((0..2).all(|t| r.app.timeline.video[t].clips[0].rate.points.len() == 2), "both have it");
+    assert_eq!(r.app.selection.len(), 2);
+
+    // Sound slipped by a second stays a second off.
+    let mut r = rig("slipped-ramp");
+    put(&mut r, 0, 0, (0, 8), 0, 0);
+    let (pic, snd) = (v(0, 0), ClipRef { kind: Kind::Audio, ..v(0, 0) });
+    let c = r.app.timeline.get_mut(snd).unwrap();
+    (c.src_in, c.src_out) = (SEC, 9 * SEC);
+    r.app.speed_ramp(&[pic], &[0.5, 2.0]);
+    let (a, b) = (get(&r, pic), get(&r, snd));
+    for t in [0, 1, 3, 5, 6] {
+        near(b.look_at(t * SEC) - a.look_at(t * SEC), SEC);
+    }
+    // One more point in a gentle ramp: just as long.
+    let len = a.len();
+    r.app.timeline_mon.playhead = len / 4;
+    r.app.add_speed_point(&[pic]);
+    let a = get(&r, pic);
+    assert_eq!(a.rate.points.len(), 3);
+    near(a.len(), len);
+
+    // Pasted from one backwards clip to a longer one: a point one second after the start stays there.
+    let mut r = rig("backwards-ramp");
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    put(&mut r, 1, 20, (0, 10), 0, 0);
+    r.app.change_speed(&[v(0, 0)], -1.0);
+    r.app.timeline_mon.playhead = SEC;
+    r.app.add_speed_point(&[v(0, 0)]);
+    r.app.selection = vec![v(0, 0)];
+    let ctx = r.ctx().clone();
+    r.app.copy_clips(&ctx);
+    r.app.selection = vec![v(0, 20)];
+    r.app.paste_speed();
+    let c = get(&r, v(0, 20));
+    assert!(c.rate.speed < 0.0);
+    near(c.rate.file_points()[0].0, 9 * SEC);
+}
+
+/// Clips over each other get their new length together: what follows moves once, by the longest.
+#[test]
+fn durations_of_stacked_clips_leave_no_gap() {
+    let mut r = rig("stacked-duration");
+    put(&mut r, 0, 0, (0, 10), 0, 0);
+    put(&mut r, 1, 10, (0, 10), 0, 0);
+    let clip = Clip { media: 3, src_out: 3 * SEC, ..Clip::default() };
+    r.app.timeline.video.resize_with(2, Default::default);
+    r.app.timeline.video[1].clips = vec![clip];
+    r.app.prefs.ripple_duration = true;
+    r.app.selection = vec![ClipRef { kind: Kind::Video, track: 0, start: 0 }, ClipRef { kind: Kind::Video, track: 0, start: 10 * SEC }, ClipRef { kind: Kind::Video, track: 1, start: 0 }];
+    r.app.change_duration("5:00");
+    assert_eq!(row(&r, Kind::Video, 0), [(0, 0.0, 5.0), (1, 5.0, 10.0)]);
+    assert_eq!(row(&r, Kind::Audio, 0), [(0, 0.0, 5.0), (1, 5.0, 10.0)]);
+    assert_eq!(row(&r, Kind::Video, 1), [(3, 0.0, 5.0)]);
 }

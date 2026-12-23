@@ -12,7 +12,10 @@ use super::keys::{KEYS_W, Lane, around, key_buttons, key_menu};
 use super::widgets::{LINE, STRIP, bare, dial, empty_state, grid_drag, middle_drag, node_grid, pane, pressed_in, round_fill, round_stroke, section_head, snap, split_line, strip, title, tool_button, wire};
 use super::{ACCENT, App, DragMedia, Msg};
 use crate::carry::Shot;
-use crate::comp::{Adapt, Blend, Combine, Comp, FxPart, Img, Node, Op, PlanarOp, PointOp, SHAPE};
+use crate::flow::Fill;
+use crate::monitor::Fps;
+use crate::player::{Layer, Reels, Seg, Stack};
+use crate::comp::{Adapt, Blend, Combine, Comp, FRAME, FxPart, Img, Node, Op, PlanarOp, PointOp, SHAPE};
 use crate::decode::{Decoder, VIDEO, VideoOut};
 use crate::mf;
 use crate::fx::Fx;
@@ -93,6 +96,7 @@ fn tint(op: &Op) -> Color32 {
             _ => Color32::from_rgb(112, 92, 48),
         },
         Op::Dissolve { .. } => Color32::from_rgb(56, 90, 138),
+        Op::Stretch { .. } => Color32::from_rgb(128, 78, 44),
         Op::Invert => Color32::from_rgb(124, 68, 68),
         Op::ChromaKey { .. } | Op::LumaKey { .. } | Op::Smart(_) => Color32::from_rgb(70, 110, 60),
         Op::ColorCorrect { .. } | Op::ColorSpace(_) => Color32::from_rgb(124, 68, 68),
@@ -154,7 +158,7 @@ pub(super) fn shutter_ui(ui: &mut egui::Ui, shutter: &mut i64, fps: crate::monit
 /// The Add Node menu.
 fn add_menu(ui: &mut egui::Ui, comp: &mut Comp, sel: Option<u32>, pos: [f32; 2]) -> Option<u32> {
     let mut added = None;
-    for cat in ["Generate", "Composite", "Transform", "Warp", "Filter", "Blur", "Light", "Stylize", "Texture", "Repair", "Color", "Looks", "Matte", "Mask", "Tracking"] {
+    for cat in ["Generate", "Composite", "Transform", "Time", "Warp", "Filter", "Blur", "Light", "Stylize", "Texture", "Repair", "Color", "Looks", "Matte", "Mask", "Tracking"] {
         ui.menu_button(cat, |ui| {
             ui.set_max_height(520.0);
             for (c, op) in Op::catalog() {
@@ -372,7 +376,7 @@ impl App {
         let at = [(240.0 - self.comp_pan.x) / self.comp_zoom.max(0.1), (160.0 - self.comp_pan.y) / self.comp_zoom.max(0.1)];
         // One click for the nodes used most; the rest are in the menu.
         strip(ui, |ui| {
-            let common = ["Background", "Gradient", "Text", "", "Merge", "Transform", "Camera Shake", "Blur", "Color Correct", "", "Rectangle", "Ellipse", "Polygon", "Chroma Key", "", "Tracker", "Planar Tracker"];
+            let common = ["Background", "Gradient", "Text", "", "Merge", "Transform", "Camera Shake", "Time Stretcher", "Blur", "Color Correct", "", "Rectangle", "Ellipse", "Polygon", "Chroma Key", "", "Tracker", "Planar Tracker"];
             let w = common.iter().map(|n| if n.is_empty() { 9.0 } else { 26.0 } + ui.spacing().item_spacing.x).sum::<f32>();
             ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
             for n in common {
@@ -869,15 +873,15 @@ impl App {
         }
         self.status = format!("Copied {} node(s)", nodes.len());
         ctx.copy_text(self.status.clone()); // see `copy_clips`
-        self.node_board = (nodes, self.timeline.get(r).map_or(0, |c| c.file_range().0));
+        self.node_board = (nodes, self.timeline.get(r).map_or_else(Default::default, |c| (c.file_range().0, c.first())));
     }
 
     /// Paste the copied nodes: a single one is wired to the selected node as if it was added there. `at`: loose, there.
     pub(super) fn paste_nodes(&mut self, at: Option<[f32; 2]>) {
         let Some(r) = self.look_clip().filter(|_| !self.node_board.0.is_empty()) else { return };
         let (mut comp, (mut nodes, from)) = (self.comp_of(r), self.node_board.clone());
-        let d = self.timeline.get(r).map_or(0, |c| c.file_range().0) - from;
-        nodes.iter_mut().for_each(|n| n.shift(d));
+        let to = self.timeline.get(r).map_or(from, |c| (c.file_range().0, c.first()));
+        nodes.iter_mut().for_each(|n| n.shift(to.0 - from.0, from.1, to.1));
         let corner: [f32; 2] = std::array::from_fn(|i| nodes.iter().map(|n| n.pos[i]).fold(f32::MAX, f32::min));
         let by = at.map_or([24.0, 48.0], |at| std::array::from_fn(|i| snap(at[i] - corner[i])));
         let ids = comp.paste(&nodes, by);
@@ -949,7 +953,7 @@ impl App {
             ui.add_space(6.0);
         }
         // Edit the values as they are at the playhead; `edit_at` turns changes to animated ones into keys.
-        let kt = fps.snap(t);
+        let kt = self.key_time(r, &node.op, self.timeline_mon.playhead);
         let mut op = node.op_at(kt).into_owned();
         let mut reset = None;
         if clip_fx && section_head(ui, "Transform", "Position, zoom, rotation and flips back to default, keyframes too") {
@@ -971,7 +975,7 @@ impl App {
                         *shift = fps.time_of(frame) - from;
                     }
                 });
-                ui.weak("Runs along with the clip; its first and last frames hold. Its sound isn't played, and trackers don't see it.");
+                ui.weak("Runs along with the clip; its first and last frames hold. Its sound isn't played.");
             }
             Op::ColorSpace(c) => super::color::cst_ui(ui, c),
             Op::MediaOut => {
@@ -1027,6 +1031,16 @@ impl App {
             }
             Op::Fx(f) => fx_colors(ui, f),
             Op::Text(t) => text_ui(ui, t),
+            Op::Stretch { fill, .. } => {
+                combo(ui, "Between frames", fill, &[(Fill::Flow, "Optical Flow"), (Fill::Blend, "Blend"), (Fill::Nearest, "Repeat")]);
+                ui.weak(match fill {
+                    Fill::Flow => "Makes the pictures between two frames by following what moves. The smoothest slow motion.",
+                    Fill::Blend => "Fades from each frame to the next. Quicker, but movement looks double.",
+                    Fill::Nearest => "Shows each frame again until the next one.",
+                });
+                ui.weak("Source Frame is the frame of the clip shown at the playhead. Fewer frames between two keys is slower, the same frame twice holds, going down plays backwards.")
+                    .on_hover_text("0 is the clip's first frame. A new node has keys at the clip's first and last frame, so nothing changes until you set others. Picture only: the clip keeps its length and sound. Everything wired in before this node is shown at that frame too, keyframes included.");
+            }
             Op::Smart(m) => smart_go = self.smart_ui(ui, m, r),
             Op::Rectangle(s) => {
                 ui.horizontal(|ui| {
@@ -1199,6 +1213,11 @@ impl App {
                     n => n,
                 };
                 let default = defaults.iter().find(|d| d.0 == p.name).map_or(*p.value, |d| d.1);
+                if p.name == FRAME {
+                    ui.label(label);
+                    ui.add(egui::DragValue::new(p.value).speed(0.2).range(p.range).max_decimals(2)).on_hover_text("Drag, or click to type");
+                    return;
+                }
                 dial(ui, label, p.value, p.range, log, default);
             });
         }
@@ -1318,6 +1337,56 @@ impl App {
         let sel = texts.iter().find(|t| Some(t.0) == self.comp_sel).or(texts.first()).map(|t| t.0);
         let sel = sel.unwrap_or_else(|| comp.inspector()); // only saved once it's dragged
         self.overlays(ui, resp, rect, img, r, comp, sel);
+    }
+
+    /// Dynamic Zoom's start and end over the whole picture: drag inside a box to move it, a corner to size it.
+    pub(super) fn zoom_overlay(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect, r: ClipRef) {
+        use crate::timeline::Zoom;
+        let (Some(img), Some(zoom)) = (self.clip_rect(r, rect), self.timeline.get(r).and_then(|c| c.zoom)) else { return };
+        let place = |z: &Zoom| z.parts().map(|(m, size)| Rect::from_center_size(img.min + vec2(m[0], m[1]) * img.size(), img.size() / size));
+        let boxes = place(&zoom);
+        let corners = |b: Rect| [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom()];
+        // The end first: where both are the same, that's the one to pull away. Inside both, the smaller one.
+        let near = |p: Pos2| {
+            let corner = [1, 0].into_iter().flat_map(|i| corners(boxes[i]).map(|c| (i, c.distance(p)))).filter(|c| c.1 < 14.0).min_by(|a, b| a.1.total_cmp(&b.1));
+            let inside = || [1, 0].into_iter().filter(|&i| boxes[i].contains(p)).min_by(|&a, &b| boxes[a].area().total_cmp(&boxes[b].area()));
+            corner.map(|c| (c.0, true)).or_else(|| inside().map(|i| (i, false)))
+        };
+        let painter = ui.painter().with_clip_rect(rect);
+        for (b, (name, color)) in boxes.into_iter().zip([("Start", Color32::from_rgb(90, 200, 110)), ("End", Color32::from_rgb(230, 85, 75))]) {
+            painter.rect_stroke(b, 0.0, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+            for p in corners(b) {
+                painter.circle(p, 5.0, Color32::from_black_alpha(120), Stroke::new(1.5, color));
+            }
+            // At opposite corners, so both can be read where the boxes are the same.
+            let (at, align) = if name == "Start" { (b.left_top() + vec2(9.0, 7.0), egui::Align2::LEFT_TOP) } else { (b.right_bottom() - vec2(9.0, 7.0), egui::Align2::RIGHT_BOTTOM) };
+            painter.text(at + vec2(1.0, 1.0), align, name, egui::FontId::proportional(13.0), Color32::from_black_alpha(200));
+            painter.text(at, align, name, egui::FontId::proportional(13.0), color);
+        }
+        let id = resp.id.with("zoom");
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(p) = ui.input(|i| i.pointer.press_origin())
+        {
+            ui.data_mut(|d| d.insert_temp(id, near(p).map(|(i, size)| (i, size, zoom, p))));
+        }
+        let held = ui.data(|d| d.get_temp::<Option<(usize, bool, Zoom, Pos2)>>(id)).flatten().filter(|_| resp.dragged_by(egui::PointerButton::Primary));
+        if let Some((_, sizing)) = held.map(|h| (h.0, h.1)).or(resp.hover_pos().and_then(near)) {
+            ui.ctx().set_cursor_icon(if sizing { egui::CursorIcon::Crosshair } else { egui::CursorIcon::Move });
+        }
+        if let (Some((i, sizing, start, from)), Some(p)) = (held, resp.interact_pointer_pos()) {
+            let ((mid, size), c, by) = (start.parts()[i], place(&start)[i].center(), (p - from) / img.size());
+            let new = if sizing { (mid, (size * from.distance(c) / p.distance(c).max(1.0)).clamp(1.0, 4.0)) } else { ([mid[0] + by.x, mid[1] + by.y], size) };
+            let mut z = start;
+            *(if i == 0 { &mut z.from } else { &mut z.to }) = new;
+            let kept = z.parts()[i]; // so the inspector shows where it really is
+            *(if i == 0 { &mut z.from } else { &mut z.to }) = kept;
+            if z != zoom {
+                self.look_before.get_or_insert_with(|| self.timeline.clone());
+                if let Some(c) = self.timeline.get_mut(r) {
+                    c.zoom = Some(z);
+                }
+            }
+        }
     }
 
     /// On-screen controls for the selected node: a box to move, size and turn a picture, tracker boxes, planar corners.
@@ -1733,7 +1802,7 @@ impl App {
             return;
         }
         let Some(c) = self.timeline.get_mut(r) else { return };
-        let (start, src_in, rate) = (c.start, c.src_in, c.rate);
+        let (start, src_in, rate) = (c.start, c.src_in, c.rate.clone());
         let mut follow = None;
         if let TrackMsg::Mask(t, span, mask) = m {
             let found = match target {
@@ -1795,7 +1864,18 @@ fn run_track(path: &Path, comp: &Comp, target: Target, op: &Op, tracker: &mut sm
     };
     // A tracker sees what arrives at its Background input.
     // A colour node's mask sees the finished composition.
-    let look = |time: i64, rgba: Vec<u8>| {
+    // With other files or other moments in what it sees, that's put together as the viewer does.
+    let view = if let Target::Node(id) = target { comp.node(id).and_then(|n| n.inputs.first().copied().flatten()) } else { None };
+    let sees = view.is_some() || !matches!(target, Target::Node(_));
+    let mut mixed = (sees && (comp.stretches(view) || comp.needs(view, 0).iter().any(|n| n.path.is_some()))).then(|| {
+        let seg = Seg { path: Some(path.to_path_buf()), comp: Some(Arc::new(comp.clone())), view, ..Seg::default() };
+        (Reels::new(None, max_width), Stack { size: (w as u32, h as u32), fps: Fps(30, 1), phase: 0, layers: vec![Layer { seg, ..Layer::default() }] })
+    });
+    let mut look = |time: i64, rgba: Vec<u8>| {
+        if let Some((reels, stack)) = &mut mixed {
+            // What can't be decoded was told by the viewer.
+            return stack.render(reels, time, w, h).map_or(rgba, |i| i.to_rgba());
+        }
         let img = Img::from_rgba(&rgba, w, h);
         match target {
             Target::Node(id) => comp.input_image(id, 0, &img, time).to_rgba(),
@@ -1803,7 +1883,7 @@ fn run_track(path: &Path, comp: &Comp, target: Target, op: &Op, tracker: &mut sm
             _ => comp.render(img, time, None).to_rgba(),
         }
     };
-    let gray = |time: i64, rgba: Vec<u8>| Gray::from_rgba(&look(time, rgba), w, h, channel);
+    let mut gray = |time: i64, rgba: Vec<u8>| Gray::from_rgba(&look(time, rgba), w, h, channel);
 
     // The frame on screen at `from`, and (going forward) the one after it.
     dec.seek(from).map_err(e)?;
@@ -2159,6 +2239,18 @@ pub(super) mod tests {
         assert_eq!(pts.len(), 20);
         let (first, last) = (pts[0], pts[19]);
         assert!(((last[0] - first[0]) - 19.0 * dx).abs() < 2.0 / 960.0 && ((last[1] - first[1]) - 19.0 * dy).abs() < 2.0 / 540.0, "stabilizer: {first:?} → {last:?}");
+
+        // Behind a Time Stretcher at half speed everything goes half as far.
+        let mut comp = Comp::new();
+        let slow = comp.stretch(0.5, Fill::Flow);
+        let id = comp.add(Op::Tracker(PointTrack::default()), [0.0; 2]);
+        comp.connect(comp.nodes[0].id, slow, 0);
+        comp.connect(slow, id, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_track(&path, &comp, Target::Node(id), &comp.node(id).unwrap().op, &mut smart::Tracker::default(), 0, (0, 20 * SEC / 30), true, true, &tx, &egui::Context::default(), &Arc::new(AtomicBool::new(false))).unwrap();
+        let pts: Vec<[f32; 2]> = rx.try_iter().filter_map(|m| if let Msg::Track(_, TrackMsg::Point(_, p)) = m { Some(p) } else { None }).collect();
+        assert_eq!(pts.len(), 20);
+        assert!((pts[19][0] - pts[0][0] - 9.5 * dx).abs() < 1.5 / 960.0, "{:?} → {:?}", pts[0], pts[19]);
 
         // Planar tracker, backward from the last frame: the area moves the other way, and H stays a pure shift.
         let planar = Planar { motion: Motion::Perspective, ..Planar::default() };

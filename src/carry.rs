@@ -6,11 +6,11 @@ use crate::comp::par_chunks;
 use crate::smart::N;
 
 /// A picture's brightness at full size, half, a quarter ...
-pub struct Planes(Vec<Plane>);
+pub struct Planes(pub Vec<Plane>);
 
-struct Plane {
-    w: usize,
-    h: usize,
+pub struct Plane {
+    pub w: usize,
+    pub h: usize,
     px: Vec<u8>,
 }
 
@@ -18,6 +18,10 @@ impl Planes {
     pub fn of(rgba: &[u8], w: usize, h: usize) -> Self {
         let mut px = vec![0u8; w * h];
         par_chunks(&mut px, w, |y, row| row.iter_mut().zip(rgba[y * w * 4..].chunks_exact(4)).for_each(|(o, p)| *o = ((54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32) >> 8) as u8));
+        Self::from_luma(px, w, h)
+    }
+
+    pub fn from_luma(px: Vec<u8>, w: usize, h: usize) -> Self {
         let mut all = vec![Plane { w, h, px }];
         while let Some(p) = all.last().filter(|p| p.w.min(p.h) >= 100) {
             let (w, h) = (p.w / 2, p.h / 2);
@@ -34,7 +38,7 @@ impl Planes {
 
 impl Plane {
     /// Between pixels, whose centres are whole numbers here.
-    fn at(&self, x: f32, y: f32) -> f32 {
+    pub fn at(&self, x: f32, y: f32) -> f32 {
         let (x, y) = (x.clamp(0.0, (self.w - 1) as f32), y.clamp(0.0, (self.h - 1) as f32));
         let (x0, y0, fx, fy) = (x as usize, y as usize, x.fract(), y.fract());
         let line = |y: usize| {
@@ -55,7 +59,7 @@ pub struct Motion {
     w: usize,
     h: usize,
     /// How far each moved, in pixels of the level, and how badly it matches there (levels of brightness a pixel).
-    to: Vec<([f32; 2], f32)>,
+    pub to: Vec<([f32; 2], f32)>,
 }
 
 impl Motion {
@@ -107,28 +111,27 @@ impl Motion {
                     *o = (start.map(|v| v as f32), 0.0);
                     continue;
                 }
-                // How badly the block matches `v` away; smooth movement is likelier.
-                let cost = |v: [i32; 2]| -> u32 {
+                // How badly the block matches `v` away; smooth movement is likelier. Worse than `most` is as good as MAX.
+                let cost = |v: [i32; 2], most: u32| -> u32 {
                     let (tx, ty) = (x as i32 + v[0], y as i32 + v[1]);
                     if tx < 0 || ty < 0 || tx as usize + side > b.w || ty as usize + side > b.h {
                         return u32::MAX;
                     }
-                    let mut sum = 0u32;
+                    let mut sum = ((v[0] - start[0]).abs() + (v[1] - start[1]).abs()) as u32 * (side * side) as u32 / 48;
                     for r in 0..side {
+                        if r % 4 == 0 && sum >= most {
+                            return u32::MAX;
+                        }
                         let (p, q) = (&a.px[(y + r) * a.w + x..][..side], &b.px[(ty as usize + r) * b.w + tx as usize..][..side]);
                         sum += p.iter().zip(q).map(|(p, q)| p.abs_diff(*q) as u32).sum::<u32>();
                     }
-                    sum + ((v[0] - start[0]).abs() + (v[1] - start[1]).abs()) as u32 * (side * side) as u32 / 48
+                    sum
                 };
                 let mut best = (u32::MAX, start);
-                let mut tried: Vec<[i32; 2]> = Vec::with_capacity(24);
-                let mut check = |v: [i32; 2], best: &mut (u32, [i32; 2])| {
-                    if !tried.contains(&v) {
-                        tried.push(v);
-                        let c = cost(v);
-                        if c < best.0 {
-                            *best = (c, v);
-                        }
+                let check = |v: [i32; 2], best: &mut (u32, [i32; 2])| {
+                    let c = if v == best.1 && best.0 < u32::MAX { u32::MAX } else { cost(v, best.0) };
+                    if c < best.0 {
+                        *best = (c, v);
                     }
                 };
                 if before.is_none() {
@@ -149,7 +152,7 @@ impl Motion {
                 if exact && best.0 < u32::MAX {
                     // The lowest point of the curve through this and its neighbours.
                     for k in 0..2 {
-                        let side = |d: i32| cost(if k == 0 { [v[0] + d, v[1]] } else { [v[0], v[1] + d] });
+                        let side = |d: i32| cost(if k == 0 { [v[0] + d, v[1]] } else { [v[0], v[1] + d] }, u32::MAX);
                         let (l, c, r) = (side(-1), best.0 as f32, side(1));
                         if l < u32::MAX && r < u32::MAX {
                             let bend = l as f32 + r as f32 - 2.0 * c;
@@ -177,7 +180,7 @@ fn trust(off: f32) -> f32 {
 }
 
 /// Badly matched: brightness this far off, a pixel.
-const BAD: f32 = 14.0;
+pub const BAD: f32 = 14.0;
 
 /// The certainties (`N`×`N`) of a `w`×`h` picture between two others. `near`: each one's movement, its certainties and how
 /// near it is (0..1). False: the model should look at this one itself.

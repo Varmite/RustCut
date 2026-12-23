@@ -66,6 +66,22 @@ impl Curve {
         })
     }
 
+    /// After its times were mirrored: put the keys in order, each part between two still going its own way. `frame`: how long
+    /// one is.
+    pub fn turn_round(&mut self, frame: i64) {
+        self.keys.reverse();
+        for i in 0..self.keys.len() {
+            self.keys[i].interp = self.keys.get(i + 1).map_or(Interp::Linear, |k| k.interp);
+        }
+        // A held value came before the jump, now it comes right after it.
+        for i in (1..self.keys.len()).rev() {
+            let (a, b) = (self.keys[i - 1], self.keys[i]);
+            if a.interp == Interp::Hold && a.v != b.v && b.t - a.t > frame {
+                self.keys.insert(i, Key { t: a.t + frame, v: b.v, interp: Interp::Hold });
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
@@ -90,6 +106,19 @@ impl Curve {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turned_round_it_goes_the_same_ways() {
+        let key = |t, v, interp| Key { t, v, interp };
+        let mut c = Curve { keys: vec![key(0, 0.0, Interp::Linear), key(10, 5.0, Interp::Hold), key(20, 9.0, Interp::Smooth), key(30, 1.0, Interp::Linear)] };
+        let was = c.clone();
+        c.keys.iter_mut().for_each(|k| k.t = 30 - k.t);
+        c.turn_round(1);
+        assert!(c.keys.windows(2).all(|k| k[0].t < k[1].t));
+        for t in 0..=30 {
+            assert!((c.value(30 - t).unwrap() - was.value(t).unwrap()).abs() < 1e-3 || (20..30).contains(&t), "{t}");
+        }
+    }
 
     #[test]
     fn curves_interpolate_each_way() {

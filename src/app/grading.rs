@@ -6,15 +6,15 @@ use std::sync::Arc;
 
 use eframe::egui::{self, TextureHandle, TextureOptions};
 
-use super::{App, Page};
-use crate::grade::{Grade, Join, Qualifier, Window};
-use crate::monitor::image;
-use crate::player::{Frame, Player, Seg, shrink};
+use super::{App, Msg, Page};
+use crate::grade::{Grade, Join, Qualifier, Window, colours};
+use crate::monitor::{Fps, image};
+use crate::player::{Frame, Player, Program, Seg, shrink, still_img};
 use crate::timeline::{Clip, ClipRef, Kind, SEC};
 
 /// The menu of what `color_action` does, with lines between groups (""). The names can be shorter here than in
 /// the list of shortcuts.
-const MENU: [(&str, &str); 35] = [
+const MENU: [(&str, &str); 36] = [
     ("add_node", "Add Serial Node"),
     ("node_before", "Add Serial Node Before"),
     ("node_append", "Append Node"),
@@ -23,6 +23,7 @@ const MENU: [(&str, &str); 35] = [
     ("node_circle", "Add Node with Circle Window"),
     ("node_rect", "Add Node with Rectangle Window"),
     ("", ""),
+    ("auto_color", "Auto Color"),
     ("node_toggle", "Enable / Disable Node"),
     ("nodes_toggle", "Enable / Disable All Nodes"),
     ("node_prev", "Previous Node"),
@@ -69,6 +70,16 @@ pub enum Pick {
     White,
 }
 
+/// What Shot Match takes as its example.
+#[derive(Clone, Copy)]
+pub enum Like {
+    Clip(ClipRef),
+    Still(usize),
+}
+
+/// Clips as they were, the grade worked out for each, and the node of it to select.
+pub type Found = Vec<(ClipRef, Clip, Grade, usize)>;
+
 impl Pick {
     pub fn qualifies(self) -> bool {
         !matches!(self, Pick::Balance | Pick::Black | Pick::White)
@@ -78,6 +89,8 @@ impl Pick {
 /// The Color page's own state.
 #[derive(Default)]
 pub struct Desk {
+    /// Shot Match was picked: done once this frame's edits are stored.
+    pub like: Option<Like>,
     /// Clips picked in the strip. It counts while the one at the playhead is among them.
     pub picked: Vec<ClipRef>,
     /// A grade (and the file it was made on) for the picked clips, once this frame's edits are stored.
@@ -420,6 +433,145 @@ impl App {
         true
     }
 
+    /// Clip `r` by itself with this grade (an adjustment clip: over the tracks below), and when to look at it.
+    pub(super) fn by_itself(&mut self, r: ClipRef, grade: Grade) -> Option<(Program, i64)> {
+        let now = self.timeline_mon.playhead;
+        let mut tl = self.timeline.clone();
+        tl.video.truncate(r.track + 1);
+        tl.audio.clear();
+        let track = tl.video.last_mut()?;
+        track.off = false;
+        track.clips.retain(|c| c.start == r.start);
+        let c = track.clips.first_mut()?;
+        (c.disabled, c.fade_in, c.fade_out, c.trans_in, c.trans_out, c.blend) = (false, 0, 0, None, None, Default::default());
+        c.grade = Some(Arc::new(grade));
+        let t = if (c.start..c.end()).contains(&now) { now } else { c.start + c.len() / 2 };
+        if !c.adjust {
+            tl.video[..r.track].iter_mut().for_each(|t| t.clips.clear());
+        }
+        let all = std::mem::replace(&mut self.timeline, tl);
+        let p = self.output_program();
+        self.timeline = all;
+        Some((p, t))
+    }
+
+    /// How big a picture to measure, and the timeline's frame rate.
+    fn measure_size(&self) -> ((u32, u32), Fps) {
+        let [w, h] = self.canvas().unwrap_or([1920, 1080]);
+        let k = (320.0 / w.max(h).max(1) as f32).min(1.0);
+        let s = |v: u32| ((v as f32 * k) as u32).max(2);
+        ((s(w), s(h)), self.fps())
+    }
+
+    /// Balance node `sel` of a clip's grade from what it receives.
+    fn auto_color(&mut self, r: ClipRef, mut g: Grade, sel: usize, ctx: &egui::Context) {
+        if self.timeline.video[r.track].locked {
+            return self.status = "This clip's track is locked".into();
+        }
+        if g.node_mut(sel).cst.is_some() {
+            return self.status = "This node converts a colour space; pick another one to balance".into();
+        }
+        let (size, fps) = self.measure_size();
+        let (Some(c), Some((p, t))) = (self.timeline.get(r).cloned(), self.by_itself(r, g.before(sel).unwrap_or_default())) else { return };
+        self.status = "Looking at the picture…".into();
+        self.on_thread(ctx, move |tl| match still_img(&p, t, size, fps) {
+            Ok(f) if g.node_mut(sel).auto(&colours(&f.bare_rgba(), f.w)) => Msg::Graded(tl, vec![(r, c, g, sel)], 0),
+            Ok(_) => Msg::Note("There's too little in this picture to balance".into()),
+            Err(e) => Msg::Note(e),
+        });
+    }
+
+    /// Give the picked clips, or the one at the playhead, a node that makes them look like `like`.
+    pub(super) fn shot_match(&mut self, like: Like, ctx: &egui::Context) {
+        let mut to = self.desk.picked.clone();
+        if to.is_empty() {
+            to.extend(self.look_clip());
+        }
+        to.retain(|r| !self.timeline.video[r.track].locked && !matches!(like, Like::Clip(l) if l == *r));
+        if to.is_empty() {
+            return self.status = "Move the playhead to the clip to change, or Ctrl+click several (not on a locked track)".into();
+        }
+        let (size, fps) = self.measure_size();
+        let (mut seen, mut shot) = (Vec::new(), None);
+        match like {
+            Like::Still(i) => match self.stills.get(i) {
+                Some(s) => {
+                    let (px, w) = self.still_rgba(s);
+                    seen = colours(&px, w);
+                }
+                None => return,
+            },
+            Like::Clip(l) => {
+                let grade = self.grade_of(l);
+                shot = self.by_itself(l, grade);
+            }
+        }
+        let mut jobs = Vec::new();
+        for r in to {
+            let Some(c) = self.timeline.get(r).cloned() else { continue };
+            let mut g = self.grade_of(r);
+            let last = g.more.len();
+            let n = g.node_mut(last);
+            // The node of an earlier match, or one nobody has touched, is used again.
+            let again = n.join == Join::Serial && (n.label == "Match" || n.label.is_empty() && !n.off && n.settings() == Grade::default());
+            let at = if again { last } else {
+                g.insert_node(last + 1, Grade::default());
+                super::color::seat(&mut g, last + 1);
+                last + 1
+            };
+            if let Some((p, t)) = self.by_itself(r, g.before(at).unwrap_or_default()) {
+                jobs.push((r, c, g, at, p, t));
+            }
+        }
+        self.status = "Looking at the pictures…".into();
+        self.on_thread(ctx, move |tl| {
+            let work = || -> Result<(Found, usize), String> {
+                if let Some((p, t)) = shot {
+                    let f = still_img(&p, t, size, fps)?;
+                    seen = colours(&f.bare_rgba(), f.w);
+                }
+                let (mut found, all) = (Vec::new(), jobs.len());
+                for (r, c, mut g, at, p, t) in jobs {
+                    // A clip that can't be measured doesn't spoil it for the others.
+                    let Some(new) = still_img(&p, t, size, fps).ok().and_then(|f| Grade::matched(&colours(&f.bare_rgba(), f.w), &seen)) else { continue };
+                    let n = g.node_mut(at);
+                    // What was added to the node of an earlier match (a window, effects) stays.
+                    *n = Grade { label: "Match".into(), off: false, lift: new.lift, gamma: new.gamma, gain: new.gain, saturation: new.saturation, ..n.level() };
+                    found.push((r, c, g, at));
+                }
+                let failed = all - found.len();
+                if found.is_empty() { Err("There's too little in these pictures to match".into()) } else { Ok((found, failed)) }
+            };
+            work().map_or_else(Msg::Note, |(found, failed)| Msg::Graded(tl, found, failed))
+        });
+    }
+
+    /// Grades worked out from the picture have arrived. One undo step.
+    pub(super) fn on_graded(&mut self, tl: usize, found: Found, failed: usize) {
+        let (before, all, mut n) = (self.timeline.clone(), found.len(), 0);
+        for (r, c, g, node) in found {
+            if tl != self.current_tl || self.timeline.get(r) != Some(&c) || self.timeline.video[r.track].locked {
+                continue;
+            }
+            if self.look_clip() == Some(r) {
+                self.color_node = node;
+            }
+            self.set_grade(r, g);
+            n += 1;
+        }
+        // At once: another result in this frame would make its undo step first.
+        self.look_before = None;
+        self.commit(before);
+        self.status = match (n, all) {
+            (1, 1) => "Graded from the picture".into(),
+            (n, all) if n == all => format!("{n} clips graded from the picture"),
+            _ => format!("{n} of {all} clips graded; the others were changed meanwhile"),
+        };
+        if failed > 0 {
+            self.status += &format!("; {failed} had no picture to measure");
+        }
+    }
+
     fn node_action(&mut self, id: &str, delete: bool, ctx: &egui::Context) {
         let Some(r) = self.look_clip() else {
             return self.status = "Move the playhead over a clip first".into();
@@ -456,6 +608,7 @@ impl App {
                 return;
             }
             "grab_still" => return self.grab_still(&g),
+            "auto_color" => return self.auto_color(r, g, sel, ctx),
             "add_node" => self.add_color_node(&mut g, Grade::default()),
             "node_before" => {
                 let at = g.group(sel).start;

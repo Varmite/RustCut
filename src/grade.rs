@@ -432,6 +432,46 @@ pub fn puck(rgb: [f32; 3]) -> [f32; 2] {
     [rgb[2] * 2.0 / 1.8556, rgb[0] * 2.0 / 1.5748]
 }
 
+fn luma(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// Some 8000 of the colours of a picture `w` wide for `auto` and `matched`, without the black bars round it and what's
+/// cut out of it.
+pub fn colours(rgba: &[u8], w: usize) -> Vec<[f32; 3]> {
+    let lit = |x: usize, y: usize| { let p = &rgba[(y * w + x) * 4..][..4]; p[3] > 25 && p[..3].iter().any(|v| *v > 2) };
+    let h = rgba.len() / 4 / w.max(1);
+    let ends = |mut on: Vec<usize>| { let last = on.pop().unwrap_or(0); on.first().copied().unwrap_or(last)..last + 1 };
+    let ys = ends((0..h).filter(|&y| (0..w).any(|x| lit(x, y))).collect());
+    let xs = ends((0..w).filter(|&x| (0..h).any(|y| lit(x, y))).collect());
+    // An odd step, so it doesn't keep hitting the same columns.
+    let step = (xs.len() * ys.len()).div_ceil(8000) | 1;
+    ys.flat_map(|y| xs.clone().map(move |x| (y * w + x) * 4)).step_by(step).filter_map(|i| rgba.get(i..i + 4)).filter(|p| p[3] > 25).map(|p| [p[0], p[1], p[2]].map(|v| v as f32 / 255.0)).collect()
+}
+
+/// The values at these shares of `v` in order. It mustn't be empty.
+fn quantiles<const N: usize>(mut v: Vec<f32>, at: [f32; N]) -> [f32; N] {
+    v.sort_unstable_by(f32::total_cmp);
+    at.map(|q| v[((v.len() - 1) as f32 * q) as usize])
+}
+
+/// How far the colours spread round their mean, brightness aside.
+fn variety(px: &[[f32; 3]]) -> f32 {
+    let off: Vec<[f32; 3]> = px.iter().map(|c| c.map(|v| v - luma(*c))).collect();
+    let n = off.len() as f32;
+    let mid: [f32; 3] = std::array::from_fn(|i| off.iter().map(|c| c[i]).sum::<f32>() / n);
+    (off.iter().map(|c| (0..3).map(|i| (c[i] - mid[i]).powi(2)).sum::<f32>()).sum::<f32>() / n).sqrt()
+}
+
+/// A wheel for these R, G, B values: the colour within its disc (`range` at the rim), the master within `lim`.
+fn wheel_for(v: [f32; 3], range: f32, lim: f32) -> [f32; 4] {
+    let all = luma(v);
+    let d = v.map(|x| x - all);
+    let [x, y] = puck(d);
+    let k = (range / x.hypot(y)).min(1.0); // without colour that's infinite: 1
+    [d[0] * k, d[1] * k, d[2] * k, all.clamp(-lim, lim)]
+}
+
 fn no_s_curve() -> Option<bool> {
     None
 }
@@ -682,9 +722,115 @@ impl Grade {
         self.edit(|all| _ = pull(all, i));
     }
 
+    /// Temperature and tint as what each channel is multiplied by.
+    fn white(&self) -> [f32; 3] {
+        [1.0 + 0.3 * self.temperature, 1.0 - 0.3 * self.tint, 1.0 - 0.3 * self.temperature]
+    }
+
+    /// The nodes before node `i`: what it receives has been through these. None: it's among the first. (The nodes of a
+    /// group all receive the same.)
+    pub fn before(&self, i: usize) -> Option<Grade> {
+        let first = self.group(i).start;
+        (first > 0).then(|| Grade { more: self.more[..first - 1].to_vec(), ..self.clone() })
+    }
+
+    /// This node with its wheels, contrast, temperature, tint, shadows and highlights at rest.
+    pub fn level(&self) -> Grade {
+        let d = Grade::default();
+        Grade { lift: d.lift, gamma: d.gamma, gain: d.gain, offset: d.offset, luma: d.luma, contrast: d.contrast, s_curve: d.s_curve, pivot: d.pivot, temperature: 0.0, tint: 0.0, shadows: 0.0, highlights: 0.0, ..self.clone() }
+    }
+
+    /// Balance the picture whose colours, as this node receives them, are `px`: grey is grey, the darkest and the
+    /// brightest parts are nearly black and white, the middle isn't too dark. Replaces the wheels, contrast,
+    /// temperature and tint. False: there's too little in the picture.
+    // shortcut: goes by the whole picture, also where the node has a window or key; weigh by its key if people miss that.
+    pub fn auto(&mut self, px: &[[f32; 3]]) -> bool {
+        if px.len() < 100 {
+            return false;
+        }
+        let mut g = self.level();
+        // Clipped and nearly black pixels say nothing about the light.
+        let mut lit: Vec<[f32; 3]> = px.iter().copied().filter(|c| c.iter().all(|v| *v < 0.98) && luma(*c) > 0.06).collect();
+        if lit.len() >= 100 {
+            let mean = |v: &[[f32; 3]]| -> [f32; 3] { std::array::from_fn(|c| v.iter().map(|p| p[c]).sum::<f32>() / v.len() as f32) };
+            // Again and again: what looks greyest under the balance so far is made grey.
+            let mut from = mean(&lit);
+            for _ in 0..6 {
+                g.neutral_at(from);
+                (g.temperature, g.tint) = (g.temperature.clamp(-0.6, 0.6), g.tint.clamp(-0.6, 0.6));
+                let wb = g.white();
+                let colourful = |c: &[f32; 3]| hsl(std::array::from_fn(|i| c[i] * wb[i]))[1];
+                let n = lit.len() / 4;
+                lit.select_nth_unstable_by(n, |a, b| colourful(a).total_cmp(&colourful(b)));
+                from = mean(&lit[..n]);
+            }
+        }
+        let wb = g.white();
+        let ends: [[f32; 2]; 3] = std::array::from_fn(|c| quantiles(px.iter().map(|p| p[c] * wb[c]).collect(), [0.005, 0.995]));
+        let low = ends.iter().map(|e| e[0]).fold(1.0, f32::min);
+        let high = ends.iter().map(|e| e[1]).fold(0.0, f32::max);
+        if high - low < 0.05 {
+            return false; // one flat colour
+        }
+        let low = low.min(0.16);
+        // White is one level for all channels, or it would spoil the balance; black may take a little cast out.
+        let black = ends.map(|e| e[0].min(low + 0.04));
+        let white = high.max(black.iter().copied().fold(0.0, f32::max) + 0.5);
+        g.end_at(std::array::from_fn(|c| black[c] / wb[c]), false);
+        g.end_at(std::array::from_fn(|c| white / wb[c]), true);
+        let [mid] = quantiles(px.iter().map(|p| luma(std::array::from_fn(|c| g.primary(c, p[c])))).collect(), [0.5]);
+        g.gamma[3] = ((mid.clamp(0.02, 0.98).ln() / 0.42f32.ln()).log2() * 0.5).clamp(-0.5, 0.5);
+        *self = g;
+        true
+    }
+
+    /// A node that gives a picture with the colours `from` the look of one with the colours `to`, within the reach of the
+    /// Color page's wheels.
+    // shortcut: goes by one frame and how often each level occurs, so very different scenes match only roughly.
+    pub fn matched(from: &[[f32; 3]], to: &[[f32; 3]]) -> Option<Grade> {
+        if from.len() < 100 || to.len() < 100 {
+            return None;
+        }
+        const AT: [f32; 7] = [0.02, 0.1, 0.25, 0.5, 0.75, 0.9, 0.98];
+        let channel = |px: &[[f32; 3]], c: usize| quantiles(px.iter().map(|p| p[c]).collect(), AT);
+        let all = |px: &[[f32; 3]]| [channel(px, 0), channel(px, 1), channel(px, 2), quantiles(px.iter().map(|p| luma(*p)).collect(), AT)];
+        // Lift, gamma and gain that bring the levels `x` closest to `y`.
+        let fit = |x: [f32; 7], y: [f32; 7]| -> [f32; 3] {
+            let mean = |v: [f32; 7]| v.iter().sum::<f32>() / 7.0;
+            let mx = mean(x);
+            let var = x.iter().map(|v| (v - mx).powi(2)).sum::<f32>();
+            let one = |i: i32| {
+                let gamma = i as f32 * 0.05;
+                let u = y.map(|v| v.max(0.0).powf(2f32.powf(gamma)));
+                let mu = mean(u);
+                let b = if var < 1e-4 { 1.0 } else { ((0..7).map(|i| (x[i] - mx) * (u[i] - mu)).sum::<f32>() / var).clamp(0.4, 2.2) };
+                let a = mu - b * mx;
+                let off = (0..7).map(|i| ((a + b * x[i]).max(0.0).powf(2f32.powf(-gamma)) - y[i]).powi(2)).sum::<f32>();
+                (off + 1e-3 * gamma * gamma, [a, gamma, a + b - 1.0])
+            };
+            (-12..=12).map(one).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap().1
+        };
+        let (levels, goal, wide) = ([0, 1, 2].map(|c| channel(from, c)), all(to), variety(to));
+        // Saturation widens all channels as gain does each: try some, fit the rest, and see which comes closest.
+        let tries = std::iter::once(0.0).chain((4..=20).map(|i| i as f32 / 10.0)).map(|k| {
+            let plain: Vec<[f32; 3]> = to.iter().map(|c| { let l = luma(*c); c.map(|v| l + (v - l) / k.max(0.4)) }).collect();
+            let f: [[f32; 3]; 3] = std::array::from_fn(|c| fit(levels[c], channel(&plain, c)));
+            let part = |i: usize| [f[0][i], f[1][i], f[2][i]];
+            let g = Grade { lift: wheel_for(part(0), 0.25, 0.5), gamma: wheel_for(part(1), 0.5, 1.0), gain: wheel_for(part(2), 0.5, 1.0), saturation: k, ..Grade::default() };
+            let m = g.matrix();
+            let made: Vec<[f32; 3]> = from.iter().map(|p| {
+                let v: [f32; 3] = std::array::from_fn(|c| g.primary(c, p[c]));
+                std::array::from_fn(|c| (0..3).map(|n| m[c][n] * v[n]).sum::<f32>().clamp(0.0, 1.0))
+            }).collect();
+            let off = all(&made).iter().flatten().zip(goal.iter().flatten()).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / 28.0;
+            (off + 2.0 * (variety(&made) - wide).powi(2) + 2e-4 * (k - 1.0).powi(2), g)
+        });
+        tries.min_by(|a, b| a.0.total_cmp(&b.0)).map(|t| t.1)
+    }
+
     /// The per-channel part (temperature/tint, offset, lift/gain, gamma, contrast) for input `x`.
     fn primary(&self, c: usize, x: f32) -> f32 {
-        let wb = [1.0 + 0.3 * self.temperature, 1.0 - 0.3 * self.tint, 1.0 - 0.3 * self.temperature][c];
+        let wb = self.white()[c];
         let mut v = x * wb + self.offset[3] + self.offset[c];
         let (lift, gain) = (self.lift[3] + self.lift[c], 1.0 + self.gain[3] + self.gain[c]);
         v = lift + v * (gain - lift);
@@ -715,7 +861,7 @@ impl Grade {
     /// the wheels' reach.
     pub fn end_at(&mut self, rgb: [f32; 3], white: bool) {
         // As lift and gain receive it.
-        let wb = [1.0 + 0.3 * self.temperature, 1.0 - 0.3 * self.tint, 1.0 - 0.3 * self.temperature];
+        let wb = self.white();
         let at: [f32; 3] = std::array::from_fn(|c| rgb[c] * wb[c] + self.offset[3] + self.offset[c]);
         let need: [[f32; 2]; 3] = std::array::from_fn(|c| {
             let (lift, gain) = (self.lift[3] + self.lift[c], 1.0 + self.gain[3] + self.gain[c]);
@@ -1192,6 +1338,79 @@ mod tests {
         g.end_at([0.0; 3], true);
         g.neutral_at([0.0, 0.0, 1.0]);
         assert!(g.lift.iter().chain(&g.gain).all(|v| v.is_finite() && v.abs() <= 1.6) && g.temperature == 1.0);
+    }
+
+    /// Half greys, half colours, the same every time.
+    fn some_colours() -> Vec<[f32; 3]> {
+        let mut seed = 7u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        (0..4000).map(|i| if i % 2 == 0 { [0.1 + 0.7 * i as f32 / 4000.0; 3] } else { [0.1 + 0.7 * rnd(), 0.1 + 0.7 * rnd(), 0.1 + 0.7 * rnd()] }).collect()
+    }
+
+    /// What a node makes of these colours, through the 8-bit path everything uses.
+    fn through(g: &Grade, px: &[[f32; 3]]) -> Vec<[f32; 3]> {
+        px.iter().map(|c| graded(g, c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)).map(|v| v as f32 / 255.0)).collect()
+    }
+
+    #[test]
+    fn auto_color_takes_out_a_cast_and_fills_the_range() {
+        let cast: Vec<[f32; 3]> = some_colours().iter().map(|c| [(c[0] * 0.8 + 0.1) * 1.1, c[1] * 0.8 + 0.1, (c[2] * 0.8 + 0.1) * 0.88]).collect();
+        let mut g = Grade { saturation: 1.3, label: "Mine".into(), ..Grade::default() };
+        assert!(g.auto(&cast));
+        assert_eq!((g.saturation, g.label.as_str()), (1.3, "Mine"));
+        assert!(g.temperature < -0.2, "{}", g.temperature);
+        let greys: Vec<_> = cast.iter().step_by(2).copied().collect();
+        for c in through(&g, &greys) {
+            let (hi, lo) = (c.iter().copied().fold(0.0, f32::max), c.iter().copied().fold(1.0, f32::min));
+            assert!(hi - lo < 0.04, "{c:?}");
+        }
+        let [lo, hi] = quantiles(through(&g, &cast).into_iter().map(luma).collect(), [0.01, 0.99]);
+        assert!(lo < 0.07 && hi > 0.9, "{lo} {hi}");
+        let once = g.clone();
+        assert!(g.auto(&cast) && g == once, "from the node's input: twice is once");
+        assert!(!g.auto(&[[0.5; 3]; 500]) && !g.auto(&cast[..50]) && g == once);
+    }
+
+    #[test]
+    fn shots_are_matched_within_the_wheels_reach() {
+        let px = some_colours();
+        let look = Grade { lift: [0.02, 0.0, -0.04, 0.04], gamma: [0.0, 0.0, 0.0, 0.2], gain: [0.05, 0.0, -0.1, -0.1], saturation: 0.7, ..Grade::default() };
+        let off = |a: &[[f32; 3]], b: &[[f32; 3]]| {
+            let q = |v: &[[f32; 3]], c: usize| quantiles(v.iter().map(|p| p[c]).collect(), [0.02, 0.1, 0.3, 0.5, 0.7, 0.9, 0.98]);
+            (0..3).flat_map(|c| { let (a, b) = (q(a, c), q(b, c)); (0..7).map(move |i| (a[i] - b[i]).abs()) }).fold(0.0, f32::max)
+        };
+        let want = through(&look, &px);
+        let g = Grade::matched(&px, &want).unwrap();
+        let made = through(&g, &px);
+        assert!(off(&px, &want) > 0.1 && off(&made, &want) < 0.03 && (variety(&made) - variety(&want)).abs() < 0.02, "{} {}: {g:?}", off(&made, &want), variety(&made) - variety(&want));
+        assert!(off(&through(&Grade::matched(&px, &px).unwrap(), &px), &px) < 0.02, "like itself: nothing to do");
+        // Whatever the pictures, the wheels can show and change it.
+        let grey = |a: f32, b: f32| (0..500).map(|i| [a + (b - a) * i as f32 / 500.0; 3]).collect::<Vec<_>>();
+        let red = vec![[1.0, 0.0, 0.0]; 500];
+        for (a, b) in [(&px, &grey(0.0, 1.0)), (&grey(0.0, 0.1), &grey(0.7, 1.0)), (&red, &px), (&px, &red), (&grey(1.0, 1.0), &grey(0.0, 0.0))] {
+            let g = Grade::matched(a, b).unwrap();
+            for (w, rim, lim) in [(g.lift, 0.25, 0.5), (g.gamma, 0.5, 1.0), (g.gain, 0.5, 1.0)] {
+                let [x, y] = puck([w[0], w[1], w[2]]);
+                assert!(w.iter().all(|v| v.is_finite()) && x.hypot(y) <= rim + 1e-3 && w[3].abs() <= lim, "{w:?}");
+            }
+            assert!((0.0..=2.0).contains(&g.saturation));
+        }
+        assert_eq!(Grade::matched(&px, &grey(0.0, 1.0)).unwrap().saturation, 0.0, "a black and white example");
+        // Bars don't count; what's black in the picture does.
+        let bars: Vec<u8> = (0..60 * 40).flat_map(|i| { let (x, y) = (i % 60, i / 60); if (10..30).contains(&y) && x >= 20 { [200, 100, 50, 255] } else { [0, 0, 0, 255] } }).collect();
+        let seen = colours(&bars, 60);
+        assert!(seen.len() == 800 && seen.iter().all(|c| c[0] > 0.7) && colours(&[0; 400], 10).len() < 5);
+        // Nor what's cut out, wherever it is.
+        let cut: Vec<u8> = (0..60 * 40).flat_map(|i| if i % 3 == 0 { [200, 100, 50, 255] } else { [90, 90, 90, 0] }).collect();
+        let seen = colours(&cut, 60);
+        assert!(seen.len() == 800 && seen.iter().all(|c| c[0] > 0.7));
+        // What a node receives: the ones before it, or before its group.
+        let mut chain = Grade { more: vec![Grade::default(), Grade { join: Join::Parallel, ..Grade::default() }, Grade::default()], ..Grade::default() };
+        chain.saturation = 0.5;
+        assert_eq!([0, 1, 2, 3].map(|i| chain.before(i).map(|g| g.more.len())), [None, Some(0), Some(0), Some(2)]);
     }
 
     #[test]

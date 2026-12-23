@@ -72,6 +72,11 @@ pub struct Prefs {
     pub check_updates: bool,
     /// The last choices in Remove Silence.
     pub silence: super::cutting::Silence,
+    /// What Paste Attributes took last, and whether Change Clip Duration moves what follows.
+    pub paste: crate::timeline::Attributes,
+    pub ripple_duration: bool,
+    /// The last choices in Duck Under Other Sound.
+    pub duck: super::listen::Duck,
     /// The last choices in the Transcribe window, and the caption styles someone saved.
     pub captions: super::transcribe::Choices,
     pub caption_styles: std::collections::BTreeMap<String, crate::text::Text>,
@@ -101,7 +106,7 @@ pub const TRACK_RANGE: std::ops::RangeInclusive<f32> = 28.0..=260.0;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { cache: cache::Settings::default(), layout: None, ui_scale: 1.0, animations: true, live_save: true, backups: true, autosave_min: 5, snapping: true, linked: true, follow_selection: false, track_h: None, clip_pictures: true, waveforms: true, safe_areas: false, ripple_speed: true, render_dir: None, still_secs: 5.0, trans_secs: 1.0, std_video: "Cross Dissolve".into(), std_audio: "Equal Power Fade".into(), favorites: Default::default(), render: Default::default(), render_presets: Default::default(), normalize: Default::default(), panels: Default::default(), open: Default::default(), welcomed: false, offered: 0, fetch_ffmpeg: true, check_updates: true, silence: Default::default(), captions: Default::default(), caption_styles: Default::default(), smart_best: false, ai: false }
+        Self { cache: cache::Settings::default(), layout: None, ui_scale: 1.0, animations: true, live_save: true, backups: true, autosave_min: 5, snapping: true, linked: true, follow_selection: false, track_h: None, clip_pictures: true, waveforms: true, safe_areas: false, ripple_speed: true, render_dir: None, still_secs: 5.0, trans_secs: 1.0, std_video: "Cross Dissolve".into(), std_audio: "Equal Power Fade".into(), favorites: Default::default(), render: Default::default(), render_presets: Default::default(), normalize: Default::default(), panels: Default::default(), open: Default::default(), welcomed: false, offered: 0, fetch_ffmpeg: true, check_updates: true, silence: Default::default(), paste: Default::default(), ripple_duration: true, duck: Default::default(), captions: Default::default(), caption_styles: Default::default(), smart_best: false, ai: false }
     }
 }
 

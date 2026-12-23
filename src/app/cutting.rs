@@ -89,7 +89,7 @@ impl Default for Silence {
 
 impl Silence {
     /// The timeline stretches in which none of `clips` (each with its waveform) is heard, on whole frames.
-    fn find(&self, clips: &[(&Clip, &[u8])], fps: Fps) -> Vec<(i64, i64)> {
+    pub(super) fn find(&self, clips: &[(&Clip, &[u8])], fps: Fps) -> Vec<(i64, i64)> {
         const STEP: i64 = SEC / WAVE_RATE;
         let (Some(start), Some(end)) = (clips.iter().map(|c| c.0.start).min(), clips.iter().map(|c| c.0.end()).max()) else { return Vec::new() };
         let heard = |t: i64| {
@@ -237,18 +237,19 @@ impl App {
         };
     }
 
+    /// A clip and those linked to it. None if one of them is on a locked track: changing the rest would put them out of step.
+    pub(super) fn whole_link(&self, r: ClipRef) -> Option<Vec<ClipRef>> {
+        let (c, group) = (self.timeline.get(r)?, self.timeline.linked(r));
+        let partners = self.timeline.video.iter().chain(&self.timeline.audio).flat_map(|t| &t.clips).filter(|o| o.link == c.link).count();
+        (!group.is_empty() && (c.link == 0 || partners == group.len())).then_some(group)
+    }
+
     /// The silent stretches of the audio clips in `refs`, each with one of the clips to cut (the rest are linked to it).
     /// None: the sound is still being read.
     pub(super) fn silent(&self, refs: &[ClipRef]) -> Option<Vec<(ClipRef, Vec<(i64, i64)>)>> {
         let (mut out, mut done) = (Vec::new(), Vec::new());
         for &r in refs {
-            let Some(c) = self.timeline.get(r) else { continue };
-            let group = self.timeline.linked(r);
-            // With a partner on a locked track, cutting would put the two out of step.
-            let partners = self.timeline.video.iter().chain(&self.timeline.audio).flat_map(|t| &t.clips).filter(|o| o.link == c.link).count();
-            if done.contains(&r) || c.link != 0 && partners != group.len() {
-                continue;
-            }
+            let Some(group) = self.whole_link(r).filter(|_| !done.contains(&r)) else { continue };
             let sounds: Vec<&Clip> = group.iter().filter(|r| r.kind == Kind::Audio).filter_map(|&r| self.timeline.get(r)).filter(|c| c.rate.speed != 0.0 && !c.disabled).collect();
             done.extend(group);
             let clips = sounds.iter().map(|c| Some((*c, self.waves.get(&self.media[c.media].path).filter(|w| !w.is_empty())?.as_slice()))).collect::<Option<Vec<_>>>()?;
@@ -312,13 +313,68 @@ impl App {
             let len = self.timeline.get(r).map_or(0, |c| lens[c.media]);
             self.timeline.trim(r, !end, t, len, fps.time_of(1));
         }
-        // Clips keep their place in their tracks, so what's selected still is.
-        let place = |r: &ClipRef| before.tracks(r.kind)[r.track].clips.iter().position(|c| c.start == r.start);
-        let picked: Vec<ClipRef> = self.selection.iter().filter_map(|r| Some(ClipRef { start: self.timeline.tracks(r.kind)[r.track].clips.get(place(r)?)?.start, ..*r })).collect();
-        self.selection = picked;
+        self.reselect(&before);
         if self.timeline == before {
             self.status = "Nothing to extend: the media ends there, or another clip is in the way".into();
         }
+        self.commit(before);
+    }
+
+    /// How long `c` lasts, on whole frames. (`len` can be a tick short of a frame's time where rates don't divide.)
+    fn frames_long(&self, c: &Clip) -> i64 {
+        let fps = self.fps();
+        fps.time_of(fps.frame_of(c.end()) - fps.frame_of(c.start))
+    }
+
+    /// Change Clip Duration's field. Whether what's typed is a time.
+    pub(super) fn duration_ui(&mut self, ui: &mut egui::Ui, text: &mut String) -> bool {
+        let fps = self.fps();
+        let now = self.selection.first().and_then(|&r| self.timeline.get(r)).map_or(0, |c| self.frames_long(c));
+        ui.weak("Hours, minutes, seconds and frames: 5:00 is five seconds, 12 is twelve frames. +10 adds ten frames, -1:00 takes a second off.");
+        ui.add_space(6.0);
+        let to = fps.parse(text, now);
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(text).desired_width(120.0).hint_text(fps.timecode(now))).request_focus();
+            ui.weak(match to {
+                _ if text.is_empty() => String::new(),
+                Some(t) => fps.timecode(t.max(fps.time_of(1))),
+                None => "isn't a time".into(),
+            });
+        });
+        ui.checkbox(&mut self.prefs.ripple_duration, "Move the clips after it").on_hover_text("Otherwise a clip that gets longer stops at the next one, and a shorter one leaves a gap");
+        to.is_some()
+    }
+
+    /// Give every selected clip a length as typed ("+10" and "-1:00" count from its own), as one undo step.
+    pub(super) fn change_duration(&mut self, text: &str) {
+        let (before, fps) = (self.timeline.clone(), self.fps());
+        let lens: Vec<i64> = self.media.iter().map(|m| m.info.duration).collect();
+        // By where they start: the clips there, each with its end now and then.
+        let (mut done, mut jobs) = (Vec::new(), std::collections::BTreeMap::<i64, Vec<(ClipRef, i64, i64)>>::new());
+        for &r in &self.selection {
+            let Some(c) = before.get(r).filter(|_| !done.contains(&r)) else { continue };
+            done.extend(before.with_links(r));
+            let Some(len) = fps.parse(text, self.frames_long(c)) else { return };
+            let to = fps.time_of(fps.frame_of(c.start) + fps.frame_of(len).max(1));
+            jobs.entry(c.start).or_default().push((r, c.end(), to));
+        }
+        let mut short = false;
+        // The later ones first: the earlier ones move them.
+        for clips in jobs.into_values().rev() {
+            // Of clips over each other only the longest move what follows, and together, so it moves only once.
+            let (end, to) = clips.iter().map(|c| (c.1, c.2)).max().unwrap();
+            let (lead, rest): (Vec<&(ClipRef, i64, i64)>, Vec<_>) = clips.iter().partition(|c| self.prefs.ripple_duration && (c.1, c.2) == (end, to));
+            if !lead.is_empty() {
+                self.timeline.ripple_trim(&lead.iter().map(|c| c.0).collect::<Vec<_>>(), false, to, |m| lens[m], fps.time_of(1));
+            }
+            for &(r, _, to) in rest {
+                let len = before.get(r).map_or(0, |c| lens[c.media]);
+                self.timeline.trim(r, false, to, len, fps.time_of(1));
+            }
+            short |= clips.iter().any(|&(r, _, to)| self.timeline.get(r).is_some_and(|c| c.end() != to));
+        }
+        self.reselect(&before);
+        self.status = if short { "Changed as far as the media or the next clip allows" } else { "Duration changed" }.into();
         self.commit(before);
     }
 

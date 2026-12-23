@@ -55,6 +55,15 @@ fn picture(s: &Still) -> egui::ColorImage {
 }
 
 impl App {
+    /// A still's picture, as large as there is one, and how wide it is.
+    pub(super) fn still_rgba(&self, s: &Still) -> (Vec<u8>, usize) {
+        let big = self.open.as_ref().filter(|_| s.file != 0).and_then(|id| self.library.still(id, s.file));
+        match big {
+            Some(t) => (t.rgba, t.width),
+            None => { let p = picture(s); (p.pixels.iter().flat_map(|c| c.to_array()).collect(), p.size[0]) }
+        }
+    }
+
     pub(super) fn gallery_ui(&mut self, ui: &mut egui::Ui, which: usize, g: &mut Grade, on: bool) {
         if let Some(inside) = pressed_in(ui, ui.max_rect()) {
             self.desk.in_stills = which == 0 && inside;
@@ -272,6 +281,9 @@ impl App {
                         ui.add(egui::TextEdit::singleline(&mut s.label).desired_width(140.0));
                         if ui.add_enabled(on, egui::Button::new("Apply Grade")).clicked() {
                             apply = Some(i);
+                        }
+                        if ui.add_enabled(on, egui::Button::new("Shot Match to This Still")).on_hover_text("Make the picked clips, or the one at the playhead, look like it: they get a node called Match that you can change").clicked() {
+                            self.desk.like = Some(super::grading::Like::Still(i));
                         }
                         if ui.button("Delete Still").clicked() {
                             delete = Some(i);

@@ -21,7 +21,7 @@ use crate::timeline::{Clip, ClipRef, Format, Kind, Marker, SEC};
 type Did = Result<Answer, String>;
 
 /// Commands that open a window or wait for typing, which an AI can't answer.
-const FOR_PEOPLE: [&str; 10] = ["transcribe", "import", "export_still", "settings", "goto_time", "marker", "marker_new", "marker_edit", "find_node", "rename_node"];
+const FOR_PEOPLE: [&str; 12] = ["auto_color", "transcribe", "clip_duration", "import", "export_still", "settings", "goto_time", "marker", "marker_new", "marker_edit", "find_node", "rename_node"];
 
 /// Ticks as the seconds AI apps see.
 fn secs(t: i64) -> f64 {
@@ -349,6 +349,7 @@ impl App {
             put("source", json!([secs(a), secs(b)]), true);
         }
         put("speed", json!(c.rate.speed), c.rate.speed != 1.0);
+        put("speed_points", json!(c.rate.points.iter().map(|p| json!([secs(c.start + p.0 - c.src_in), p.1])).collect::<Vec<_>>()), !c.rate.points.is_empty());
         put("enabled", json!(false), c.disabled);
         put("fade_in", json!(secs(c.fade_in)), c.fade_in > 0);
         put("fade_out", json!(secs(c.fade_out)), c.fade_out > 0);
@@ -857,10 +858,11 @@ impl App {
         let (r, node, i) = self.ai_find_effect(r, word(a, "effect")?.ok_or("effect is missing")?)?;
         let (off, remove) = (flag(a, "off")?, flag(a, "remove")? == Some(true));
         if let Some(id) = node {
-            let (t, mut comp) = (self.clip_time(r), self.comp_of(r));
+            let mut comp = self.comp_of(r);
             if remove {
                 comp.remove(id);
             } else if let Some(n) = comp.node_mut(id) {
+                let t = self.key_time(r, &n.op, self.timeline_mon.playhead);
                 let mut op = n.op_at(t).into_owned();
                 put_values(&mut op, &a["settings"])?;
                 n.edit_at(t, op);
@@ -947,7 +949,10 @@ impl App {
         if keys.is_empty() {
             n.anim.remove(name);
         } else {
-            n.anim.insert(name.into(), curve(keys.into_iter().map(|(t, v)| (c.look_at(t), v)).collect()));
+            let frames = matches!(n.op, Op::Stretch { .. });
+            let mut keys: Vec<(i64, f32)> = keys.into_iter().map(|(t, v)| (if frames { self.key_time(r, &n.op, t) } else { c.look_at(t) }, v)).collect();
+            keys.dedup_by_key(|k| k.0);
+            n.anim.insert(name.into(), curve(keys));
         }
         self.ai_put(r, |c| c.comp = Some(comp.into()));
         self.ai_changed(vec![r])
@@ -1060,7 +1065,8 @@ impl App {
             (self.cut_sel, self.vol_key, self.gap_sel) = (None, None, None);
         }
         let before = self.timeline.clone();
-        self.run_action(id, ctx);
+        // For people this one opens a window first.
+        if id == "paste_attributes" { self.paste_attributes(Default::default()) } else { self.run_action(id, ctx) }
         if let Some(b) = self.look_before.take() {
             self.commit(b);
         }

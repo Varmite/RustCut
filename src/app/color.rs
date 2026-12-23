@@ -507,7 +507,7 @@ pub(super) fn node_pos(n: &Grade, i: usize) -> [f32; 2] {
 }
 
 /// Give serial node `i` the place right of what's before it: a node, or a group and its mixer.
-fn seat(g: &mut Grade, i: usize) {
+pub(super) fn seat(g: &mut Grade, i: usize) {
     let new = match i.checked_sub(1).map(|k| g.group(k)) {
         Some(group) => {
             let gap = if group.len() > 1 { 3.0 } else { 1.0 };
@@ -620,6 +620,9 @@ impl App {
         }
         if let Some((file, g)) = self.desk.give.take() {
             self.apply_grade(&file, &g);
+        }
+        if let Some(like) = self.desk.like.take() {
+            self.shot_match(like, ui.ctx());
         }
         if let (Some(r), Some(go)) = (target, self.smart_go.take()) {
             self.start_smart(r, super::compose::Target::Grade(sel), go, ui.ctx());
@@ -1210,6 +1213,9 @@ impl App {
                         if ui.button("Apply Grade").on_hover_text("Give this clip's grade to the picked clips, or to the one at the playhead").clicked() {
                             give = true;
                         }
+                        if ui.button("Shot Match to This Clip").on_hover_text("Make the picked clips, or the one at the playhead, look like this one: they get a node called Match that you can change").clicked() {
+                            self.desk.like = Some(super::grading::Like::Clip(r));
+                        }
                         ui.menu_button("Local Versions", |ui| self.versions_menu(ui, r));
                     });
                     if give {
@@ -1250,6 +1256,9 @@ impl App {
                     g.s_curve = Some(on);
                 }
             });
+            if tool_button(ui, "autocolor", false, "Auto Color: balance this node from the picture (white, black and grey)").clicked() {
+                self.desk.act = Some("auto_color");
+            }
             for (pick, icon, tip) in [
                 (Pick::White, "whitepoint", "White point: click something in the viewer that should be white"),
                 (Pick::Black, "blackpoint", "Black point: click something in the viewer that should be black"),

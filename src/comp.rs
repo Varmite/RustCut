@@ -11,9 +11,13 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 
 use crate::anim::{Curve, Interp, Key};
+use crate::flow::{self, Fill};
 use crate::fx::{self, Fx, Group};
 use crate::grade::Grade;
 use crate::motion::{self, Edge};
+use crate::monitor::Fps;
+use crate::player::Frame;
+use crate::timeline::SEC;
 use crate::track::{self, Channel, IDENTITY, Mat3, Motion, apply, invert, mul, translate};
 
 // ---- images ---------------------------------------------------------------------------------
@@ -40,6 +44,15 @@ impl Img {
         out
     }
 
+    /// Nothing shows through it anywhere.
+    pub fn solid(&self) -> bool {
+        let per = self.px.len().div_ceil(threads()).max(1);
+        std::thread::scope(|s| {
+            let parts: Vec<_> = self.px.chunks(per).map(|c| s.spawn(move || c.iter().all(|p| p[3] >= 1.0))).collect();
+            parts.into_iter().all(|p| p.join().unwrap())
+        })
+    }
+
     /// Opaque RGBA bytes, composited over black.
     pub fn to_rgba(&self) -> Vec<u8> {
         let mut out = vec![[0u8; 4]; self.px.len()];
@@ -55,6 +68,14 @@ impl Img {
             }
         });
         out.into_flattened()
+    }
+
+    /// The colours by themselves as RGBA bytes, not darkened where they're half transparent, as a grade receives them.
+    pub fn bare_rgba(&self) -> Vec<u8> {
+        self.px.iter().flat_map(|p| {
+            let a = p[3].max(1e-6);
+            [p[0] / a, p[1] / a, p[2] / a, p[3]].map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+        }).collect()
     }
 
     /// Fitted inside `w`×`h` and centred, transparent around it.
@@ -188,21 +209,19 @@ pub fn par_chunks<T: Send>(px: &mut [T], w: usize, f: impl Fn(usize, &mut [T]) +
     if w == 0 || px.is_empty() {
         return;
     }
-    let (h, threads) = (px.len() / w, threads());
+    let (h, threads) = (px.len().div_ceil(w), threads());
     if threads == 1 {
         return px.chunks_mut(w).enumerate().for_each(|(y, row)| f(y, row));
     }
-    let per = h.div_ceil(threads).max(1);
-    std::thread::scope(|s| {
-        for (i, chunk) in px.chunks_mut(per * w).enumerate() {
-            let f = &f;
-            s.spawn(move || {
-                for (j, row) in chunk.chunks_mut(w).enumerate() {
-                    f(i * per + j, row);
-                }
-            });
-        }
-    });
+    // Small shares, taken as threads get free: some rows are more work than others, and some cores are slower.
+    let per = h.div_ceil(threads * 4).max(1);
+    let shares = std::sync::Mutex::new(px.chunks_mut(per * w).enumerate());
+    let work = || loop {
+        let next = shares.lock().unwrap_or_else(|p| p.into_inner()).next();
+        let Some((i, share)) = next else { break };
+        share.chunks_mut(w).enumerate().for_each(|(j, row)| f(i * per + j, row));
+    };
+    std::thread::scope(|s| (0..threads.min(h.div_ceil(per))).for_each(|_| drop(s.spawn(work))));
 }
 
 fn transpose(img: &Img) -> Img {
@@ -840,7 +859,85 @@ pub enum Op {
     Text(crate::text::Text),
     /// Cuts a person or thing out of its input.
     Smart(crate::smart::SmartMask),
+    /// Shows the frame of its input with this number (0: the clip's first), which is what's keyed, and fills in what's between
+    /// two frames. `count` is None until it's stored in a clip (see `Comp::settle`); it plays as it is till then.
+    Stretch {
+        #[serde(default)]
+        frame: f32,
+        fill: Fill,
+        #[serde(default)]
+        count: Option<Count>,
+    },
 }
+
+/// What a Time Stretcher's frame numbers mean: frame 0 starts at `from`, and there are this many a second (as a fraction, below
+/// zero in a clip played backwards).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Count {
+    pub from: i64,
+    /// Where the clip's last frame started when this was made.
+    pub last: i64,
+    pub fps: (i64, i64),
+}
+
+impl Count {
+    fn at(&self, frame: f32) -> i64 {
+        self.from.saturating_add((frame as f64 * (SEC * self.fps.1) as f64 / self.fps.0 as f64).round() as i64)
+    }
+}
+
+/// The value of a Time Stretcher that's keyed.
+pub const FRAME: &str = "Source Frame";
+
+/// A picture a composition needs: the clip's own one, or that of one of its `Op::Clip` nodes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Need<'a> {
+    pub node: Option<u32>,
+    pub path: Option<&'a std::path::PathBuf>,
+    /// The composition's time it's for; in the file it's at `at + shift`.
+    pub at: i64,
+    pub shift: i64,
+    /// With the frame after it, to make the picture between the two.
+    pub pair: bool,
+}
+
+/// A picture as it was decoded, or already worked on.
+#[derive(Clone)]
+pub enum Source<'a> {
+    Raw(&'a Frame),
+    Made(Rc<Img>),
+}
+
+impl Source<'_> {
+    fn img(&self, w: usize, h: usize) -> Rc<Img> {
+        match self {
+            Source::Raw(f) => Rc::new(Img::from_rgba(&f.rgba, f.width, f.height).fit(w, h)),
+            Source::Made(i) if (i.w, i.h) != (w, h) => Rc::new(Img::clone(i).fit(w, h)),
+            Source::Made(i) => i.clone(),
+        }
+    }
+}
+
+/// What a `Need` got.
+pub struct Pic<'a> {
+    pub node: Option<u32>,
+    pub at: i64,
+    pub pair: bool,
+    pub img: Source<'a>,
+    /// The composition's time the frame starts at.
+    pub start: i64,
+    /// The next frame, its start, and how far (0..1) `at` is on the way there.
+    pub next: Option<(Source<'a>, i64, f32)>,
+}
+
+/// What a composition is rendered from: the size, and the pictures.
+struct Given<'a> {
+    w: usize,
+    h: usize,
+    pics: Vec<Pic<'a>>,
+}
+
+type Done = HashMap<u32, (Rc<Img>, usize)>;
 
 pub fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a).max(1e-6)).clamp(0.0, 1.0);
@@ -891,6 +988,7 @@ impl Op {
             Op::Fx(f) => f.spec().map_or("Unknown Effect", |s| s.name),
             Op::Text(_) => "Text",
             Op::Smart(_) => "Smart Mask",
+            Op::Stretch { .. } => "Time Stretcher",
         }
     }
 
@@ -903,7 +1001,7 @@ impl Op {
             Op::ChromaKey { .. } | Op::LumaKey { .. } | Op::Smart(_) => &["Input"],
             Op::ColorSpace(_) => &["Input", "Mask"],
             Op::Dissolve { .. } => &["Background", "Foreground"],
-            Op::MediaOut | Op::Transform(_) | Op::PlanarTransform { .. } | Op::Inspector(_) | Op::Fade(_) => &["Input"],
+            Op::MediaOut | Op::Transform(_) | Op::PlanarTransform { .. } | Op::Inspector(_) | Op::Fade(_) | Op::Stretch { .. } => &["Input"],
             Op::Merge { .. } => &["Background", "Foreground", "Mask"],
             Op::Blur { .. } | Op::ColorCorrect { .. } => &["Input", "Mask"],
             Op::Tracker(_) | Op::PlanarTracker(_) => &["Background", "Foreground"],
@@ -957,6 +1055,7 @@ impl Op {
             Op::Vignette { amount, size, softness } => vec![p("Amount", amount, 0.0, 1.0), p("Size", size, 0.0, 1.5), p("Softness", softness, 0.0, 1.5)],
             Op::Grain { amount, size } => vec![p("Amount", amount, 0.0, 0.5), p("Size", size, 1.0, 8.0)],
             Op::Dissolve { mix } => vec![p("Mix", mix, 0.0, 1.0)],
+            Op::Stretch { frame, .. } => vec![p(FRAME, frame, -1e6, 1e6)],
             Op::Fx(f) => {
                 let Some(s) = f.spec() else { return vec![] };
                 // A file edited by hand, or from a version whose effect had fewer settings, gets the defaults.
@@ -1026,6 +1125,7 @@ impl Op {
             ("Matte", Op::LumaKey { low: 0.2, high: 0.5, invert: false }),
             ("Generate", Op::Text(crate::text::Text::default())),
             ("Matte", Op::Smart(crate::smart::SmartMask::default())),
+            ("Time", Op::Stretch { frame: 0.0, fill: Fill::Flow, count: None }),
         ];
         let effects = fx::SPECS.iter().filter(|s| matches!(s.group, Group::Filter | Group::Generator));
         all.extend(effects.map(|s| (if s.group == Group::Generator { "Generate" } else { s.cat }, Op::Fx(Fx::new(s)))));
@@ -1259,8 +1359,24 @@ impl Node {
         if let Op::Polygon(p) = &self.op { Some(&p.keys) } else { None }
     }
 
-    /// Move everything that's tied to moments by `d`, for a copy in another clip.
-    pub fn shift(&mut self, d: i64) {
+    /// Move everything that's tied to moments by `d`, for a copy in another clip. Frame numbers count from a clip's first
+    /// moment, whichever way it plays: `was` and `now` are those of the two clips, and whether they play backwards.
+    pub fn shift(&mut self, d: i64, was: (i64, bool), now: (i64, bool)) {
+        if let Op::Stretch { count: Some(count), .. } = &mut self.op {
+            // Backwards, the first moment is the end of the first frame.
+            let frame = (count.at(1.0) - count.from).abs();
+            let first = |(t, back): (i64, bool)| if back { t - frame } else { t };
+            let turn = if was.1 == now.1 { 1 } else { -1 };
+            let place = |t: i64| first(now) + (t - first(was)) * turn;
+            (count.from, count.last, count.fps.0) = (place(count.from), place(count.last), count.fps.0 * turn);
+            for c in self.anim.values_mut() {
+                c.keys.iter_mut().for_each(|k| k.t = place(k.t));
+                if turn < 0 {
+                    c.turn_round(frame);
+                }
+            }
+            return;
+        }
         self.anim.values_mut().flat_map(|c| &mut c.keys).for_each(|k| k.t += d);
         match &mut self.op {
             Op::Polygon(p) => p.keys = std::mem::take(&mut p.keys).into_iter().map(|(t, s)| (t + d, s)).collect(),
@@ -1499,6 +1615,19 @@ impl Comp {
         (c, id)
     }
 
+    /// Take over the clip's Inspector settings of `from`, keys included; the defaults if it has none.
+    pub fn copy_inspector(&mut self, from: &Comp) {
+        let has = |c: &Comp| c.nodes.iter().any(|n| matches!(n.op, Op::Inspector(_)));
+        if !has(self) && !has(from) {
+            return;
+        }
+        let mut from = from.clone();
+        let (theirs, own) = (from.inspector(), self.inspector());
+        if let (Some(src), Some(n)) = (from.node(theirs).cloned(), self.node_mut(own)) {
+            *n = Node { id: n.id, name: n.name.clone(), pos: n.pos, inputs: n.inputs.clone(), ..src };
+        }
+    }
+
     /// The clip's Inspector node, added just before Media Out if it has none yet.
     pub fn inspector(&mut self) -> u32 {
         if let Some(n) = self.nodes.iter().find(|n| matches!(n.op, Op::Inspector(_))) {
@@ -1630,7 +1759,7 @@ impl Comp {
             }
             match &n.op {
                 Op::MediaIn => true,
-                Op::MediaOut | Op::Merge { .. } | Op::Blur { .. } | Op::ColorCorrect { .. } | Op::Invert | Op::Sharpen { .. } | Op::Glow { .. } | Op::Vignette { .. } | Op::Grain { .. } | Op::ColorSpace(_) => input(0),
+                Op::MediaOut | Op::Merge { .. } | Op::Blur { .. } | Op::ColorCorrect { .. } | Op::Invert | Op::Sharpen { .. } | Op::Glow { .. } | Op::Vignette { .. } | Op::Grain { .. } | Op::ColorSpace(_) | Op::Stretch { .. } => input(0),
                 Op::Dissolve { .. } => input(0) && input(1),
                 Op::Inspector(f) => *f == ClipFx::default() && n.anim.is_empty() && input(0),
                 Op::Fx(f) => f.spec().is_none_or(|s| s.group == Group::Filter && s.opaque) && input(0),
@@ -1678,27 +1807,179 @@ impl Comp {
 
     /// The result at `target` (default: Media Out) for the clip frame `media` at source time `t`.
     pub fn render(&self, media: Img, t: i64, target: Option<u32>) -> Img {
-        self.render_with(media, Vec::new(), t, target)
+        let (w, h) = (media.w, media.h);
+        self.render_with((w, h), vec![Pic { node: None, at: t, pair: false, img: Source::Made(Rc::new(media)), start: t, next: None }], t, t, target)
     }
 
-    /// The other files it shows: node, file and `shift`. Their frames go to `render_with`.
+    /// The other files it shows: node, file and `shift`.
     pub fn clips(&self) -> impl Iterator<Item = (u32, &std::path::PathBuf, i64)> {
         self.nodes.iter().filter(|n| !n.off).filter_map(|n| if let Op::Clip { path, shift } = &n.op { Some((n.id, path, *shift)) } else { None })
     }
 
-    /// `render` with the pictures of its `clips`; one that's missing is clear.
-    pub fn render_with(&self, media: Img, clips: Vec<(u32, Img)>, t: i64, target: Option<u32>) -> Img {
-        let Some(id) = target.filter(|&v| self.node(v).is_some()).or(self.output()) else { return media };
-        let (w, h, media) = (media.w, media.h, Rc::new(media));
-        let mut done = HashMap::new();
-        for n in self.nodes.iter().filter(|n| n.op == Op::MediaIn) {
-            done.insert(n.id, (media.clone(), self.uses(n.id) + (n.id == id) as usize));
+    /// Whether what `target` shows takes pictures from other moments than the one asked for.
+    pub fn stretches(&self, target: Option<u32>) -> bool {
+        self.shown_by(target).is_some_and(|id| self.leads_to_stretch(id))
+    }
+
+    fn leads_to_stretch(&self, id: u32) -> bool {
+        self.nodes.iter().any(|n| matches!(n.op, Op::Stretch { .. }) && !n.off && self.depends(id, n.id))
+    }
+
+    fn shown_by(&self, target: Option<u32>) -> Option<u32> {
+        target.filter(|&v| self.node(v).is_some()).or(self.output())
+    }
+
+    /// New Time Stretchers count the frames of the clip (`range` of its file, played `back`wards or not) and get a key at its
+    /// first and its last one, so it plays as before until those are changed.
+    pub fn settle(&mut self, range: (i64, i64), back: bool, fps: Fps) {
+        for n in &mut self.nodes {
+            let Op::Stretch { frame, count, .. } = &mut n.op else { continue };
+            if let Some(count) = count {
+                // A copy from a clip with another frame rate: the same moments by this clip's numbers.
+                let (new, old) = (fps.0 * count.fps.1, count.fps.0.abs() * fps.1);
+                if new != old {
+                    let by = (new as f64 / old as f64) as f32;
+                    *frame *= by;
+                    n.anim.values_mut().flat_map(|c| &mut c.keys).for_each(|k| k.v *= by);
+                    count.fps = (fps.0 * count.fps.0.signum(), fps.1);
+                }
+                continue;
+            }
+            let (a, b) = (fps.snap(range.0), fps.snap((range.1 - 1).max(range.0)));
+            *count = Some(Count { from: if back { b } else { a }, last: if back { a } else { b }, fps: (if back { -fps.0 } else { fps.0 }, fps.1) });
+            let last = (fps.frame_of(b) - fps.frame_of(a)) as f32;
+            let ends = if back { [(a, last), (b, 0.0)] } else { [(a, 0.0), (b, last)] };
+            let key = |(t, v)| Key { t, v, interp: Interp::Linear };
+            n.anim.entry(FRAME.into()).or_insert_with(|| Curve { keys: ends[..if a < b { 2 } else { 1 }].iter().copied().map(key).collect() });
         }
-        drop(media);
-        for (n, img) in clips {
-            done.insert(n, (Rc::new(img.fit(w, h)), self.uses(n) + (n == id) as usize));
+    }
+
+    /// A Time Stretcher at this speed from 0 on, 30 frames a second.
+    #[cfg(test)]
+    pub fn stretch(&mut self, speed: f32, fill: Fill) -> u32 {
+        let id = self.add(Op::Stretch { frame: 0.0, fill, count: Some(Count { from: 0, last: 0, fps: (30, 1) }) }, [0.0; 2]);
+        let key = |t, v| Key { t, v, interp: Interp::Linear };
+        self.node_mut(id).unwrap().anim.insert(FRAME.into(), Curve { keys: vec![key(0, 0.0), key(100 * SEC, 3000.0 * speed)] });
+        id
+    }
+
+    /// Without Time Stretchers, for a clip that's frozen anyway.
+    pub fn unstretched(&self) -> Comp {
+        let mut c = self.clone();
+        c.nodes.iter_mut().filter(|n| matches!(n.op, Op::Stretch { .. })).for_each(|n| n.off = true);
+        c
+    }
+
+    /// The moment a Time Stretcher shows at `t`.
+    fn moment(&self, node: &Node, t: i64) -> i64 {
+        let Op::Stretch { frame, count: Some(count), .. } = &node.op else { return t };
+        // Backwards a frame shows from its end down (see `Rate::file`), but its key sits at its start.
+        let t = if count.fps.0 < 0 { t - (count.from - count.at(1.0)) + SEC / 1000 } else { t };
+        let Some(keys) = node.anim.get(FRAME).map(|c| &c.keys).filter(|k| !k.is_empty()) else { return count.at(*frame) };
+        // In a transition a clip shows more than its own stretch: it runs on there, where its ends are as they were.
+        let as_was = |k: &Key| [count.from, count.last].contains(&k.t) && (count.at(k.v) - k.t).abs() < SEC / 1000;
+        if keys.len() > 1 && (t < keys[0].t && as_was(&keys[0]) || t > keys[keys.len() - 1].t && as_was(&keys[keys.len() - 1])) {
+            return t;
         }
-        Rc::unwrap_or_clone(self.eval(id, (w, h), t, &mut done, 0))
+        count.at(node.anim[FRAME].value(t).unwrap_or(*frame))
+    }
+
+    /// The moment of the clip's own picture that's shown at `t`.
+    // shortcut: the first one, when a composition shows several at once.
+    pub fn shown_at(&self, t: i64) -> i64 {
+        self.needs(None, t).iter().find(|n| n.node.is_none()).map_or(t, |n| n.at)
+    }
+
+    /// The pictures `target` takes at time `now`. The clip's own comes first, unless only other moments of it are shown.
+    pub fn needs(&self, target: Option<u32>, now: i64) -> Vec<Need<'_>> {
+        let mut out = Vec::new();
+        if !self.stretches(target) {
+            out.push(Need { node: None, path: None, at: now, shift: 0, pair: false });
+        }
+        if let Some(id) = self.shown_by(target) {
+            self.ask(id, now, false, &mut out, &mut Vec::new(), 0);
+        }
+        out
+    }
+
+    fn ask<'a>(&'a self, id: u32, at: i64, pair: bool, out: &mut Vec<Need<'a>>, seen: &mut Vec<(u32, i64, bool)>, depth: usize) {
+        let Some(n) = self.node(id).filter(|_| depth < 64 && !seen.contains(&(id, at, pair))) else { return };
+        seen.push((id, at, pair));
+        let need = match &n.op {
+            Op::MediaIn => Need { node: None, path: None, at, shift: 0, pair },
+            Op::Clip { path, shift } if !n.off => Need { node: Some(id), path: Some(path), at, shift: *shift, pair },
+            Op::Stretch { .. } if !n.off => {
+                if let Some(i) = n.inputs[0] {
+                    self.ask(i, self.moment(n, at), self.fills(n, i), out, seen, depth + 1);
+                }
+                return;
+            }
+            _ => return n.inputs.iter().flatten().for_each(|&i| self.ask(i, at, pair, out, seen, depth + 1)),
+        };
+        if !out.contains(&need) {
+            out.push(need);
+        }
+    }
+
+    /// Whether a Time Stretcher makes pictures between the frames of its input `i`. After another one there are none: that
+    /// one gives the exact moment.
+    fn fills(&self, node: &Node, i: u32) -> bool {
+        matches!(node.op, Op::Stretch { fill, .. } if fill != Fill::Nearest) && !self.leads_to_stretch(i)
+    }
+
+    /// `render` from the pictures of `needs(target, now)`, `w`×`h`; one that's missing is clear. `t`: the time everything else
+    /// goes by, which is the frame's own unless there's a Time Stretcher.
+    pub fn render_with(&self, (w, h): (usize, usize), pics: Vec<Pic>, now: i64, t: i64, target: Option<u32>) -> Img {
+        let Some(id) = self.shown_by(target) else { return pics.into_iter().next().map_or_else(|| Img::new(w, h), |p| Rc::unwrap_or_clone(p.img.img(w, h))) };
+        let mut given = Given { w, h, pics };
+        let mut done = self.pictures(&given, id, now, false, false);
+        if let Some(d) = done.get_mut(&id) {
+            d.1 += 1;
+        }
+        if !self.stretches(target) {
+            given.pics.clear(); // so nodes can work on them in place
+        }
+        Rc::unwrap_or_clone(self.eval(id, &given, t, &mut done, 0))
+    }
+
+    /// The pictures of the Media Ins behind node `id` at `at`; `second`: the frames after those.
+    fn pictures(&self, given: &Given, id: u32, at: i64, pair: bool, second: bool) -> Done {
+        let of = |node: Option<u32>| {
+            let mut all = given.pics.iter().filter(move |p| p.node == node);
+            // A clip that isn't from a file (titles, adjustment clips) looks the same at any time.
+            all.clone().find(|p| (p.at, p.pair) == (at, pair)).or_else(|| all.next().filter(|_| node.is_none()))
+        };
+        self.nodes.iter().filter(|n| self.depends(id, n.id)).filter_map(|n| {
+            let p = match n.op {
+                Op::MediaIn => of(None),
+                Op::Clip { .. } => of(Some(n.id)),
+                _ => None,
+            }?;
+            let img = p.next.as_ref().filter(|_| second).map_or(&p.img, |n| &n.0);
+            Some((n.id, (img.img(given.w, given.h), self.uses(n.id))))
+        }).collect()
+    }
+
+    /// What a Time Stretcher gives at `t`.
+    fn stretched(&self, node: &Node, given: &Given, t: i64, depth: usize) -> Img {
+        let (Some(i), Op::Stretch { fill, .. }) = (node.inputs[0].filter(|&i| self.gives(i, 0)), &node.op) else { return Img::new(given.w, given.h) };
+        let (at, pair) = (self.moment(node, t), self.fills(node, i));
+        let get = |t: i64, second: bool| self.eval(i, given, t, &mut self.pictures(given, i, at, pair, second), depth + 1);
+        // shortcut: files with other frame rates than the clip's own go by its frames; pair them one by one if that's seen.
+        let from = |p: &&Pic| self.nodes.iter().any(|n| (if p.node.is_none() { n.op == Op::MediaIn } else { p.node == Some(n.id) }) && self.depends(i, n.id));
+        let pic = given.pics.iter().filter(|p| (p.at, p.pair) == (at, pair) && !self.leads_to_stretch(i)).filter(from).min_by_key(|p| p.node);
+        // Straight from the file: no need to turn both frames into numbers first.
+        if let Some(Pic { img: Source::Raw(a), next: Some((Source::Raw(b), _, k)), .. }) = pic
+            && self.node(i).is_some_and(|n| matches!(n.op, Op::MediaIn | Op::Clip { .. }))
+            && [a, b].iter().all(|f| (f.width, f.height) == (given.w, given.h))
+        {
+            return flow::between(*a, *b, *k, *fill);
+        }
+        match pic.map(|p| (p.start, &p.next)) {
+            None => Rc::unwrap_or_clone(get(at, false)),
+            Some((start, None)) => Rc::unwrap_or_clone(get(start, false)),
+            Some((start, Some((_, next, k)))) => flow::between(&*get(start, false), &*get(*next, true), *k, *fill),
+        }
     }
 
     /// What arrives at input `k` of node `id`: what a tracker sees.
@@ -1757,7 +2038,8 @@ impl Comp {
         self.node(id).is_none_or(|n| !n.off || depth < 64 && n.inputs.first().copied().flatten().is_some_and(|i| self.gives(i, depth + 1)))
     }
 
-    fn eval(&self, id: u32, (w, h): (usize, usize), t: i64, done: &mut HashMap<u32, (Rc<Img>, usize)>, depth: usize) -> Rc<Img> {
+    fn eval(&self, id: u32, given: &Given, t: i64, done: &mut Done, depth: usize) -> Rc<Img> {
+        let (w, h) = (given.w, given.h);
         // A picture is handed over at its last use, so the node can work on it in place instead of on a copy.
         if let Some((img, left)) = done.remove(&id) {
             if left > 1 {
@@ -1768,7 +2050,9 @@ impl Comp {
         let blank = || Img::new(w, h);
         let Some(node) = self.node(id).filter(|_| depth < 64) else { return Rc::new(blank()) };
         let plugged = |i: &u32| self.gives(*i, 0);
-        let mut inputs: Vec<Option<Rc<Img>>> = node.inputs.iter().map(|i| i.filter(plugged).map(|i| self.eval(i, (w, h), t, done, depth + 1))).collect();
+        // What comes into a Time Stretcher is from other moments.
+        let taken = if matches!(node.op, Op::Stretch { .. }) && !node.off { &[] } else { &node.inputs[..] };
+        let mut inputs: Vec<Option<Rc<Img>>> = taken.iter().map(|i| i.filter(plugged).map(|i| self.eval(i, given, t, done, depth + 1))).collect();
         let mut input = |k: usize| inputs.get_mut(k).and_then(Option::take);
         // Input 0 is always connected or blank.
         let first = input(0);
@@ -1779,6 +2063,7 @@ impl Comp {
             _ if node.off => take(),
             Op::MediaIn | Op::Clip { .. } => blank(), // `render_with` put it in `done`
             Op::MediaOut => take(),
+            Op::Stretch { .. } => self.stretched(node, given, t, depth),
             Op::Fx(f) if node.inputs.is_empty() => fx::render(f, &blank(), t),
             Op::Fx(f) => {
                 filtered(take(), input(1), |src| if node.shutter > 0 && op.moves() { self.moved(node, Rc::new(src), t) } else { fx::render(f, &src, t) })
@@ -2050,6 +2335,57 @@ mod tests {
     }
 
     /// Every tracker operation renders the motion it tracked (paths made by hand: 0.1 to the right at t=1).
+    /// A picture lower or narrower than the shares work is handed out in is done all the same.
+    #[test]
+    fn thin_pictures_are_blurred_too() {
+        for (w, h) in [(200, 10), (10, 200), (3, 3)] {
+            let img = Img { w, h, px: (0..w * h).map(|i| [(i % 7) as f32 / 7.0, 0.5, 0.2, 1.0]).collect() };
+            let many = blur(&img, 2, 2);
+            set_threads(1);
+            let one = blur(&img, 2, 2);
+            set_threads(0);
+            assert!(many == one && many.px[w * h / 2][3] > 0.99, "{w}x{h}");
+        }
+    }
+
+    /// A new Time Stretcher changes nothing, not even beyond the clip's ends (a transition shows some of that); a copy in a clip
+    /// with another frame rate shows the same moments by that clip's numbers.
+    #[test]
+    fn a_new_stretcher_changes_nothing() {
+        let frame = |n: i64| Fps(30, 1).time_of(n);
+        for back in [false, true] {
+            let mut c = Comp::new();
+            let (media, slow) = (c.nodes[0].id, c.add(Op::Stretch { frame: 0.0, fill: Fill::Flow, count: None }, [0.0; 2]));
+            c.insert_after(media, slow);
+            c.settle((frame(10), frame(50)), back, Fps(30, 1));
+            for n in 2..60 {
+                let at = if back { frame(n + 1) - SEC / 1000 } else { frame(n) };
+                assert!((c.shown_at(at) - frame(n)).abs() < 100, "{back} {n}: {}", c.shown_at(at));
+            }
+            let keys = &mut c.node_mut(slow).unwrap().anim.get_mut(FRAME).unwrap().keys;
+            keys[1].v = 20.0;
+            let was: Vec<i64> = (10..60).map(|n| c.shown_at(frame(n))).collect();
+            assert!((40..49).all(|i| was[i] == was[40]), "an end that was changed holds");
+            c.settle((frame(10), frame(50)), back, Fps(60, 1));
+            assert_eq!(c.node(slow).unwrap().anim[FRAME].keys[1].v, 40.0);
+            if !back {
+                assert!((10..60).all(|n| (c.shown_at(frame(n)) - was[n as usize - 10]).abs() < 100));
+            }
+        }
+    }
+
+    /// The frame that's on screen, on whatever input its Time Stretcher sits.
+    #[test]
+    fn a_stretched_foreground_tells_its_moment() {
+        let mut c = Comp::new();
+        let (media, out) = (c.nodes[0].id, c.output().unwrap());
+        let slow = c.stretch(0.5, Fill::Flow);
+        let back = c.add(Op::catalog().into_iter().find(|o| o.1.label() == "Background").unwrap().1, [0.0; 2]);
+        c.connect(media, slow, 0);
+        c.merge_into(back, slow, out, 0);
+        assert!((c.shown_at(SEC) - SEC / 2).abs() < SEC / 1000 && Comp::new().shown_at(500) == 500);
+    }
+
     #[test]
     fn wires_find_their_input_and_nodes_move_between_wires() {
         let mut c = Comp::new();
@@ -2477,7 +2813,8 @@ mod tests {
         c.merge_into(file, media, out, 0);
         assert_eq!(c.clips().map(|c| (c.0, c.2)).collect::<Vec<_>>(), [(file, 7)]);
         let (red, blue) = (solid(40, 20, [1.0, 0.0, 0.0, 1.0]), solid(10, 10, [0.0, 0.0, 1.0, 1.0]));
-        let img = c.render_with(red.clone(), vec![(file, blue)], 0, None);
+        let pic = |node, img: &Img| Pic { node, at: 0, pair: false, img: Source::Made(Rc::new(img.clone())), start: 0, next: None };
+        let img = c.render_with((40, 20), vec![pic(None, &red), pic(Some(file), &blue)], 0, 0, None);
         assert_eq!((img.px[10 * 40 + 20], img.px[10 * 40 + 2]), ([0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]), "square, so there's clip left beside it");
         assert_eq!(c.render(red, 0, None).px[10 * 40 + 20], [1.0, 0.0, 0.0, 1.0]);
         assert!(c.is_opaque() && !c.is_passthrough(None));
@@ -2510,7 +2847,7 @@ mod tests {
         assert!(poly(n).keys.values().all(|s| s.len() == 5) && (poly(n).keys[&200][4][1] - 0.5).abs() < 1e-6);
         poly(n).remove_point(0);
         assert!(poly(n).keys.values().all(|s| s.len() == 4) && poly(n).points.len() == 4);
-        n.shift(-100);
+        n.shift(-100, (0, false), (-100, false));
         assert_eq!(poly(n).keys.keys().copied().collect::<Vec<_>>(), [0, 100]);
         let saved: Node = serde_json::from_str(&serde_json::to_string(&*n).unwrap()).unwrap();
         assert_eq!(saved, *n);

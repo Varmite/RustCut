@@ -387,10 +387,10 @@ struct Stretch {
 
 impl Stretch {
     /// `n` (up to `HOP`) frames from `at`, in frames of the time the clip plays.
-    fn next(&mut self, d: &mut Decoder, rate: Rate, at: i64, n: usize) -> Vec<u8> {
+    fn next(&mut self, d: &mut Decoder, rate: &Rate, at: i64, n: usize) -> Vec<u8> {
         const LOOK: usize = HOP / 2;
         let from = rate.from * RATE / SEC;
-        let first = (at as f64 * rate.speed.abs()) as i64 - LOOK as i64;
+        let first = (rate.travel(at as f64 * SEC as f64 / RATE as f64) * RATE as f64 / SEC as f64) as i64 - LOOK as i64;
         let len = 2 * HOP + 2 * LOOK;
         let near = if rate.speed < 0.0 {
             let mut v = self.reader.get(d, from - first - len as i64, len);
@@ -505,11 +505,11 @@ impl Source {
             self.want = Some(t);
             self.eos = dec.as_mut().is_none_or(|d| d.seek(t).is_err());
         }
-        let rate = self.segs[i].rate;
+        let rate = self.segs[i].rate.clone();
         if !rate.is_normal() {
             let at = src_in * RATE / SEC + self.pos - start;
             let mut out = match dec {
-                Some(d) if rate.speed != 0.0 => self.stretch.next(d, rate, at, room.min(HOP as i64) as usize),
+                Some(d) if rate.speed != 0.0 => self.stretch.next(d, &rate, at, room.min(HOP as i64) as usize),
                 _ => silence(room.min(CHUNK)),
             };
             self.finish(i, &mut out, at * SEC / RATE);
@@ -623,13 +623,17 @@ mod tests {
         let normal = play(Rate::default(), 3 * SEC, SEC / 2);
         for (speed, from) in [(0.5, 0), (2.0, 0), (1.3, 0), (-1.0, 3 * SEC), (-2.0, 3 * SEC), (-0.4, 3 * SEC)] {
             for start in [SEC / 2, SEC / 2 + 12_345] {
-                let out = play(Rate { speed, from, blend: false }, 5 * SEC, start);
+                let out = play(Rate { speed, from, ..Rate::default() }, 5 * SEC, start);
                 assert!((loudness(&out) / loudness(&normal) - 1.0).abs() < 0.1, "{speed}: {} against {}", loudness(&out), loudness(&normal));
                 assert!((pitch(&out) / pitch(&normal) - 1.0).abs() < 0.03, "{speed}: {} against {}", pitch(&out), pitch(&normal));
             }
         }
-        assert_eq!(loudness(&play(Rate { speed: 0.0, from: SEC, blend: false }, 3 * SEC, 0)), 0.0);
-        assert_eq!(loudness(&play(Rate { speed: 2.0, from: 0, blend: false }, 5 * SEC, 2 * SEC)), 0.0, "nothing past the file's end");
+        assert_eq!(loudness(&play(Rate { speed: 0.0, from: SEC, ..Rate::default() }, 3 * SEC, 0)), 0.0);
+        for back in [false, true] {
+            let out = play(Rate::ramp(back, 3 * SEC, &[(SEC, 0.6), (2 * SEC, 1.8)], true, false), 3 * SEC, SEC);
+            assert!((loudness(&out) / loudness(&normal) - 1.0).abs() < 0.1 && (pitch(&out) / pitch(&normal) - 1.0).abs() < 0.03, "a ramp keeps the pitch too");
+        }
+        assert_eq!(loudness(&play(Rate { speed: 2.0, ..Rate::default() }, 5 * SEC, 2 * SEC)), 0.0, "nothing past the file's end");
     }
 
     #[test]

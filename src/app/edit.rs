@@ -180,6 +180,12 @@ fn snap_to(points: &[i64], t: i64, tol: i64) -> Option<i64> {
     points.iter().copied().filter(|p| (p - t).abs() <= tol).min_by_key(|p| (p - t).abs())
 }
 
+/// Where clip `r` of `before` is in `after`, in which clips have moved but none came or went.
+fn moved_to(before: &Timeline, after: &Timeline, r: ClipRef) -> Option<ClipRef> {
+    let i = before.tracks(r.kind)[r.track].clips.iter().position(|c| c.start == r.start)?;
+    Some(ClipRef { start: after.tracks(r.kind)[r.track].clips.get(i)?.start, ..r })
+}
+
 impl App {
     /// The media pool, the effects, or both with the effects underneath.
     pub(super) fn library_ui(&mut self, ui: &mut egui::Ui, pool: bool, pool_ui: impl FnOnce(&mut Self, &mut egui::Ui)) {
@@ -261,11 +267,7 @@ impl App {
         let halves = clip.as_ref().map_or_else(Vec::new, |(r, _)| self.timeline.with_links(*r));
         let has = |k: Kind| halves.iter().any(|c| c.kind == k);
         let on = [has(Kind::Video), has(Kind::Audio), !halves.is_empty(), true];
-        // The tab last picked, unless this clip has nothing on it.
-        let mut tab = self.panels.inspector_tab;
-        if !on[tab] {
-            tab = on.iter().position(|o| *o).unwrap_or(3);
-        }
+        let mut tab = self.inspector_tab(&halves);
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
         for (i, (icon, label)) in [("clips", "Video"), ("sound", "Audio"), ("fx", "Effects"), ("pool", "File")].into_iter().enumerate() {
             let r = Rect::from_min_size(pos2(row.left() + i as f32 * row.width() / 4.0, row.top()), vec2(row.width() / 4.0, row.height()));
@@ -391,19 +393,43 @@ impl App {
         }
     }
 
+    /// The inspector's tab: the one last picked, unless this clip (its linked `halves`) has nothing on it.
+    fn inspector_tab(&self, halves: &[ClipRef]) -> usize {
+        let has = |k: Kind| halves.iter().any(|c| c.kind == k);
+        let on = [has(Kind::Video), has(Kind::Audio), !halves.is_empty(), true];
+        Some(self.panels.inspector_tab).filter(|t| on[*t]).or_else(|| on.iter().position(|o| *o)).unwrap_or(3)
+    }
+
+    /// The clip whose Dynamic Zoom boxes are in the timeline viewer, over its whole picture. While it plays, the
+    /// movement shows instead.
+    pub(super) fn zoom_clip(&self) -> Option<ClipRef> {
+        if !self.zoom_edit || self.page != super::Page::Edit || self.cinema || !self.show_inspector || self.timeline_mon.is_playing() {
+            return None;
+        }
+        let first = *self.selection.first().filter(|r| self.timeline.get(**r).is_some())?;
+        let halves = self.timeline.with_links(first);
+        let r = halves.iter().copied().find(|r| r.kind == Kind::Video).filter(|_| self.inspector_tab(&halves) == 0)?;
+        let c = self.timeline.get(r)?;
+        (c.zoom.is_some() && !c.disabled && !c.caption && (c.start..c.end()).contains(&self.timeline_mon.playhead)).then_some(r)
+    }
+
     /// Whether a clip's file has a speed: photos, titles and generators don't.
     fn has_speed(&self, r: ClipRef) -> bool {
         self.timeline.get(r).is_some_and(|c| !c.adjust && !self.media[c.media].info.still)
     }
 
     fn speed_ui(&mut self, ui: &mut egui::Ui, r: ClipRef) {
-        let Some(old) = self.timeline.get(r).map(|c| c.rate.speed).filter(|_| self.has_speed(r)) else { return };
+        let Some(clip) = self.timeline.get(r).cloned().filter(|_| self.has_speed(r)) else { return };
+        let (old, ramp) = (clip.rate.speed, !clip.rate.points.is_empty());
         let frozen = old == 0.0;
         let (mut percent, mut back) = (if frozen { 100.0 } else { (old.abs() * 100.0) as f32 }, old < 0.0);
         let reset = super::widgets::section_head(ui, "Speed", "Normal speed, forwards");
         let shown = percent;
         if frozen {
             ui.weak("Frozen on one frame. Reset plays it again.");
+        } else if ramp {
+            ui.checkbox(&mut back, "Play backwards");
+            self.speed_points_ui(ui, r, &clip, back);
         } else {
             ui.horizontal(|ui| {
                 ui.add_space(KEYS_W + ui.spacing().item_spacing.x);
@@ -419,17 +445,138 @@ impl App {
                 self.commit(before);
             }
         }
+        if !frozen && ui.button("Add Speed Point").on_hover_text("Change speed along the clip: put a point here and another one further on, then give each its speed").clicked() {
+            return self.add_speed_point(&[r]);
+        }
         ui.checkbox(&mut self.prefs.ripple_speed, "Move the clips after it").on_hover_text("Otherwise a clip that gets longer stops at the next one");
         if !frozen && r.kind == Kind::Video && ui.add(egui::Button::new("Freeze Frame").shortcut_text(self.keymap.label("freeze"))).on_hover_text("Hold the frame at the playhead for the whole clip").clicked() {
             self.freeze_clips(&[r]);
         } else if reset {
             self.change_speed(&[r], 1.0);
-        } else if percent != shown || back != (old < 0.0) {
+        } else if !ramp && (percent != shown || back != (old < 0.0)) {
             // From how it was when the drag began, so the clip doesn't lose anything on the way.
             let speed = percent as f64 / 100.0 * if back { -1.0 } else { 1.0 };
             let base = self.look_before.get_or_insert_with(|| self.timeline.clone()).clone();
             self.timeline = self.with_speed(base, &[r], speed);
         }
+    }
+
+    /// The clip's speed points, one row each.
+    fn speed_points_ui(&mut self, ui: &mut egui::Ui, r: ClipRef, c: &crate::timeline::Clip, back: bool) {
+        let (fps, mut ease, mut set, mut gone) = (self.fps(), c.rate.ease, None, None);
+        for (i, &(at, speed)) in c.rate.points.iter().enumerate() {
+            ui.push_id(("speed-point", i), |ui| {
+                let t = c.start + at - c.src_in;
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(fps.timecode(t.max(0))).small()).on_hover_text("Go to this point").clicked() {
+                        self.timeline_mon.seek(&self.audio.clone(), t.clamp(c.start, c.end() - 1));
+                    }
+                    if ui.small_button("✕").on_hover_text("Remove this point").clicked() {
+                        gone = Some(i);
+                    }
+                    if !(c.start..=c.end()).contains(&t) {
+                        ui.weak("outside the clip");
+                    }
+                });
+                let mut percent = (speed * 100.0) as f32;
+                ui.horizontal(|ui| {
+                    ui.add_space(KEYS_W + ui.spacing().item_spacing.x);
+                    dial(ui, "Speed (%)", &mut percent, 10.0..=800.0, true, 100.0).on_hover_text("The sound keeps its pitch");
+                });
+                if percent != (speed * 100.0) as f32 {
+                    set = Some((i, percent as f64 / 100.0));
+                }
+            });
+        }
+        ui.checkbox(&mut ease, "Change speed gently").on_hover_text("Ease from one point to the next instead of speeding up evenly");
+        if let Some(i) = gone.filter(|_| c.rate.points.len() == 1) {
+            return self.change_speed(&[r], c.rate.points[i].1 * c.rate.speed.signum());
+        }
+        if set.is_none() && gone.is_none() && ease == c.rate.ease && back == (c.rate.speed < 0.0) {
+            return;
+        }
+        // From how it was when the drag began: frames are rounded only once.
+        let base = self.look_before.get_or_insert_with(|| self.timeline.clone()).clone();
+        let Some(mut points) = base.get(r).map(|c| if c.rate.points.is_empty() { Vec::new() } else { c.rate.file_points() }) else { return };
+        if let Some((i, speed)) = set
+            && let Some(p) = points.get_mut(i)
+        {
+            p.1 = speed;
+        }
+        if let Some(i) = gone.filter(|i| *i < points.len()) {
+            points.remove(i);
+        }
+        if !points.is_empty() {
+            self.timeline = self.with_points(base, r, back, &points, ease);
+        }
+    }
+
+    /// `tl` with clip `r` (and its links) going through `points`: moments of its file and the speed there.
+    fn with_points(&self, mut tl: Timeline, r: ClipRef, back: bool, points: &[(i64, f64)], ease: bool) -> Timeline {
+        let (fps, Some(lead)) = (self.fps(), tl.get(r).cloned()) else { return tl };
+        tl.retime(r, |k, media| lead.ramp_for(k, media, back, points, ease), self.prefs.ripple_speed, |m| self.media[m].info.duration, |t| fps.snap(t + fps.time_of(1) / 2));
+        tl
+    }
+
+    /// Do `f` to each clip that has a speed and moves, later ones first (the earlier ones move them), as one undo step.
+    fn retime_clips(&mut self, refs: &[ClipRef], f: impl Fn(&Self, Timeline, ClipRef) -> Timeline) {
+        let before = self.timeline.clone();
+        let mut refs: Vec<ClipRef> = refs.iter().copied().filter(|&r| self.has_speed(r) && self.media[before.get(r).unwrap().media].info.duration > 0 && before.get(r).unwrap().rate.speed != 0.0).collect();
+        refs.sort_by_key(|r| std::cmp::Reverse(r.start));
+        let mut done = Vec::new();
+        for r in refs {
+            if !done.contains(&r) {
+                done.extend(before.with_links(r));
+                if let Some(r) = moved_to(&before, &self.timeline, r) {
+                    self.timeline = f(self, self.timeline.clone(), r);
+                }
+            }
+        }
+        self.reselect(&before);
+        self.commit(before);
+    }
+
+    /// Put a speed point at the playhead, or in the middle of a clip that isn't under it. The clip stays as long as it is.
+    pub fn add_speed_point(&mut self, refs: &[ClipRef]) {
+        let now = self.fps().snap(self.timeline_mon.playhead);
+        self.retime_clips(refs, |app, tl, r| {
+            let c = tl.get(r).unwrap();
+            let t = c.src_in + if (c.start..c.end()).contains(&now) { now - c.start } else { c.len() / 2 };
+            let (at, speed, back, ease) = (c.rate.edge(t), c.rate.at(t), c.rate.speed < 0.0, c.rate.ease || c.rate.points.is_empty());
+            let mut points = c.rate.file_points();
+            let frame = Fps::of(&app.media[c.media].info).time_of(1);
+            if points.iter().any(|p| (p.0 - at).abs() < frame) {
+                return tl;
+            }
+            // One gentle change of speed becomes two: with the speed of the moment they'd take longer or shorter together.
+            let before = points.iter().filter(|p| p.0 < at).max_by_key(|p| p.0);
+            let after = points.iter().filter(|p| p.0 > at).min_by_key(|p| p.0);
+            let speed = match (before, after) {
+                (Some(&(ta, a)), Some(&(tb, b))) if ease => {
+                    let (da, db) = ((at - ta) as f64, (tb - at) as f64);
+                    let long = |v: f64| da / (a + v) + db / (v + b) > (da + db) / (a + b);
+                    let (mut lo, mut hi) = (a.min(b), a.max(b));
+                    for _ in 0..50 {
+                        let v = (lo + hi) / 2.0;
+                        if long(v) { lo = v } else { hi = v }
+                    }
+                    hi
+                }
+                _ => speed,
+            };
+            points.push((at, speed));
+            app.with_points(tl, r, back, &points, ease)
+        });
+    }
+
+    /// Give clips one of the ready-made ramps: speeds at even steps from their start to their end.
+    pub fn speed_ramp(&mut self, refs: &[ClipRef], speeds: &[f64]) {
+        self.retime_clips(refs, |app, tl, r| {
+            let c = tl.get(r).unwrap();
+            let (back, (a, b)) = (c.rate.speed < 0.0, (c.rate.edge(c.src_in), c.rate.edge(c.src_out)));
+            let points: Vec<_> = speeds.iter().enumerate().map(|(i, v)| (a + (b - a) * i as i64 / (speeds.len() - 1) as i64, *v)).collect();
+            app.with_points(tl, r, back, &points, true)
+        });
     }
 
     /// Dynamic Zoom: a slow move over the whole clip.
@@ -443,6 +590,10 @@ impl App {
         let mut on = new.is_some();
         if ui.checkbox(&mut on, "Move slowly over the picture").on_hover_text("From one part of it to another, over the whole clip however long it gets. Made for photos").changed() {
             new = on.then(Zoom::default);
+            self.zoom_edit = on;
+        }
+        if on {
+            ui.checkbox(&mut self.zoom_edit, "Boxes in the viewer").on_hover_text("Shows the whole picture with what's seen at the start (green) and the end (red). Drag inside a box to move it, a corner to size it. Play to see the movement");
         }
         if let Some(z) = &mut new {
             for (name, (mid, size)) in [("Start", &mut z.from), ("End", &mut z.to)] {
@@ -471,13 +622,14 @@ impl App {
     }
 
     fn with_speed(&self, mut tl: Timeline, refs: &[ClipRef], speed: f64) -> Timeline {
-        let fps = self.fps();
+        let (fps, before) = (self.fps(), tl.clone());
         let mut refs: Vec<ClipRef> = refs.iter().copied().filter(|&r| self.has_speed(r)).collect();
         refs.sort_by_key(|r| std::cmp::Reverse(r.start)); // later ones first: the earlier ones move them
         let mut done = Vec::new();
         for r in refs {
             if !done.contains(&r) {
-                done.extend(tl.with_links(r));
+                done.extend(before.with_links(r));
+                let Some(r) = moved_to(&before, &tl, r) else { continue };
                 tl.set_speed(r, speed, self.prefs.ripple_speed, |m| self.media[m].info.duration, |t| fps.snap(t + fps.time_of(1) / 2));
             }
         }
@@ -487,12 +639,58 @@ impl App {
     /// Play clips at `speed` times normal (negative: backwards), as one undo step.
     pub fn change_speed(&mut self, refs: &[ClipRef], speed: f64) {
         let before = self.timeline.clone();
-        // Clips move but none come or go: what was selected is still at the same place in its track.
-        let place = |tl: &Timeline, r: &ClipRef| tl.tracks(r.kind)[r.track].clips.iter().position(|c| c.start == r.start);
-        let picked: Vec<_> = self.selection.iter().filter_map(|r| Some((*r, place(&before, r)?))).collect();
         self.timeline = self.with_speed(before.clone(), refs, speed);
-        self.selection = picked.into_iter().map(|(r, i)| ClipRef { start: self.timeline.tracks(r.kind)[r.track].clips[i].start, ..r }).collect();
+        self.reselect(&before);
         self.commit(before);
+    }
+
+    /// Clips have moved but none came or went: what was selected is still at the same place in its track.
+    pub(super) fn reselect(&mut self, before: &Timeline) {
+        self.selection = self.selection.iter().filter_map(|&r| moved_to(before, &self.timeline, r)).collect();
+    }
+
+    /// Give the selected clips the copied clip's speed, or its speed points (at the same place in the clip).
+    pub(super) fn paste_speed(&mut self) {
+        let Some(from) = self.clip_board.iter().map(|c| &c.2).find(|c| !c.adjust && !c.caption && c.rate.speed != 0.0 && !self.media[c.media].info.still).cloned() else { return };
+        let refs = self.selection.clone();
+        if from.rate.points.is_empty() {
+            return self.change_speed(&refs, from.rate.speed);
+        }
+        self.retime_clips(&refs, |app, tl, r| {
+            // Backwards a clip starts at the end of its stretch of the file.
+            let back = from.rate.speed < 0.0;
+            let begin = |c: &Clip| if back { c.file_range().1 } else { c.file_range().0 };
+            let d = begin(tl.get(r).unwrap()) - begin(&from);
+            let points: Vec<_> = from.rate.file_points().into_iter().map(|(t, v)| (t + d, v)).collect();
+            app.with_points(tl, r, from.rate.speed < 0.0, &points, from.rate.ease)
+        });
+    }
+
+    /// What Paste Attributes takes along.
+    pub(super) fn attributes_ui(&mut self, ui: &mut egui::Ui) {
+        let from = |k: Kind| self.clip_board.iter().find(|c| c.0 == k && !c.2.caption).map(|c| &c.2);
+        let to = |k: Kind| self.selection.iter().flat_map(|&r| self.timeline.with_links(r)).any(|r| r.kind == k);
+        let (video, audio) = (from(Kind::Video).is_some() && to(Kind::Video), from(Kind::Audio).is_some() && to(Kind::Audio));
+        let timed = self.clip_board.iter().any(|c| !c.2.adjust && !c.2.caption && c.2.rate.speed != 0.0 && !self.media[c.2.media].info.still);
+        let name = self.clip_board.first().map_or("", |c| if c.2.name.is_empty() { &self.media[c.2.media].name } else { &c.2.name });
+        ui.weak(format!("From “{name}” to the selected clips"));
+        ui.add_space(6.0);
+        let p = &mut self.prefs.paste;
+        ui.columns(2, |cols| {
+            let picture = [(&mut p.effects, "Effects and composition"), (&mut p.inspector, "Position, crop, opacity"), (&mut p.grade, "Colour grade"), (&mut p.blend, "Composite mode"), (&mut p.zoom, "Dynamic Zoom")];
+            let sound = [(&mut p.volume, "Volume and keyframes"), (&mut p.pan, "Pan"), (&mut p.eq, "Equalizer"), (&mut p.clean, "Noise removal"), (&mut p.sound_fx, "Sound effects")];
+            for (ui, (title, on, list)) in cols.iter_mut().zip([("Picture", video, picture), ("Sound", audio, sound)]) {
+                ui.strong(title);
+                ui.add_enabled_ui(on, |ui| {
+                    for (v, name) in list {
+                        ui.checkbox(v, name);
+                    }
+                });
+            }
+        });
+        ui.separator();
+        ui.checkbox(&mut p.fades, "Fades");
+        ui.add_enabled(timed, egui::Checkbox::new(&mut p.speed, "Speed")).on_hover_text("Clips get longer or shorter; those after them move along if that's on in the inspector's Speed");
     }
 
     /// Hold the frame at the playhead (or a clip's first one, if the playhead is elsewhere).
@@ -601,7 +799,9 @@ impl App {
                 self.export_still(ui.ctx());
             }
         });
-        if !source && self.panels.transform {
+        if let Some(r) = self.zoom_clip().filter(|_| !source) {
+            self.zoom_overlay(ui, &resp, rect, r);
+        } else if !source && self.panels.transform {
             self.clip_box(ui, &resp, rect);
         }
         // Drag the marked range of the source clip onto the timeline.
@@ -1369,7 +1569,7 @@ impl App {
         }
         // Render cache bar under the ruler: red needs caching, blue is cached.
         let mut at = 0;
-        for seg in self.timeline_program().video {
+        for seg in self.output_program().video {
             let len = seg.src_out - seg.src_in;
             if let Some(key) = seg.cache.then(|| crate::cache::key(&seg)).flatten() {
                 let bar = |a: i64, b: i64, c: Color32| {
@@ -1463,11 +1663,20 @@ impl App {
                 }
                 let name = if c.name.is_empty() { &m.name } else { &c.name };
                 let name = match c.rate.speed {
-                    1.0 => name.clone(),
+                    1.0 if c.rate.points.is_empty() => name.clone(),
                     0.0 => format!("Frozen  {name}"),
+                    _ if !c.rate.points.is_empty() => {
+                        let v = || c.rate.points.iter().map(|p| p.1 * c.rate.speed.signum() * 100.0);
+                        format!("{:.0} to {:.0}%  {name}", v().fold(f64::MAX, f64::min), v().fold(f64::MIN, f64::max))
+                    }
                     s => format!("{:.0}%  {name}", s * 100.0),
                 };
                 let name = if c.caption { name.replace('\n', " ") } else { name };
+                for p in c.rate.points.iter().filter(|p| (c.src_in..=c.src_out).contains(&p.0)) {
+                    let at = to_x(c.start + p.0 - c.src_in);
+                    cp.vline(at, cr.y_range(), Stroke::new(1.0, Color32::from_white_alpha(110)));
+                    cp.text(pos2(at + 3.0, cr.top() + 1.0), Align2::LEFT_TOP, format!("{:.0}%", p.1 * 100.0), FontId::proportional(9.0), Color32::from_white_alpha(200));
+                }
                 let ink = if c.disabled { Color32::from_gray(140) } else { Color32::from_gray(240) };
                 let y = cr.bottom() - foot / 2.0;
                 // Names stay in view when a clip starts left of it.
@@ -2027,6 +2236,10 @@ impl App {
         if ui.add(egui::Button::new("Join Clips").shortcut_text(self.keymap.label("join"))).on_hover_text("Take back cuts that change nothing (shown dashed)").clicked() {
             self.run_action("join", &ui.ctx().clone());
         }
+        if ui.add(egui::Button::new("Change Clip Duration…").shortcut_text(self.keymap.label("clip_duration"))).clicked() {
+            self.run_action("clip_duration", &ui.ctx().clone());
+            ui.close();
+        }
         let any = !self.selection.is_empty();
         let off = any && self.selection.iter().all(|&r| self.timeline.get(r).is_some_and(|c| c.disabled));
         if ui.add_enabled(any, egui::Button::new(if off { "Enable Clip" } else { "Disable Clip" }).shortcut_text(self.keymap.label("toggle_clip"))).clicked() {
@@ -2057,17 +2270,37 @@ impl App {
         let timed: Vec<ClipRef> = self.selection.iter().copied().filter(|&r| self.has_speed(r)).collect();
         if !timed.is_empty() {
             ui.menu_button("Clip Speed", |ui| {
-                let now = self.timeline.get(timed[0]).map_or(1.0, |c| c.rate.speed);
+                let rate = self.timeline.get(timed[0]).map(|c| c.rate.clone()).unwrap_or_default();
+                let (now, ramp) = (rate.speed, !rate.points.is_empty());
                 let mut pick = None;
                 for percent in [25, 50, 75, 100, 150, 200, 400, 800] {
                     let speed = percent as f64 / 100.0 * if now < 0.0 { -1.0 } else { 1.0 };
-                    if ui.selectable_label(now == speed, format!("{percent}%")).clicked() {
+                    if ui.selectable_label(now == speed && !ramp, format!("{percent}%")).clicked() {
                         pick = Some(speed);
                     }
                 }
                 ui.separator();
                 if ui.selectable_label(now < 0.0, "Backwards").clicked() {
-                    pick = Some(if now == 0.0 { -1.0 } else { -now });
+                    if ramp {
+                        self.retime_clips(&timed, |app, tl, r| {
+                            let c = tl.get(r).unwrap().rate.clone();
+                            if c.points.is_empty() { app.with_speed(tl, &[r], if now < 0.0 { c.speed.abs() } else { -c.speed.abs() }) } else { app.with_points(tl, r, now >= 0.0, &c.file_points(), c.ease) }
+                        });
+                        ui.close();
+                    } else {
+                        pick = Some(if now == 0.0 { -1.0 } else { -now });
+                    }
+                }
+                let moving = timed.iter().any(|&r| self.timeline.get(r).is_some_and(|c| c.rate.speed != 0.0));
+                for (name, speeds) in [("Ramp: Slow to Fast", &[0.5, 2.0][..]), ("Ramp: Fast to Slow", &[2.0, 0.5]), ("Ramp: Slow in the Middle", &[2.0, 0.4, 2.0])] {
+                    if ui.add_enabled(moving, egui::Button::new(name)).on_hover_text("The speed points are in the inspector, under Speed").clicked() {
+                        self.speed_ramp(&timed, speeds);
+                        ui.close();
+                    }
+                }
+                if ui.add_enabled(moving, egui::Button::new("Add Speed Point")).on_hover_text("At the playhead").clicked() {
+                    self.add_speed_point(&timed);
+                    ui.close();
                 }
                 if ui.add(egui::Button::new("Freeze Frame").selected(now == 0.0).shortcut_text(self.keymap.label("freeze"))).clicked() {
                     self.freeze_clips(&timed);
@@ -2099,6 +2332,18 @@ impl App {
         }
         if !heard.is_empty() && ui.button("Remove Silence…").on_hover_text("Cut out the pauses, picture included").clicked() {
             self.dialog = Some(super::Dialog::Silence(heard.clone()));
+            ui.close();
+        }
+        if !heard.is_empty() && ui.button("Duck Under Other Sound…").on_hover_text("Turn these clips (music, say) down while other tracks are heard").clicked() {
+            self.dialog = Some(super::Dialog::Duck(heard.clone(), None, None));
+            ui.close();
+        }
+        if !heard.is_empty() && ui.button("Mark Beats").on_hover_text("Put a timeline marker on every beat of the music").clicked() {
+            self.mark_beats(&heard, &ui.ctx().clone());
+            ui.close();
+        }
+        if heard.len() > 1 && ui.button("Line Up by Sound").on_hover_text("Move the clips so that what's heard in all of them is heard at once. The one with a picture stays where it is").clicked() {
+            self.line_up(&heard, &ui.ctx().clone());
             ui.close();
         }
         if (!heard.is_empty() || self.listening.is_some()) && ui.button(format!("{}…", self.transcribe_label()).replace("ing…", "ing")).on_hover_text("Captions made from what's said, in English").clicked() {
@@ -2136,8 +2381,8 @@ impl App {
         if ui.add(egui::Button::new("Copy").shortcut_text(self.keymap.label("copy"))).clicked() {
             self.copy_clips(ui.ctx());
         }
-        if ui.add_enabled(!self.clip_board.is_empty(), egui::Button::new("Paste Attributes").shortcut_text(self.keymap.label("paste_attributes"))).on_hover_text("Composition, grade, volume and pan of the copied clip").clicked() {
-            self.paste_attributes();
+        if ui.add_enabled(!self.clip_board.is_empty(), egui::Button::new("Paste Attributes…").shortcut_text(self.keymap.label("paste_attributes"))).on_hover_text("Pick which settings of the copied clip these get").clicked() {
+            self.ask_attributes();
         }
         ui.separator();
         if ui.add_enabled(self.selection.len() > 1, egui::Button::new("Link Clips")).clicked() {

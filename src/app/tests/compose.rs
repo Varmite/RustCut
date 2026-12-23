@@ -306,6 +306,45 @@ fn the_node_editor_zooms() {
     assert!(scale <= 1.0 && ((b.x - a.x) - d * scale).abs() < 3.0 && b.x < 1600.0 && b.y < 900.0, "{a:?} {b:?} {scale}");
 }
 
+/// Dynamic Zoom's boxes: over the whole picture in the viewer only, one undo step a drag, kept inside the picture.
+#[test]
+fn dynamic_zoom_boxes_are_dragged_in_the_viewer() {
+    let mut r = rig("zoom-box", Page::Edit);
+    r.app.selection = vec![CLIP];
+    r.app.show_inspector = true;
+    r.app.timeline.get_mut(CLIP).unwrap().zoom = Some(Default::default());
+    let moving = r.app.output_program().video;
+    assert!(r.app.timeline_program().video == moving);
+    r.app.zoom_edit = true;
+    r.step(vec![]);
+    r.step(vec![]);
+    assert!(r.app.timeline_program().video != moving && r.app.output_program().video == moving, "only the viewer stands still");
+    let (pic, undo) = (r.picture(), r.app.undo.len());
+    let zoom = |r: &Rig| r.app.timeline.get(CLIP).unwrap().zoom.unwrap();
+    // The end is the smaller box, 1.2 times.
+    r.drag(pic.center(), pic.center() + pic.size() * 0.05);
+    let z = zoom(&r);
+    assert!((z.to.0[0] - 0.55).abs() < 0.01 && (z.to.0[1] - 0.55).abs() < 0.01 && z.to.1 == 1.2, "{z:?}");
+    let c = pic.min + pic.size() * 0.55;
+    let corner = c + pic.size() * 0.5 / 1.2;
+    r.drag(corner, c + (corner - c) * 0.5);
+    assert!((zoom(&r).to.1 - 2.4).abs() < 0.05, "{:?}", zoom(&r));
+    r.drag(c, pic.max + vec2(200.0, 200.0));
+    let z = zoom(&r);
+    assert!((z.to.0[0] - (1.0 - 0.5 / z.to.1)).abs() < 1e-3, "it stops at the edge: {z:?}");
+    assert_eq!((z.from, r.app.undo.len()), (([0.5; 2], 1.0), undo + 3));
+    // Elsewhere, or on a locked track, the movement shows.
+    r.app.panels.inspector_tab = 1;
+    let sound = r.app.timeline.with_links(CLIP).len() > 1;
+    assert_eq!(r.app.zoom_clip().is_none(), sound);
+    r.app.panels.inspector_tab = 0;
+    r.app.timeline.video[0].locked = true;
+    assert!(r.app.zoom_clip().is_none());
+    r.app.timeline.video[0].locked = false;
+    r.app.page = Page::Color;
+    assert!(r.app.zoom_clip().is_none());
+}
+
 /// The box in the viewer moves, sizes and turns a clip on the Edit page, and a title's text; one undo step a drag.
 #[test]
 fn a_box_in_the_viewer_moves_clips_and_titles() {
@@ -474,8 +513,10 @@ fn pool_clips_drop_into_the_composition() {
     let stack = program.video.iter().find_map(|s| s.stack.clone()).expect("several files make a stack");
     crate::mf::init_thread().unwrap();
     let mut reels = crate::player::Reels::new(None, 640);
-    let times: Vec<i64> = stack.fetch(&mut reels, SEC / 2).unwrap().iter().map(|f| f.1).collect();
-    assert!((times[0] - at - SEC / 2).abs() < SEC / 20 && (times[2] - SEC / 2).abs() < SEC / 20, "{times:?}");
+    let times: Vec<i64> = stack.fetch(&mut reels, SEC / 2).unwrap().iter().map(|f| f.start).collect();
+    assert!((times[0] - at - SEC / 2).abs() < SEC / 20 && times.len() == 2, "only what's wired in is decoded: {times:?}");
+    let need = c.needs(Some(own.id), at + SEC / 2).into_iter().find(|n| n.node == Some(own.id)).unwrap();
+    assert_eq!(need.at + need.shift, SEC / 2);
     assert!(program.paths().any(|p| *p == photo), "a render mustn't overwrite it");
 
     let made = std::env::temp_dir().join("rustcut-test").join("compose-drop-out.mp4");
@@ -1010,4 +1051,167 @@ fn strip_pictures_follow_their_clip() {
     wait(&mut r, |r| matches!(r.app.probes.get(&path), Some(crate::app::Probe::Ok { .. })));
     r.step(vec![]);
     assert!(picture(&mut r) != old, "the old poster frame, graded");
+}
+
+/// The Time Stretcher shows the frames it should and makes the ones between them, whatever the clip's own speed, the same in
+/// the viewer, a still and a render.
+#[test]
+fn time_stretcher_works_end_to_end() {
+    use crate::flow::Fill;
+    let dir = std::env::temp_dir().join("rustcut-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("stretch.mp4");
+    crate::app::compose::tests::panning_clip(&path, 40);
+    let mut r = Rig::new(&dir.join("stretch-library"));
+    r.app.import(vec![path.clone()], Then::Append);
+    r.app.page = Page::Compose;
+    wait(&mut r, |r| r.app.timeline_mon.frame.is_some());
+    let frame = SEC / 30;
+    // How far off the picture is from what the camera saw at frame `f`, in levels.
+    let tex = crate::track::tests::texture(1100, 640, 7);
+    let off = |rgba: &[u8], f: f32| {
+        let (mut sum, mut n) = (0.0, 0.0);
+        for y in (40..500).step_by(7) {
+            for x in (40..920).step_by(7) {
+                let (u, v) = (x as f32 + 20.0 + 3.0 * f, y as f32 + 20.0 + 2.0 * f);
+                let (x0, y0) = (u as usize, v as usize);
+                let at = |x: usize, y: usize| tex.px[y * tex.w + x];
+                let line = |y: usize| at(x0, y) + (at(x0 + 1, y) - at(x0, y)) * u.fract();
+                sum += ((line(y0) + (line(y0 + 1) - line(y0)) * v.fract()) * 255.0 - rgba[(y * 960 + x) * 4 + 1] as f32).abs();
+                n += 1.0;
+            }
+        }
+        sum / n
+    };
+    let still = |r: &Rig, t: i64| {
+        let (p, fps) = (r.app.output_program(), r.app.fps());
+        // `frame` is a hair short.
+        std::thread::spawn(move || crate::player::still(&p, t + SEC / 1000, (960, 540), fps).unwrap().rgba).join().unwrap()
+    };
+    // At 100 % as it's added, else with keys of its own: `keys`, or those of that speed.
+    let put = |r: &mut Rig, speed: f32, fill: Fill, keys: &[(i64, f32)]| {
+        let mut c = Comp::new();
+        let op = Op::catalog().into_iter().find(|(_, op)| op.label() == "Time Stretcher").unwrap().1;
+        let out = c.output();
+        let id = super::super::compose::add_node(&mut c, op, out, [0.0; 2]);
+        let n = c.node_mut(id).unwrap();
+        n.op = Op::Stretch { frame: 0.0, fill, count: None };
+        let back = r.app.timeline.get(CLIP).unwrap().rate.speed < 0.0;
+        let steady = if back { [(-frame, speed * 0.4), (39 * frame, 0.0)] } else { [(0, 0.0), (40 * frame, speed * 0.4)] };
+        for &(t, v) in if keys.is_empty() && speed != 100.0 { &steady[..] } else { keys } {
+            n.anim.entry("Source Frame".into()).or_default().set(t, v);
+        }
+        n.anim.values_mut().flat_map(|c| &mut c.keys).for_each(|k| k.interp = crate::anim::Interp::Linear);
+        r.app.set_comp(CLIP, c);
+        r.step(vec![]);
+        id
+    };
+    // As it's added it changes nothing: frame 0 is keyed at the start and the last one at the end. A number set in between is a
+    // key there; without keys the number is the frame that stays.
+    let id = put(&mut r, 100.0, Fill::Flow, &[]);
+    let mut c = r.app.comp_of(CLIP);
+    let keys: Vec<(i64, f32)> = c.node(id).unwrap().anim["Source Frame"].keys.iter().map(|k| (k.t, k.v)).collect();
+    assert!(keys.len() == 2 && keys[0] == (0, 0.0) && keys[1].1 == 39.0 && (keys[1].0 - 39 * frame).abs() < 100, "{keys:?}");
+    assert!(off(&still(&r, 21 * frame), 21.0) < 4.0);
+    let n = c.node_mut(id).unwrap();
+    let mut op = n.op_at(20 * frame).into_owned();
+    let Op::Stretch { frame: number, .. } = &mut op else { unreachable!() };
+    *number = 5.0;
+    n.edit_at(20 * frame, op);
+    r.app.set_comp(CLIP, c.clone());
+    assert!(off(&still(&r, 20 * frame), 5.0) < 4.0 && off(&still(&r, 10 * frame), 2.5) < 4.0 && off(&still(&r, 39 * frame), 39.0) < 4.0);
+    let n = c.node_mut(id).unwrap();
+    n.anim.clear();
+    if let Op::Stretch { frame, .. } = &mut n.op {
+        *frame = 12.0;
+    }
+    r.app.set_comp(CLIP, c);
+    assert!(off(&still(&r, 0), 12.0) < 4.0 && off(&still(&r, 30 * frame), 12.0) < 4.0);
+    // Half as fast: every other picture is between two frames.
+    put(&mut r, 50.0, Fill::Flow, &[]);
+    for n in [0, 6, 7, 21] {
+        let e = off(&still(&r, n * frame), n as f32 / 2.0);
+        assert!(e < 4.0, "picture {n}: {e}");
+    }
+    let (flow, true_place) = (still(&r, 7 * frame), 3.5);
+    for fill in [Fill::Blend, Fill::Nearest] {
+        put(&mut r, 50.0, fill, &[]);
+        let e = off(&still(&r, 7 * frame), true_place);
+        assert!(e > 1.5 * off(&flow, true_place), "{fill:?}: {e} against {}", off(&flow, true_place));
+    }
+    // The viewer and a render show the same.
+    put(&mut r, 50.0, Fill::Flow, &[]);
+    r.app.timeline_mon.playhead = 7 * frame + SEC / 1000;
+    wait(&mut r, |r| r.app.timeline_mon.frame.as_ref().is_some_and(|f| f.width == 960 && off(&f.rgba, true_place) < 4.0));
+    let made = dir.join("stretch-out.mp4");
+    let (progress, stop) = Default::default();
+    crate::mf::init_thread().unwrap();
+    crate::export::export(&r.app.output_program(), &made, &Default::default(), &progress, &stop).unwrap();
+    let mut reels = crate::player::Reels::new(None, 960);
+    for n in [7, 23, 38] {
+        reels.rest();
+        let f = reels.present(&made, n * frame + SEC / 1000).unwrap().0.unwrap();
+        assert!(off(&f.rgba, n as f32 / 2.0) < 5.0, "rendered picture {n}: {}", off(&f.rgba, n as f32 / 2.0));
+    }
+    // Slower, then held, then backwards.
+    put(&mut r, 0.0, Fill::Flow, &[(0, 0.0), (15 * frame, 11.25), (25 * frame, 11.25), (35 * frame, 1.0)]);
+    assert!(off(&still(&r, 10 * frame), 7.5) < 4.0 && off(&still(&r, 20 * frame), 11.25) < 4.0 && off(&still(&r, 34 * frame), 2.025) < 4.0);
+    // On a clip slowed down on the timeline it fills in between at 100 %; backwards and cut apart it goes on as before.
+    put(&mut r, 100.0, Fill::Flow, &[]);
+    let set = |r: &mut Rig, speed: f64| {
+        let c = r.app.timeline.get_mut(CLIP).unwrap();
+        c.rate = crate::timeline::Rate { speed, from: if speed < 0.0 { 40 * frame } else { 0 }, ..Default::default() };
+        r.step(vec![]);
+    };
+    set(&mut r, 0.25);
+    assert!(off(&still(&r, 10 * frame), 2.5) < 4.0, "{}", off(&still(&r, 10 * frame), 2.5));
+    // There, a number set at any frame of the timeline is what that frame shows, also between two frames of the file.
+    for n in [9, 10, 11] {
+        r.app.timeline_mon.playhead = r.app.fps().time_of(n);
+        let mut c = r.app.comp_of(CLIP);
+        let node = c.nodes.iter_mut().find(|n| matches!(n.op, Op::Stretch { .. })).unwrap();
+        let kt = r.app.key_time(CLIP, &node.op, r.app.timeline_mon.playhead);
+        node.anim.get_mut("Source Frame").unwrap().set(kt, 20.0 - n as f32);
+        r.app.set_comp(CLIP, c);
+    }
+    assert!([9, 10, 11].iter().all(|&n| off(&still(&r, n * frame), 20.0 - n as f32) < 4.0));
+    set(&mut r, -1.0);
+    r.app.timeline.get_mut(CLIP).unwrap().comp = None;
+    let plain = still(&r, 8 * frame);
+    put(&mut r, 100.0, Fill::Flow, &[]);
+    let at = |p: &[u8]| (0..160).map(|q| q as f32 / 4.0).min_by(|a, b| off(p, *a).total_cmp(&off(p, *b))).unwrap();
+    assert_eq!((at(&plain), at(&still(&r, 8 * frame))), (31.0, 31.0));
+    put(&mut r, 50.0, Fill::Flow, &[]);
+    for n in [3, 4, 5, 32, 33] {
+        // Backwards the first picture is the last frame.
+        let e = off(&still(&r, n * frame), 39.0 - n as f32 / 2.0);
+        assert!(e < 4.0, "backwards, picture {n}: {e}");
+    }
+    set(&mut r, 1.0);
+    put(&mut r, 50.0, Fill::Flow, &[]);
+    let whole = still(&r, 33 * frame);
+    r.app.timeline.split(CLIP, 20 * frame);
+    r.step(vec![]);
+    assert!(still(&r, 33 * frame) == whole, "a cut changes nothing");
+    // The source viewer opens at the frame on screen, wherever the clock is within a frame the picture is that frame's, and
+    // a copy starts at its new clip's first frame, whichever way that plays.
+    r.app.timeline_mon.playhead = 14 * frame + frame * 9 / 10;
+    r.app.match_frame();
+    assert!((r.app.source_mon.playhead - 7 * frame).abs() < 100, "{}", r.app.source_mon.playhead);
+    let stack = r.app.output_program().video[0].stack.clone().unwrap();
+    let mut shown = |t: i64| stack.show(&mut reels, t).unwrap().0.rgba;
+    assert!(shown(7 * frame + 10) == shown(7 * frame + frame * 3 / 4));
+    let copied = r.app.timeline.copy(&[CLIP]);
+    let c = r.app.timeline.get_mut(CLIP).unwrap();
+    (c.comp, c.rate) = (None, crate::timeline::Rate { speed: -1.0, from: 20 * frame, ..Default::default() });
+    r.app.timeline.paste_attributes(&copied, &[CLIP], crate::timeline::Attributes { speed: false, ..Default::default() });
+    let c = r.app.timeline.get(CLIP).unwrap();
+    let look = c.comp.as_ref().unwrap();
+    assert!((look.shown_at(c.look_at(c.start)) - 19 * frame).abs() < 100 && (look.shown_at(c.look_at(c.start) - 11 * frame) - 27 * frame / 2).abs() < 100, "half as fast backwards");
+    set(&mut r, 1.0);
+    put(&mut r, 50.0, Fill::Flow, &[]);
+    // A frozen clip holds the frame that was there.
+    r.app.timeline.freeze(CLIP, 14 * frame);
+    r.step(vec![]);
+    assert!(off(&still(&r, 5 * frame), 7.0) < 4.0);
 }
