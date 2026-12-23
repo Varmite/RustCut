@@ -44,6 +44,7 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("loop", "Loop Playback", &["Ctrl+L", "Ctrl+Slash"]),
     ("play_around", "Play Around Playhead", &["Slash"]),
     ("play_in_out", "Play In to Out", &["Alt+Slash"]),
+    ("goto_time", "Go to Timecode", &["Equals"]),
     ("mark_in", "Mark In", &["I"]),
     ("mark_out", "Mark Out", &["O"]),
     ("clear_marks", "Clear In and Out", &["Alt+X"]),
@@ -87,6 +88,7 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("split", "Split at Playhead", &["Ctrl+B", "Ctrl+Backslash"]),
     ("trim_start", "Trim Start to Playhead", &["Q"]),
     ("trim_end", "Trim End to Playhead", &["W"]),
+    ("extend_edit", "Extend Edit to Playhead", &["E"]),
     ("nudge_left", "Nudge One Frame Left", &["Comma"]),
     ("nudge_right", "Nudge One Frame Right", &["Period"]),
     ("nudge_left_5", "Nudge Five Frames Left", &["Shift+Comma"]),
@@ -158,7 +160,7 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
 /// The pages an action works on; None is all of them. Two actions that never share a page may share a key.
 pub fn pages(id: &str) -> Option<&'static [Page]> {
     Some(match id {
-        "split" | "marker" | "marker_new" | "marker_edit" | "marker_delete" | "insert" | "overwrite" | "append" | "replace" | "on_top" | "ripple_overwrite" | "fit_to_fill" | "toggle_clip" | "select_forward" | "select_backward" | "select_tool" | "blade_tool" | "snapping"
+        "split" | "goto_time" | "extend_edit" | "marker" | "marker_new" | "marker_edit" | "marker_delete" | "insert" | "overwrite" | "append" | "replace" | "on_top" | "ripple_overwrite" | "fit_to_fill" | "toggle_clip" | "select_forward" | "select_backward" | "select_tool" | "blade_tool" | "snapping"
         | "add_transition" | "add_transition_video" | "add_transition_audio" | "transform_box" | "ripple_cut" | "paste_insert" | "paste_attributes" | "trim_start" | "trim_end" | "trim_tool" | "nudge_left" | "nudge_right" | "match_frame" | "freeze" | "prev_marker" | "next_marker"
         | "prev_gap" | "next_gap" | "close_gaps" | "clip_first" | "clip_last" | "mark_selection" | "nudge_left_5" | "nudge_right_5" | "join" | "swap_left" | "swap_right" | "dest_up" | "dest_down" | "move_up" | "move_down" | "select_at" | "select_forward_track" => &[Page::Edit, Page::Sound],
         "zoom_in" | "zoom_out" => &[Page::Edit, Page::Sound, Page::Deliver],

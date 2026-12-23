@@ -313,6 +313,7 @@ impl App {
                 let id = base.inspector(); // only saved once a value changes
                 self.inspect_node(ui, v, base, id);
                 self.speed_ui(ui, v);
+                self.dynamic_zoom_ui(ui, v);
                 ui.separator();
                 self.shake_ui(ui, v);
                 // There's nothing to track in a title, generator or adjustment clip.
@@ -410,6 +411,14 @@ impl App {
             });
             ui.checkbox(&mut back, "Play backwards");
         }
+        if let Some(c) = self.timeline.get(r).filter(|c| r.kind == Kind::Video && c.rate.is_slow()) {
+            let mut blend = c.rate.blend;
+            if ui.checkbox(&mut blend, "Smooth slow motion").on_hover_text("Blend each frame into the next instead of showing it several times").changed() {
+                let before = self.timeline.clone();
+                self.timeline.get_mut(r).unwrap().rate.blend = blend;
+                self.commit(before);
+            }
+        }
         ui.checkbox(&mut self.prefs.ripple_speed, "Move the clips after it").on_hover_text("Otherwise a clip that gets longer stops at the next one");
         if !frozen && r.kind == Kind::Video && ui.add(egui::Button::new("Freeze Frame").shortcut_text(self.keymap.label("freeze"))).on_hover_text("Hold the frame at the playhead for the whole clip").clicked() {
             self.freeze_clips(&[r]);
@@ -420,6 +429,44 @@ impl App {
             let speed = percent as f64 / 100.0 * if back { -1.0 } else { 1.0 };
             let base = self.look_before.get_or_insert_with(|| self.timeline.clone()).clone();
             self.timeline = self.with_speed(base, &[r], speed);
+        }
+    }
+
+    /// Dynamic Zoom: a slow move over the whole clip.
+    fn dynamic_zoom_ui(&mut self, ui: &mut egui::Ui, r: ClipRef) {
+        use crate::timeline::Zoom;
+        let Some(old) = self.timeline.get(r).map(|c| c.zoom) else { return };
+        let mut new = old;
+        if super::widgets::section_head(ui, "Dynamic Zoom", "No movement") {
+            new = None;
+        }
+        let mut on = new.is_some();
+        if ui.checkbox(&mut on, "Move slowly over the picture").on_hover_text("From one part of it to another, over the whole clip however long it gets. Made for photos").changed() {
+            new = on.then(Zoom::default);
+        }
+        if let Some(z) = &mut new {
+            for (name, (mid, size)) in [("Start", &mut z.from), ("End", &mut z.to)] {
+                ui.push_id(name, |ui| {
+                    dial(ui, &format!("{name} Zoom"), size, 1.0..=4.0, false, 1.0);
+                    // At 1 the whole picture shows: there's nowhere to move to.
+                    ui.add_enabled_ui(*size > 1.0, |ui| {
+                        dial(ui, &format!("{name} X"), &mut mid[0], 0.0..=1.0, false, 0.5).on_hover_text("What's in the middle, from left to right");
+                        dial(ui, &format!("{name} Y"), &mut mid[1], 0.0..=1.0, false, 0.5).on_hover_text("What's in the middle, from top to bottom");
+                    });
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut z.ease, "Start and stop gently");
+                if ui.button("Swap").on_hover_text("Go the other way").clicked() {
+                    std::mem::swap(&mut z.from, &mut z.to);
+                }
+            });
+        }
+        if new != old {
+            self.look_before.get_or_insert_with(|| self.timeline.clone());
+            if let Some(c) = self.timeline.get_mut(r) {
+                c.zoom = new;
+            }
         }
     }
 
@@ -2061,6 +2108,16 @@ impl App {
         }
         if !heard.is_empty() && ui.button("Normalize Audio Levels…").on_hover_text("Turn clips up or down to a peak or a loudness").clicked() {
             self.dialog = Some(super::Dialog::Normalize(heard.clone()));
+            ui.close();
+        }
+        if !heard.is_empty() && ui.button("Remove Silence…").on_hover_text("Cut out the pauses, picture included").clicked() {
+            self.dialog = Some(super::Dialog::Silence(heard.clone()));
+            ui.close();
+        }
+        let scenes: Vec<ClipRef> = self.selection.iter().flat_map(|&r| self.timeline.with_links(r)).filter(|&r| r.kind == Kind::Video && self.timeline.get(r).is_some_and(|c| self.has_scenes(c))).collect();
+        let looking = self.scenes.is_some();
+        if (looking || !scenes.is_empty()) && ui.button(if looking { "Stop Looking for Scene Cuts" } else { "Split at Scene Cuts" }).on_hover_text("Cut where the picture changes to another scene").clicked() {
+            self.split_at_scenes(&scenes, &ui.ctx().clone());
             ui.close();
         }
         ui.menu_button("Clip Color", |ui| {

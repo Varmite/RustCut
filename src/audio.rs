@@ -621,13 +621,13 @@ mod tests {
         let normal = play(Rate::default(), 3 * SEC, SEC / 2);
         for (speed, from) in [(0.5, 0), (2.0, 0), (1.3, 0), (-1.0, 3 * SEC), (-2.0, 3 * SEC), (-0.4, 3 * SEC)] {
             for start in [SEC / 2, SEC / 2 + 12_345] {
-                let out = play(Rate { speed, from }, 5 * SEC, start);
+                let out = play(Rate { speed, from, blend: false }, 5 * SEC, start);
                 assert!((loudness(&out) / loudness(&normal) - 1.0).abs() < 0.1, "{speed}: {} against {}", loudness(&out), loudness(&normal));
                 assert!((pitch(&out) / pitch(&normal) - 1.0).abs() < 0.03, "{speed}: {} against {}", pitch(&out), pitch(&normal));
             }
         }
-        assert_eq!(loudness(&play(Rate { speed: 0.0, from: SEC }, 3 * SEC, 0)), 0.0);
-        assert_eq!(loudness(&play(Rate { speed: 2.0, from: 0 }, 5 * SEC, 2 * SEC)), 0.0, "nothing past the file's end");
+        assert_eq!(loudness(&play(Rate { speed: 0.0, from: SEC, blend: false }, 3 * SEC, 0)), 0.0);
+        assert_eq!(loudness(&play(Rate { speed: 2.0, from: 0, blend: false }, 5 * SEC, 2 * SEC)), 0.0, "nothing past the file's end");
     }
 
     #[test]

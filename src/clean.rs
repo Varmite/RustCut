@@ -705,7 +705,7 @@ pub mod tests {
         assert!(read(&full, -10, 20)[..10].iter().all(|v| *v == [0.0; 2]));
 
         // What plays and renders is the cleaned sound, at any speed.
-        let seg = |clean, speed| crate::player::Seg { path: Some(path.clone()), src_out: 4 * SEC, clean, rate: crate::timeline::Rate { speed, from: if speed < 0.0 { 8 * SEC } else { 2 * SEC } }, ..Default::default() };
+        let seg = |clean, speed| crate::player::Seg { path: Some(path.clone()), src_out: 4 * SEC, clean, rate: crate::timeline::Rate { speed, from: if speed < 0.0 { 8 * SEC } else { 2 * SEC }, blend: false }, ..Default::default() };
         let heard = |clean, speed| {
             let pcm = crate::audio::mix(&mut [crate::audio::Source::new(vec![seg(clean, speed)], 0)], &mut Vec::new(), 4 * RATE as usize);
             rms(&pcm.chunks_exact(4).map(|f| i16::from_le_bytes([f[2], f[3]]) as f32 / 32768.0).collect::<Vec<_>>())

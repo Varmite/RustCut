@@ -63,6 +63,14 @@ pub struct Prefs {
     /// Which panels are open (`open`: the ones of `App::open_panels`).
     pub panels: super::Panels,
     pub open: std::collections::BTreeMap<String, bool>,
+    /// The welcome was shown.
+    pub welcomed: bool,
+    /// Get FFmpeg at the start while it's missing (off once that was cancelled).
+    pub fetch_ffmpeg: bool,
+    /// Ask GitHub for a new version at the start.
+    pub check_updates: bool,
+    /// The last choices in Remove Silence.
+    pub silence: super::cutting::Silence,
 }
 
 /// Standard heights of video and audio tracks.
@@ -85,7 +93,7 @@ pub const TRACK_RANGE: std::ops::RangeInclusive<f32> = 28.0..=260.0;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { cache: cache::Settings::default(), layout: None, ui_scale: 1.0, animations: true, live_save: true, backups: true, autosave_min: 5, snapping: true, linked: true, follow_selection: false, track_h: None, clip_pictures: true, waveforms: true, safe_areas: false, ripple_speed: true, render_dir: None, still_secs: 5.0, trans_secs: 1.0, std_video: "Cross Dissolve".into(), std_audio: "Equal Power Fade".into(), favorites: Default::default(), render: Default::default(), render_presets: Default::default(), normalize: Default::default(), panels: Default::default(), open: Default::default() }
+        Self { cache: cache::Settings::default(), layout: None, ui_scale: 1.0, animations: true, live_save: true, backups: true, autosave_min: 5, snapping: true, linked: true, follow_selection: false, track_h: None, clip_pictures: true, waveforms: true, safe_areas: false, ripple_speed: true, render_dir: None, still_secs: 5.0, trans_secs: 1.0, std_video: "Cross Dissolve".into(), std_audio: "Equal Power Fade".into(), favorites: Default::default(), render: Default::default(), render_presets: Default::default(), normalize: Default::default(), panels: Default::default(), open: Default::default(), welcomed: false, fetch_ffmpeg: true, check_updates: true, silence: Default::default() }
     }
 }
 
@@ -140,15 +148,17 @@ pub enum Page {
     Playback,
     Editing,
     Keyboard,
+    Downloads,
 }
 
 impl Page {
-    pub const ALL: [(Page, &str, &str); 5] = [
+    pub const ALL: [(Page, &str, &str); 6] = [
         (Page::Project, "Project", "This project's timeline. Saved with the project; Undo covers it."),
         (Page::General, "General", "Saving and the look of the window."),
         (Page::Playback, "Playback", "The render cache: finished frames kept in memory so heavy parts play smoothly."),
         (Page::Editing, "Editing", "How the timeline behaves."),
         (Page::Keyboard, "Keyboard", "Shortcuts and presets. Click + then press a key to add one; click a shortcut to remove it."),
+        (Page::Downloads, "Downloads", "Parts that don't come with the program. Once they're here, everything works offline."),
     ];
 }
 
@@ -353,6 +363,7 @@ impl App {
                     Page::General => self.general_settings(ui),
                     Page::Playback => self.playback_settings(ui),
                     Page::Editing => self.editing_settings(ui),
+                    Page::Downloads => self.downloads_ui(ui),
                     Page::Keyboard => {}
                 });
             });
@@ -461,7 +472,10 @@ impl App {
             }
         });
         row(ui, "Animations", "Short fades between pages and on buttons, and a timeline that glides when it zooms or follows the playhead", |ui| ui.checkbox(&mut p.animations, ""));
+        section(ui, "Updates");
+        row(ui, "Look at every start", "Asks GitHub whether there's a new version. Nothing about you or this PC is sent along", |ui| ui.checkbox(&mut p.check_updates, ""));
         self.set_prefs(p);
+        self.update_ui(ui);
     }
 
     fn playback_settings(&mut self, ui: &mut egui::Ui) {

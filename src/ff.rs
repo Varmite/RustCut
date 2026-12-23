@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -15,27 +16,137 @@ use crate::timeline::SEC;
 /// Keeps a console window from flashing up for each helper process.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// `ffmpeg.exe` or `ffprobe.exe`: RUSTCUT_FFMPEG (a folder), next to the app, the app's data folder,
-/// PATH, then winget's links folder (PATH may predate the install).
+/// Where the app's own copy goes. `RUSTCUT_FFMPEG`: another folder, and the only one looked in.
+fn own() -> PathBuf {
+    std::env::var_os("RUSTCUT_FFMPEG").map_or_else(|| crate::project::app_dir("LOCALAPPDATA").join("ffmpeg").join("bin"), PathBuf::from)
+}
+
+fn complete(dir: &Path) -> bool {
+    dir.join("ffmpeg.exe").is_file() && dir.join("ffprobe.exe").is_file()
+}
+
+/// `ffmpeg.exe` or `ffprobe.exe`: next to the app, the app's own copy, PATH, then winget's links folder (PATH may
+/// predate the install). None until it's there: it may be downloaded while the app runs.
 pub fn tool(name: &str) -> Option<PathBuf> {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let dir = DIR.get_or_init(|| {
-        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        let path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
-        std::env::var_os("RUSTCUT_FFMPEG")
-            .map(PathBuf::from)
-            .into_iter()
-            .chain(std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)))
-            .chain([crate::project::app_dir("LOCALAPPDATA").join("ffmpeg").join("bin")])
-            .chain(path)
-            .chain(local.map(|l| l.join("Microsoft").join("WinGet").join("Links")))
-            .find(|d| d.join("ffmpeg.exe").exists() && d.join("ffprobe.exe").exists())
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    // Asked every frame while it's missing: look again once a second.
+    static LOOKED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if DIR.get().is_none() {
+        let mut looked = LOOKED.lock().unwrap();
+        if looked.is_some_and(|t| t.elapsed().as_secs() < 1) {
+            return None;
+        }
+        let elsewhere = || {
+            let path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+            let links = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Microsoft").join("WinGet").join("Links"));
+            std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).into_iter().chain([own()]).chain(path).chain(links).find(|d| complete(d))
+        };
+        let found = if std::env::var_os("RUSTCUT_FFMPEG").is_some() { Some(own()).filter(|d| complete(d)) } else { elsewhere() };
+        match found {
+            Some(d) => {
+                let _ = DIR.set(d);
+            }
+            None => {
+                *looked = Some(std::time::Instant::now());
+                return None;
+            }
+        }
+    }
+    DIR.get().map(|d| d.join(format!("{name}.exe")))
+}
+
+pub fn installed() -> bool {
+    tool("ffmpeg").is_some()
+}
+
+// ---- getting it --------------------------------------------------------------------------------
+
+/// One version, so what arrives is what was tested. The builds are the ones ffmpeg.org points to for Windows; this kind
+/// shares its libraries between the programs, which makes it the smallest one with every encoder.
+const SOURCE: &str = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build-shared.zip";
+pub const SIZE: u64 = 104_990_867;
+const HASH: &str = "d010a19b78d5eae62dca8d4c7f195acd56dae8ed6fb85f72821edd9437da2898";
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Step {
+    Idle,
+    Loading(f32),
+    Unpacking,
+    Failed(String),
+}
+
+pub static STEP: Mutex<Step> = Mutex::new(Step::Idle);
+/// Stops a download; what's here is kept for the next try.
+pub static CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// Download FFmpeg in the background, unless that's going on already.
+pub fn get(ctx: &eframe::egui::Context) {
+    let mut step = STEP.lock().unwrap();
+    if matches!(*step, Step::Loading(_) | Step::Unpacking) {
+        return;
+    }
+    *step = Step::Loading(0.0);
+    CANCEL.store(false, Ordering::Relaxed);
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let set = |s| *STEP.lock().unwrap() = s;
+        let r = download(SOURCE, HASH, &own(), &set);
+        set(match r {
+            Ok(()) => {
+                KNOWN.lock().unwrap().take(); // files nobody could look into before
+                Step::Idle
+            }
+            Err(_) if CANCEL.load(Ordering::Relaxed) => Step::Idle,
+            Err(e) => Step::Failed(e.to_string()),
+        });
+        ctx.request_repaint();
     });
-    dir.as_ref().map(|d| d.join(format!("{name}.exe")))
+}
+
+/// Fetch the archive at `url`, check it, and put the programs in it at `bin`.
+fn download(url: &str, hash: &str, bin: &Path, set: &impl Fn(Step)) -> io::Result<()> {
+    let home = bin.parent().ok_or_else(|| io::Error::other("no folder to put it in"))?;
+    // The version is in the name, so half of an older one is never carried on with.
+    let (part, new) = (home.join(format!("{}.part", &hash[..12])), home.join("new"));
+    std::fs::create_dir_all(home)?;
+    let good = |p: &Path| std::fs::read(p).is_ok_and(|d| crate::smart::sha256(&d) == hash);
+    if !good(&part) {
+        let ok = crate::smart::fetch(url, &part, &CANCEL, |here| set(Step::Loading((here as f32 / SIZE as f32).min(1.0))))?;
+        if !ok {
+            return Err(io::Error::other("the download stopped; check the internet connection. Trying again carries on where it was"));
+        }
+        set(Step::Unpacking);
+        if !good(&part) {
+            let _ = std::fs::remove_file(&part);
+            return Err(io::Error::other("the file arrived damaged, try again"));
+        }
+    }
+    set(Step::Unpacking);
+    let _ = std::fs::remove_dir_all(&new);
+    std::fs::create_dir_all(&new)?;
+    // tar comes with Windows and reads zips. By its full name: another tar on the PATH may not.
+    let tar = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_default().join("System32").join("tar.exe");
+    let done = Command::new(tar).arg("-xf").arg(&part).arg("-C").arg(&new).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output()?;
+    if !done.status.success() {
+        return Err(io::Error::other(format!("unpacking failed: {}", String::from_utf8_lossy(&done.stderr).lines().next().unwrap_or("no reason given"))));
+    }
+    // Everything is in one folder named after the version: its licence, and `bin`.
+    let inside = std::fs::read_dir(&new)?.flatten().map(|e| e.path()).find(|d| complete(&d.join("bin"))).ok_or_else(|| io::Error::other("the archive doesn't hold what it should"))?;
+    // The programs last: with both there it counts as installed.
+    let mut files: Vec<PathBuf> = std::fs::read_dir(inside.join("bin"))?.flatten().map(|e| e.path()).collect();
+    files.sort_by_key(|f| f.extension().is_some_and(|e| e == "exe"));
+    std::fs::create_dir_all(bin)?;
+    for f in files {
+        std::fs::rename(&f, bin.join(f.file_name().unwrap_or_default()))?;
+    }
+    let _ = std::fs::copy(inside.join("LICENSE"), home.join("LICENSE.txt"));
+    let _ = std::fs::remove_dir_all(&new);
+    let _ = std::fs::remove_file(&part);
+    Ok(())
 }
 
 fn missing() -> io::Error {
-    io::Error::new(io::ErrorKind::NotFound, "this format needs FFmpeg: put ffmpeg.exe and ffprobe.exe next to the app or install it (winget install Gyan.FFmpeg)")
+    io::Error::new(io::ErrorKind::NotFound, "this format needs FFmpeg: get it in Settings ▸ Downloads")
 }
 
 pub(crate) fn command(name: &str) -> io::Result<Command> {
@@ -109,10 +220,11 @@ pub fn probe(path: &Path) -> io::Result<Probe> {
     Ok(Probe { info, still, codec, matrix })
 }
 
+type Known = HashMap<(PathBuf, Option<SystemTime>), Option<&'static str>>;
+static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+
 /// The colour matrix of a file, asked once (files are opened over and over). None without FFmpeg.
 pub fn matrix(path: &Path) -> Option<&'static str> {
-    type Known = HashMap<(PathBuf, Option<SystemTime>), Option<&'static str>>;
-    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
     let key = (path.to_path_buf(), std::fs::metadata(path).and_then(|m| m.modified()).ok());
     if let Some(m) = KNOWN.lock().unwrap().get_or_insert_default().get(&key) {
         return *m;
@@ -358,6 +470,61 @@ pub(crate) mod tests {
         let ok = command("ffmpeg").unwrap().args(["-v", "error", "-y"]).args(args).arg(&path).status().unwrap().success();
         assert!(ok, "ffmpeg failed to make {name}");
         Some(path)
+    }
+
+    /// From an archive to programs that run: only when it's the right file, and other files in the folder stay.
+    #[test]
+    fn the_download_is_checked_and_unpacked() {
+        let Some(have) = tool("ffmpeg") else { return eprintln!("FFmpeg not installed: skipped") };
+        let dir = std::env::temp_dir().join("rustcut-test").join("get ffmpeg");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (inside, bin) = (dir.join("ffmpeg-1").join("bin"), dir.join("home").join("bin"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("mine.txt"), "x").unwrap();
+        std::fs::write(dir.join("ffmpeg-1").join("LICENSE"), "GPL").unwrap();
+        // Small stand-ins: what's in them doesn't matter here.
+        for f in ["ffmpeg.exe", "ffprobe.exe", "avcodec-63.dll"] {
+            std::fs::write(inside.join(f), f).unwrap();
+        }
+        let zip = dir.join("ff.zip");
+        let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("tar.exe");
+        assert!(Command::new(tar).arg("-a").arg("-cf").arg(&zip).arg("-C").arg(&dir).arg("ffmpeg-1").status().unwrap().success());
+        let (url, hash) = (format!("file:///{}", zip.display().to_string().replace('\\', "/").replace(' ', "%20")), crate::smart::sha256(&std::fs::read(&zip).unwrap()));
+
+        let e = download(&url, &"0".repeat(64), &bin, &|_| ()).unwrap_err();
+        assert!(e.to_string().contains("damaged") && !complete(&bin), "{e}");
+        assert!(download(&url.replace("ff.zip", "none.zip"), &hash, &bin, &|_| ()).unwrap_err().to_string().contains("stopped"));
+
+        let steps = Mutex::new(Vec::new());
+        download(&url, &hash, &bin, &|s| steps.lock().unwrap().push(s)).unwrap();
+        assert!(complete(&bin) && bin.join("avcodec-63.dll").exists() && bin.join("mine.txt").exists());
+        assert_eq!(steps.lock().unwrap().last(), Some(&Step::Unpacking));
+        let mut left: Vec<_> = std::fs::read_dir(dir.join("home")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["LICENSE.txt", "bin"], "nothing is left lying around");
+        assert_eq!(tool("ffmpeg"), Some(have));
+    }
+
+    /// The real download, into the folder RUSTCUT_FFMPEG names (run with --ignored --exact, by itself).
+    #[test]
+    #[ignore]
+    fn ffmpeg_installs_from_the_internet() {
+        let bin = std::env::var_os("RUSTCUT_FFMPEG").map(PathBuf::from).expect("set RUSTCUT_FFMPEG to an empty folder");
+        assert!(!installed(), "{} already has it", bin.display());
+        let start = std::time::Instant::now();
+        get(&eframe::egui::Context::default());
+        while *STEP.lock().unwrap() != Step::Idle {
+            assert!(!matches!(*STEP.lock().unwrap(), Step::Failed(_)) && start.elapsed().as_secs() < 600, "{:?}", STEP.lock().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1100)); // it looks again once a second
+        assert_eq!(tool("ffmpeg"), Some(bin.join("ffmpeg.exe")));
+        let list = String::from_utf8(command("ffmpeg").unwrap().args(["-hide_banner", "-encoders"]).output().unwrap().stdout).unwrap();
+        for e in ["libx264", "libx265", "libsvtav1", "prores_ks", "dnxhd", "h264_nvenc", "hevc_qsv", "av1_amf", "libmp3lame", "flac"] {
+            assert!(list.contains(&format!(" {e} ")), "{e} is missing");
+        }
+        eprintln!("installed in {:?}", start.elapsed());
     }
 
     #[test]

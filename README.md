@@ -15,14 +15,16 @@ only, so it needs no administrator. Uninstalling leaves your projects where they
 - It's made for 64-bit Windows 11 and a graphics card that decodes and encodes video. So far it has only been tried on
   one PC, with an NVIDIA RTX 4060; Windows 10 and other cards are untested.
 - The installer isn't signed, so Windows may show a warning the first time: *More info ▸ Run anyway*.
-- [FFmpeg](https://ffmpeg.org) is optional. With it on your PC (`winget install Gyan.FFmpeg`) you can also open ProRes,
-  DNxHR, Ogg, EXR and more, and render H.265, AV1, ProRes, DNxHR and MKV.
+- At the first start RustCut installs [FFmpeg](https://ffmpeg.org) by itself (105 MB), unless it's on your PC already. It's
+  what opens ProRes, DNxHR, Ogg, EXR and more, and renders H.265, AV1, ProRes, DNxHR and MKV.
+- New versions are offered inside the program: one click downloads and installs them.
 
 ## What it does
 
 - **Media**: bins, thumbnails, skimming, relinking, several timelines in a project, live save with backups.
-- **Edit**: tracks for picture, sound and subtitles; trimming, rolling, slipping and sliding; speed changes; about 190
-  transitions, titles, generators and effects.
+- **Edit**: tracks for picture, sound and subtitles; trimming, rolling, slipping and sliding; speed changes with smooth
+  slow motion; dynamic zoom; cutting at scene changes and removing silence; about 190 transitions, titles, generators and
+  effects.
 - **Compose**: a node graph for each clip, with masks, keying, tracking, motion blur and keyframes.
 - **Color**: wheels, curves, qualifiers, tracked windows, LUTs, scopes, and serial, parallel and layer nodes.
 - **Sound**: a mixer, equalizers, sound effects, noise removal and loudness.
@@ -30,8 +32,9 @@ only, so it needs no administrator. Uninstalling leaves your projects where they
 
 ![The Color page](docs/color.png)
 
-Your footage stays on your PC. The program only goes online when you press a button that downloads something: the Smart
-Mask model (from Hugging Face) or NVIDIA's Audio Effects (from NVIDIA).
+Your footage stays on your PC. The program goes online for these things only: asking GitHub for a new version at the start
+(Settings ▸ General turns it off), getting FFmpeg at the first start (from GitHub), and what you ask it to download: an
+update, the Smart Mask model (from Hugging Face) or NVIDIA's Audio Effects (from NVIDIA).
 
 ## Build it yourself
 

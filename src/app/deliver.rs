@@ -339,7 +339,8 @@ impl App {
                 self.render_range = false;
             }
             if self.prefs.render.set.needs_ffmpeg() && crate::ff::tool("ffmpeg").is_none() {
-                ui.add(egui::Label::new(RichText::new("These settings need FFmpeg, which isn't installed (winget install Gyan.FFmpeg). MP4 on the graphics card with AAC up to 192 kb/s, or WAV, works without it.").color(Color32::from_rgb(230, 110, 90))).wrap());
+                ui.add(egui::Label::new(RichText::new("These settings need FFmpeg. MP4 on the graphics card with AAC up to 192 kb/s, or WAV, works without it.").color(Color32::from_rgb(230, 110, 90))).wrap());
+                self.ffmpeg_ui(ui);
             }
         });
     }

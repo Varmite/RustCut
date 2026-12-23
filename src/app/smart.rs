@@ -74,7 +74,7 @@ impl App {
     }
 
     /// Offer the model when it isn't here yet.
-    fn model_ui(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn model_ui(&mut self, ui: &mut egui::Ui) {
         let now = smart::DOWNLOAD.lock().unwrap().clone();
         ui.add(egui::Label::new("Smart Mask needs its model once: about 190 MB (SAM 2.1 Tiny by Meta, Apache 2.0, converted by square-zero-labs) from huggingface.co. It then works offline; your video never leaves this PC.").wrap());
         if let Some(Ok(p)) = now {

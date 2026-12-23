@@ -1476,3 +1476,204 @@ fn random_commands_undo_and_redo_exactly() {
     }
     println!("{moved} of {tried} drags did something");
 }
+
+/// Scene cuts, silence, dynamic zoom and smooth slow motion on a real file, up to the finished picture.
+#[test]
+fn cuts_made_by_the_app_work_end_to_end() {
+    // Three scenes of a second each (moving, still, moving) and a tone that pauses from 1.2 to 2.2 s.
+    let Some(path) = crate::ff::tests::make("three scenes.mp4", &["-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=1[a];smptebars=s=640x360:r=30:d=1[b];mandelbrot=s=640x360:r=30,trim=duration=1,setsar=1[c];[a][b][c]concat=n=3", "-f", "lavfi", "-i", "sine=duration=3,volume=0:enable='between(t,1.2,2.2)'", "-c:v", "libx264", "-bf", "0", "-pix_fmt", "yuv420p"]) else {
+        return eprintln!("FFmpeg not installed: skipped");
+    };
+    let mut r = Rig::new(&std::env::temp_dir().join("rustcut-test").join("cutting-library"));
+    fn wait(r: &mut Rig, what: &str, done: fn(&super::App) -> bool) {
+        let t0 = std::time::Instant::now();
+        while !done(&r.app) {
+            assert!(t0.elapsed().as_secs() < 60, "{what} never finished: {}", r.app.status);
+            r.step(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    r.app.page = Page::Edit;
+    r.app.import(vec![path], super::Then::Append);
+    wait(&mut r, "the import", |a| !a.timeline.is_empty());
+    let (v, a) = (ClipRef { kind: Kind::Video, track: 0, start: 0 }, ClipRef { kind: Kind::Audio, track: 0, start: 0 });
+    let whole = r.app.timeline.clone();
+    wait(&mut r, "the waveform", |a| a.waves.values().any(|w| !w.is_empty()));
+
+    let ctx = r.ctx().clone();
+    r.app.split_at_scenes(&[v], &ctx);
+    wait(&mut r, "looking for scenes", |a| a.scenes.is_none());
+    let thirds = vec![(0, 0.0, 1.0), (0, 1.0, 2.0), (0, 2.0, 3.0)];
+    assert_eq!((row(&r, Kind::Video, 0), row(&r, Kind::Audio, 0)), (thirds.clone(), thirds), "{}", r.app.status);
+    r.app.undo();
+    assert_eq!(r.app.timeline, whole, "one undo step");
+    // Backwards the scenes come the other way round; stopping cuts nothing.
+    r.app.change_speed(&[v], -0.5);
+    r.app.split_at_scenes(&[v], &ctx);
+    wait(&mut r, "looking for scenes", |a| a.scenes.is_none());
+    assert_eq!(row(&r, Kind::Video, 0), vec![(0, 0.0, 2.0), (0, 2.0, 4.0), (0, 4.0, 6.0)], "{}", r.app.status);
+    r.app.undo();
+    r.app.undo();
+    r.app.split_at_scenes(&[v], &ctx);
+    r.app.split_at_scenes(&[v], &ctx);
+    assert!(r.app.scenes.is_none() && r.app.timeline == whole);
+
+    // Silence, through the window.
+    r.app.prefs.silence = super::cutting::Silence { db: -35.0, min: 0.5, pad: 0.1, close: true };
+    r.app.dialog = Some(super::Dialog::Silence(vec![a]));
+    r.step(vec![]);
+    r.step(vec![]);
+    let parts = r.app.silent(&[a]).unwrap();
+    let gone = (parts[0].1[0].1 - parts[0].1[0].0) as f64 / SEC as f64;
+    assert!(parts.len() == 1 && parts[0].1.len() == 1 && (gone - 0.8).abs() < 0.07, "{parts:?}");
+    r.find(&format!("Silent parts: 1, together {gone:.1} s"));
+    key(&mut r, Key::Enter, Modifiers::NONE);
+    let left = r.app.timeline.duration() as f64 / SEC as f64;
+    assert!((left - 2.2).abs() < 0.07 && r.app.dialog.is_none(), "{left} {}", r.app.status);
+    assert_eq!(row(&r, Kind::Video, 0), row(&r, Kind::Audio, 0));
+    assert_eq!(row(&r, Kind::Video, 0).len(), 2);
+    r.app.undo();
+    assert_eq!(r.app.timeline, whole);
+    r.app.prefs.silence.close = false;
+    r.app.remove_silence(&[a]);
+    assert_eq!((r.app.timeline.duration(), row(&r, Kind::Video, 0).len()), (whole.duration(), 2), "a gap is left");
+    r.app.undo();
+    r.app.timeline.video[0].locked = true;
+    r.app.remove_silence(&[a]);
+    assert_eq!(row(&r, Kind::Audio, 0).len(), 1, "the picture can't follow, so the sound stays");
+    r.app.timeline.video[0].locked = false;
+
+    // Dynamic zoom: at the end of the still scene a corner fills the picture, the same in viewer and render.
+    let still = |r: &Rig, t: i64| {
+        let (p, fps) = (r.app.output_program(), r.app.fps());
+        std::thread::spawn(move || crate::player::still(&p, t, (640, 360), fps).unwrap()).join().unwrap()
+    };
+    let px = |f: &crate::player::Frame, x: usize, y: usize| f.rgba[(y * f.width + x) * 4..][..3].to_vec();
+    r.app.split_at(SEC);
+    r.app.split_at(2 * SEC);
+    let bars = ClipRef { start: SEC, ..v };
+    let plain = still(&r, SEC + SEC / 2);
+    r.app.timeline.get_mut(bars).unwrap().zoom = Some(crate::timeline::Zoom { from: ([0.5; 2], 1.0), to: ([0.0, 0.0], 2.0), ease: false });
+    let (first, last) = (still(&r, SEC), still(&r, 2 * SEC - SEC / 30));
+    assert_eq!(px(&first, 320, 100), px(&plain, 320, 100), "it starts with the whole picture");
+    // The last frame is one thirtieth short of the end.
+    for (x, y) in [(60, 60), (200, 80), (420, 120), (600, 100)] {
+        let near = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) < 12);
+        assert!(near(&px(&last, x, y), &px(&plain, x / 2, y / 2)), "{x},{y}: {:?} {:?}", px(&last, x, y), px(&plain, x / 2, y / 2));
+    }
+    r.app.selection = vec![bars];
+    r.step(vec![]);
+    r.step(vec![]);
+    r.app.undo();
+    r.app.undo();
+
+    // Slow motion: between two frames there's a mix of both, and only when asked for.
+    r.app.change_speed(&[v], 0.25);
+    let at = |r: &Rig, quarter: i64| still(r, r.app.fps().time_of(40 + quarter));
+    let sum = |a: &crate::player::Frame, b: &crate::player::Frame| a.rgba.iter().zip(&b.rgba).map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>();
+    let (a0, a2, b0) = (at(&r, 0), at(&r, 2), at(&r, 4));
+    assert_eq!(sum(&a0, &a2), 0, "repeated");
+    let step = sum(&a0, &b0);
+    r.app.timeline.get_mut(v).unwrap().rate.blend = true;
+    let mix = at(&r, 2);
+    let (from, to) = (sum(&a0, &mix), sum(&mix, &b0));
+    assert!(step > 100_000 && from.abs_diff(to) < step / 10 && (from + to).abs_diff(step) < step / 10, "{from} + {to} of {step}");
+    r.app.selection = vec![v];
+    r.step(vec![]);
+}
+
+/// E takes the nearest cut or end to the playhead; a time can be typed.
+#[test]
+fn extend_edit_and_typed_times() {
+    let mut r = rig("extend");
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    put(&mut r, 1, 4, (2, 6), 0, 0);
+    r.app.selection.clear();
+    r.app.timeline_mon.playhead = 5 * SEC;
+    key(&mut r, Key::E, Modifiers::NONE);
+    let rolled = vec![(0, 0.0, 5.0), (1, 5.0, 8.0)];
+    assert_eq!((row(&r, Kind::Video, 0), row(&r, Kind::Audio, 0)), (rolled.clone(), rolled), "the cut rolls");
+    r.app.timeline_mon.playhead = 9 * SEC;
+    key(&mut r, Key::E, Modifiers::NONE);
+    assert_eq!((row(&r, Kind::Video, 0)[1], row(&r, Kind::Audio, 0)[1]), ((1, 5.0, 9.0), (1, 5.0, 9.0)), "an end by itself gets longer");
+    // With a clip selected it's one of that clip's, and it stays selected.
+    r.app.selection = vec![ClipRef { kind: Kind::Video, track: 0, start: 5 * SEC }];
+    r.app.timeline_mon.playhead = SEC;
+    key(&mut r, Key::E, Modifiers::NONE);
+    assert_eq!((row(&r, Kind::Video, 0)[1].1, r.app.selection[0].start), (2.0, 2 * SEC), "as far as the media goes");
+    r.app.undo();
+    r.app.undo();
+    r.app.undo();
+    assert_eq!(row(&r, Kind::Video, 0)[1], (1, 4.0, 8.0));
+
+    let typed = |r: &mut Rig, text: &str| {
+        key(r, Key::Equals, Modifiers::NONE);
+        r.step(vec![]);
+        r.step(vec![egui::Event::Text(text.into())]);
+        key(r, Key::Enter, Modifiers::NONE);
+        assert!(r.app.time_entry.is_none());
+        r.app.timeline_mon.playhead
+    };
+    r.app.source_focus = false;
+    assert_eq!((typed(&mut r, "2:00"), typed(&mut r, "+15"), typed(&mut r, "310"), typed(&mut r, "9900")), (2 * SEC, 25 * SEC / 10, 31 * SEC / 10 + SEC / 30 * 7 + 3, 8 * SEC));
+    typed(&mut r, "e");
+    assert_eq!(row(&r, Kind::Video, 0).len(), 2);
+    assert!(r.app.status.contains("isn't a time"));
+}
+
+/// An update is offered once, isn't in the way when it's not wanted, and closes the app only after saving.
+#[test]
+fn an_update_is_offered_and_handed_over() {
+    use crate::update::{self, Step};
+    let set = |s: Step| *update::STEP.lock().unwrap() = s;
+    let mut r = rig("update");
+    let new = update::tests::offer();
+    set(Step::Found(new.clone()));
+    r.step(vec![]);
+    r.step(vec![]);
+    r.find("Update available");
+    r.find("• Faster");
+    r.click_text("Not Now");
+    r.step(vec![]);
+    assert!(r.app.dialog.is_none(), "asked once");
+    r.app.dialog = Some(super::Dialog::Update);
+    set(Step::Loading(new.clone(), 0.5));
+    r.step(vec![]);
+    r.step(vec![]);
+    key(&mut r, Key::Escape, Modifiers::NONE);
+    assert!(r.app.dialog.is_some(), "the progress stays in view");
+    // A render is finished first; then the project is saved and the installer waits for the window to close.
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    assert!(r.app.edited());
+    r.app.render = Some((Default::default(), 1, std::time::Instant::now(), Default::default()));
+    set(Step::Ready(new, "setup.exe".into()));
+    r.step(vec![]);
+    assert!(update::INSTALL.lock().unwrap().is_none());
+    r.app.render = None;
+    r.step(vec![]);
+    assert_eq!(update::INSTALL.lock().unwrap().take(), Some("setup.exe".into()));
+    assert!(!r.app.edited() && *update::STEP.lock().unwrap() == Step::Idle, "{}", r.app.status);
+}
+
+/// The welcome lists what can be downloaded, starts nothing by itself here, and doesn't come back.
+#[test]
+fn the_first_start_says_hello_once() {
+    let mut r = rig("welcome");
+    assert!(!r.app.prefs.welcomed && r.app.prefs.fetch_ffmpeg);
+    r.app.dialog = Some(super::Dialog::Welcome);
+    r.step(vec![]);
+    r.step(vec![]);
+    for text in ["Welcome to RustCut", "FFmpeg", "Smart Mask model (optional)", "NVIDIA Audio Effects (optional)"] {
+        r.find(text);
+    }
+    r.click_text("Start Editing");
+    assert!(r.app.dialog.is_none());
+    if crate::ff::installed() {
+        let ctx = r.ctx().clone();
+        r.app.first_start(&ctx);
+        assert!(r.app.prefs.welcomed && *crate::ff::STEP.lock().unwrap() == crate::ff::Step::Idle);
+        r.app.dialog = None;
+        r.app.first_start(&ctx);
+        assert!(r.app.dialog.is_none());
+    }
+}

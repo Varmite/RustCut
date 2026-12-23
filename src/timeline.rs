@@ -23,17 +23,25 @@ pub struct Rate {
     pub speed: f64,
     /// The file's moment at 0: its end when playing backwards, the held frame when frozen.
     pub from: i64,
+    /// Slow motion: mix the two frames around each moment instead of repeating them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blend: bool,
 }
 
 impl Default for Rate {
     fn default() -> Self {
-        Self { speed: 1.0, from: 0 }
+        Self { speed: 1.0, from: 0, blend: false }
     }
 }
 
 impl Rate {
     pub fn is_normal(&self) -> bool {
-        *self == Self::default()
+        (self.speed, self.from) == (1.0, 0)
+    }
+
+    /// Slow and forwards: where there are moments between two frames.
+    pub fn is_slow(&self) -> bool {
+        0.0 < self.speed && self.speed < 1.0
     }
 
     /// The moment of the file shown at `t`.
@@ -129,6 +137,9 @@ pub struct Clip {
     /// How the picture mixes with the tracks below.
     #[serde(default, skip_serializing_if = "is_normal")]
     pub blend: Blend,
+    /// A slow move from one part of the picture to another, over the whole clip however it's trimmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<Zoom>,
     /// A subtitle: `name` holds its words, drawn in the style of its track.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub caption: bool,
@@ -137,6 +148,31 @@ pub struct Clip {
     pub versions: Vec<Version>,
     #[serde(default)]
     pub version: usize,
+}
+
+/// What Dynamic Zoom shows at a clip's start and end: the middle (0..1 of the picture) and how many times bigger.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Zoom {
+    pub from: ([f32; 2], f32),
+    pub to: ([f32; 2], f32),
+    /// Start and stop gently instead of moving at one speed.
+    pub ease: bool,
+}
+
+impl Default for Zoom {
+    fn default() -> Self {
+        Self { from: ([0.5; 2], 1.0), to: ([0.5; 2], 1.2), ease: true }
+    }
+}
+
+impl Zoom {
+    /// Where the picture's middle goes and its size, at the start and the end. Never past the picture's own edges.
+    pub fn ends(&self) -> [([f32; 2], f32); 2] {
+        [self.from, self.to].map(|(mid, size)| {
+            let size = size.max(1.0);
+            (mid.map(|c| 0.5 + (0.5 - c.clamp(0.5 / size, 1.0 - 0.5 / size)) * size), size)
+        })
+    }
 }
 
 /// One of several grades a clip can switch between.
@@ -272,6 +308,11 @@ impl Clip {
         let (s, (a, b)) = (self.rate.speed, self.file_range());
         let (fin, fout) = ((fin as f64 * s.abs()) as i64, (fout as f64 * s.abs()) as i64);
         if s < 0.0 { [a, fout, b, fin] } else { [a, fin, b, fout] }
+    }
+
+    /// Dynamic Zoom with when it starts and ends, in the time compositions go by (backwards for a clip that is).
+    pub fn look_zoom(&self) -> Option<(Zoom, i64, i64)> {
+        Some((self.zoom?, self.rate.look(self.src_in), self.rate.look(self.src_out)))
     }
 
     pub fn fade(&self) -> [i64; 4] {
@@ -437,7 +478,7 @@ impl Shown<'_> {
             && match (self.clip, next.clip) {
                 (Some(a), Some(b)) => {
                     std::ptr::eq(a, b)
-                        || (a.media == b.media && a.src_in - a.start == b.src_in - b.start && a.comp == b.comp && a.grade == b.grade && (a.cache, a.rate, a.blend) == (b.cache, b.rate, b.blend) && a.fade() == b.fade() && a.adjust == b.adjust)
+                        || (a.media == b.media && a.src_in - a.start == b.src_in - b.start && a.comp == b.comp && a.grade == b.grade && (a.cache, a.rate, a.blend) == (b.cache, b.rate, b.blend) && a.fade() == b.fade() && a.look_zoom() == b.look_zoom() && a.adjust == b.adjust)
                 }
                 (None, None) => true,
                 _ => false,
@@ -754,6 +795,7 @@ impl Timeline {
             && l.end() == r.start
             && l.src_out == r.src_in
             && (l.fade_out, r.fade_in, &l.trans_out, &r.trans_in) == (0, 0, &None, &None)
+            && l.zoom.is_none() // each half has the whole move
             && same(&l.comp, &r.comp)
             && same(&l.grade, &r.grade)
             && plain(l) == plain(r)
@@ -1205,7 +1247,7 @@ impl Timeline {
             let edge = |t: i64| was.from + (t as f64 * was.speed) as i64;
             let from = edge(k.src_in).min(edge(k.src_out)).max(0);
             let to = from + span(k);
-            k.rate = if speed == 1.0 { Rate::default() } else { Rate { speed, from: if speed < 0.0 { media } else { 0 } } };
+            k.rate = if speed == 1.0 { Rate::default() } else { Rate { speed, from: if speed < 0.0 { media } else { 0 }, blend: was.blend } };
             let first = if speed < 0.0 { media - to } else { from } as f64 / speed.abs();
             k.src_in = (first as i64).min(k.rate.room(media) - (b - a)).max(0);
             (k.start, k.src_out) = (a, k.src_in + b - a);
@@ -1224,7 +1266,7 @@ impl Timeline {
         }
         if let Some(c) = self.get_mut(r).filter(|c| c.rate.speed != 0.0) {
             let (len, first) = (c.len(), c.file_range().0);
-            c.rate = Rate { speed: 0.0, from: c.look_at(t).max(0) };
+            c.rate = Rate { speed: 0.0, from: c.look_at(t).max(0), blend: false };
             (c.src_in, c.src_out) = (first, first + len); // where its keyframes are
         }
     }
@@ -1240,7 +1282,7 @@ impl Timeline {
                 Kind::Video => {
                     // Keyframes are in source time: keep them at the same place in the clip.
                     let d = c.file_range().0 - src.file_range().0;
-                    c.blend = src.blend;
+                    (c.blend, c.zoom) = (src.blend, src.zoom);
                     c.comp = src.comp.clone();
                     if let Some(comp) = c.comp.as_mut().filter(|c| d != 0 && c.nodes.iter().any(|n| n.animated() || matches!(n.op, Op::Clip { .. }))) {
                         Arc::make_mut(comp).nodes.iter_mut().for_each(|n| n.shift(d));

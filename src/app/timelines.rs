@@ -50,7 +50,7 @@ impl App {
         self.tl_glide = None;
         // What was picked or being named by its place could be something else here.
         self.key_sel.clear();
-        (self.comp_right, self.renaming, self.node_rename) = (None, None, None);
+        (self.comp_right, self.renaming, self.node_rename, self.time_entry) = (None, None, None, None);
         if v.pps > 0.0 {
             (self.pps, self.scroll) = (v.pps, v.scroll.max(0.0));
         }

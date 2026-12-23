@@ -3,7 +3,9 @@
 mod clean;
 mod color;
 mod compose;
+mod cutting;
 mod deliver;
+mod downloads;
 mod edit;
 #[cfg(test)]
 mod edit_tests;
@@ -92,6 +94,8 @@ enum Msg {
     Loudness { tl: usize, found: Vec<(ClipRef, Clip, crate::loud::Loud)>, how: sound::Normalize },
     /// A frame of the pool clip under the pointer.
     Skimmed(PathBuf, Frame),
+    /// Scene cuts found in clips of a timeline.
+    Scenes(usize, Result<cutting::Found, String>),
     /// Something finished: for the status line.
     Note(String),
 }
@@ -239,6 +243,10 @@ pub enum Sort {
 }
 
 pub enum Dialog {
+    /// The first start: what's being fetched, and what else there is.
+    Welcome,
+    /// There's a new version.
+    Update,
     NewProject(String),
     RenameProject { id: String, name: String },
     DeleteProject { id: String, name: String },
@@ -250,6 +258,8 @@ pub enum Dialog {
     RemoveMedia(Vec<usize>),
     /// Set these audio clips' levels.
     Normalize(Vec<ClipRef>),
+    /// Cut the silence out of these audio clips.
+    Silence(Vec<ClipRef>),
     /// A project's backups: what each is, and its file.
     Backups { id: String, list: Vec<(String, PathBuf)> },
     /// The window was closed, but saving failed.
@@ -377,6 +387,11 @@ pub struct App {
     captions: std::cell::RefCell<subtitles::Made>,
     /// The track whose name is being typed, and what is typed.
     renaming: Option<(crate::timeline::Kind, usize, String)>,
+    /// A time being typed in a viewer (true: the source viewer's).
+    time_entry: Option<(bool, String)>,
+    scenes: Option<cutting::Scenes>,
+    /// The new version was offered.
+    update_asked: bool,
     /// Where the Edit timeline's zoom and scroll are gliding to.
     tl_glide: Option<(f64, f64)>,
     /// "Custom" is picked for the timeline's size and rate (Settings ▸ Project), even if the value is a preset's.
@@ -704,6 +719,9 @@ impl App {
             vol_key: None,
             captions: Default::default(),
             renaming: None,
+            time_entry: None,
+            scenes: None,
+            update_asked: false,
             tl_glide: None,
             custom_format: [false; 2],
             show_inspector: true,
@@ -1262,7 +1280,12 @@ impl App {
                 [0, 0, 0, 0] => look.clone(),
                 f => Some(Arc::new(look.as_deref().cloned().unwrap_or_default().with_fade(f))),
             };
-            let heavy = look.as_ref().is_some_and(|c| !c.is_passthrough(view)) || grade.as_ref().is_some_and(|g| !g.is_identity());
+            // One node on its own is shown as it is.
+            let comp = match c.look_zoom().filter(|_| view.is_none()) {
+                Some((z, a, b)) if a != b => Some(Arc::new(comp.as_deref().cloned().unwrap_or_default().with_zoom(&z, a, b))),
+                _ => comp,
+            };
+            let heavy = c.zoom.is_some() || look.as_ref().is_some_and(|c| !c.is_passthrough(view)) || grade.as_ref().is_some_and(|g| !g.is_identity());
             let cache = !temporary && self.caches(heavy || c.cache, c.cache);
             let src_in = c.src_in + at - c.start;
             Seg { path: Some(self.media[c.media].path.clone()), src_in, src_out: src_in + len, comp, view, grade, cache, rate: c.rate, ..Seg::default() }
@@ -1773,7 +1796,7 @@ impl App {
                 let first = (src_in as f64 / speed) as i64;
                 clip = Clip { start: from, src_in: first, src_out: first + to - from, ..clip };
                 if speed != 1.0 {
-                    clip.rate = crate::timeline::Rate { speed, from: 0 };
+                    clip.rate = crate::timeline::Rate { speed, ..Default::default() };
                 }
             }
         }
@@ -1966,6 +1989,7 @@ impl App {
                 }
                 Msg::Relinked(found) => self.apply_relink(found),
                 Msg::Note(s) => self.status = s,
+                Msg::Scenes(tl, found) => self.on_scenes(tl, found),
                 Msg::Skimmed(path, f) => self.skimmed(path, f, ctx),
                 Msg::Loudness { tl, found, how } if tl == self.current_tl => self.normalize_to(found, how),
                 Msg::Loudness { .. } => self.status = "Another timeline is open now: no levels were changed".into(),
@@ -2165,6 +2189,8 @@ impl App {
                 }
             }
             "paste_attributes" => self.paste_attributes(),
+            "extend_edit" => self.extend_edit(),
+            "goto_time" => self.time_entry = Some((self.source_active(), String::new())),
             "trim_start" | "trim_end" => self.trim_to_playhead(id == "trim_start"),
             "nudge_left" => self.nudge(-1),
             "nudge_right" => self.nudge(1),
@@ -2402,8 +2428,8 @@ impl App {
                 if ui.add(egui::Button::new("Join Clips").shortcut_text(self.keymap.label("join"))).on_hover_text("Take back cuts that change nothing (shown dashed): between the selected clips, or at the playhead").clicked() {
                     self.run_action("join", &ctx);
                 }
-                for (id, text) in [("trim_start", "Trim Start to Playhead"), ("trim_end", "Trim End to Playhead")] {
-                    if ui.add(egui::Button::new(text).shortcut_text(self.keymap.label(id))).on_hover_text("Clips after it close up").clicked() {
+                for (id, text, tip) in [("trim_start", "Trim Start to Playhead", "Clips after it close up"), ("trim_end", "Trim End to Playhead", "Clips after it close up"), ("extend_edit", "Extend Edit to Playhead", "The nearest cut or clip end moves to the playhead; nothing else moves")] {
+                    if ui.add(egui::Button::new(text).shortcut_text(self.keymap.label(id))).on_hover_text(tip).clicked() {
                         self.run_action(id, &ctx);
                     }
                 }
@@ -2449,7 +2475,7 @@ impl App {
                 if item(ui, "Mark Out", &self.keymap.label("mark_out")) {
                     self.set_mark(true);
                 }
-                for (id, text) in [("mark_clip", "Mark Clip"), ("mark_selection", "Mark Selection"), ("goto_in", "Go to In"), ("goto_out", "Go to Out"), ("clear_in", "Clear In"), ("clear_out", "Clear Out"), ("clear_marks", "Clear In and Out")] {
+                for (id, text) in [("mark_clip", "Mark Clip"), ("mark_selection", "Mark Selection"), ("goto_in", "Go to In"), ("goto_out", "Go to Out"), ("goto_time", "Go to Timecode…"), ("clear_in", "Clear In"), ("clear_out", "Clear Out"), ("clear_marks", "Clear In and Out")] {
                     if item(ui, text, &self.keymap.label(id)) {
                         self.run_action(id, &ctx);
                     }
@@ -2702,6 +2728,22 @@ impl App {
                 .inner
             };
             match &mut dialog {
+                Dialog::Welcome => {
+                    ui.set_width(460.0);
+                    ui.heading("Welcome to RustCut");
+                    ui.label("FFmpeg installs by itself. The other two are up to you, now or later in Settings ▸ Downloads. You can start working right away.");
+                    self.downloads_ui(ui);
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| done |= ui.button("Start Editing").clicked());
+                }
+                Dialog::Update => {
+                    ui.set_width(460.0);
+                    ui.heading("Update available");
+                    self.update_ui(ui);
+                    if !matches!(*crate::update::STEP.lock().unwrap(), crate::update::Step::Loading(..) | crate::update::Step::Ready(..)) {
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| done |= ui.button("Not Now").on_hover_text("Settings ▸ General has it too").clicked());
+                    }
+                }
                 Dialog::NewProject(name) => {
                     ui.heading("New Project");
                     ui.label("Project name");
@@ -2836,6 +2878,16 @@ impl App {
                     }
                     done |= cancel;
                 }
+                Dialog::Silence(refs) => {
+                    ui.heading("Remove Silence");
+                    self.silence_ui(ui, refs);
+                    let (ok, cancel) = buttons(ui, "Remove");
+                    if ok || enter {
+                        self.remove_silence(refs);
+                        done = true;
+                    }
+                    done |= cancel;
+                }
                 Dialog::Backups { id, list } => {
                     let name = self.library.load(id).map(|p| p.name).unwrap_or_default();
                     ui.heading("Project Backups");
@@ -2889,7 +2941,7 @@ impl App {
         if done {
             // The page underneath, drawn next, would take the same Enter: the project manager opens a project with it.
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
-        } else if !modal.should_close() {
+        } else if !modal.should_close() || matches!((&dialog, &*crate::update::STEP.lock().unwrap()), (Dialog::Update, crate::update::Step::Loading(..) | crate::update::Step::Ready(..))) {
             self.dialog = Some(dialog);
         }
     }
@@ -2903,6 +2955,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.dialog = Some(Dialog::Unsaved);
         }
+        self.update_step(&ctx);
         self.dialog_ui(&ctx);
         self.settings_ui(&ctx);
         self.store_prefs(&ctx);
@@ -2929,6 +2982,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_secs(every));
         }
         self.timeline_mon.canvas = self.timeline.format.map(|f| [f.width, f.height]);
+        self.show_scenes(&ctx);
 
         // A page's panels keep their share of the window when its size changes.
         // shortcut: this forgets widths dragged by hand; scale each panel if people miss them.
@@ -3076,6 +3130,11 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         if let Some(job) = &self.track_job {
             job.stop.store(true, Ordering::Relaxed);
+        }
+        crate::ff::CANCEL.store(true, Ordering::Relaxed);
+        crate::update::CANCEL.store(true, Ordering::Relaxed);
+        if matches!(*crate::ff::STEP.lock().unwrap(), crate::ff::Step::Loading(_)) || matches!(*crate::update::STEP.lock().unwrap(), crate::update::Step::Loading(..)) {
+            std::thread::sleep(std::time::Duration::from_millis(300)); // for its downloader to stop
         }
         if let Some((.., stop)) = &self.render {
             stop.store(true, Ordering::Relaxed);

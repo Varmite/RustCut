@@ -27,6 +27,7 @@ mod srt;
 mod text;
 mod timeline;
 mod track;
+mod update;
 
 use eframe::egui;
 
@@ -38,7 +39,7 @@ fn icon() -> std::sync::Arc<egui::IconData> {
 
 fn main() -> eframe::Result {
     // Says "RustCut is open" to the installer (AppMutex in tools/installer.iss); Windows drops it when the program ends.
-    let _ = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("RustCutIsOpen")) };
+    let open = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("RustCutIsOpen")) };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustCut")
@@ -48,5 +49,14 @@ fn main() -> eframe::Result {
             .with_min_inner_size([1000.0, 600.0]),
         ..Default::default()
     };
-    eframe::run_native("RustCut", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+    let end = eframe::run_native("RustCut", options, Box::new(|cc| {
+        let mut app = app::App::new(cc);
+        app.first_start(&cc.egui_ctx);
+        Ok(Box::new(app))
+    }));
+    if let Ok(open) = open {
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(open) }; // the update would wait for it
+    }
+    update::hand_over();
+    end
 }

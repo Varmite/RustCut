@@ -188,7 +188,7 @@ impl Cache {
 pub fn key(s: &Seg) -> Option<u64> {
     let Some(stack) = &s.stack else { return s.path.as_ref().map(|p| source_key(p, &(s.comp.clone(), s.view, s.grade.clone()))) };
     let mut h = DefaultHasher::new();
-    let layer = |l: &Layer, h: &mut DefaultHasher| (key(&l.seg), l.seg.src_in, l.adjust, l.blend, l.seg.rate.speed.to_bits(), l.seg.rate.from).hash(h);
+    let layer = |l: &Layer, h: &mut DefaultHasher| (key(&l.seg), l.seg.src_in, l.adjust, l.blend, l.seg.rate.speed.to_bits(), l.seg.rate.from, l.seg.rate.blend).hash(h);
     (stack.size, stack.fps.0, stack.fps.1).hash(&mut h);
     for l in &stack.layers {
         layer(l, &mut h);

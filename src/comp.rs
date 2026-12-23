@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::anim::Curve;
+use crate::anim::{Curve, Interp, Key};
 use crate::fx::{self, Fx, Group};
 use crate::grade::Grade;
 use crate::motion::{self, Edge};
@@ -1466,16 +1466,36 @@ impl Comp {
 
     /// A copy with a Fade step just before Media Out.
     pub fn with_fade(&self, fade: [i64; 4]) -> Comp {
+        self.with_last(Op::Fade(fade)).0
+    }
+
+    /// A copy whose picture moves by `zoom` from `a` to `b` (Dynamic Zoom), after everything else.
+    pub fn with_zoom(&self, zoom: &crate::timeline::Zoom, a: i64, b: i64) -> Comp {
+        let (mut c, id) = self.with_last(Op::Transform(Xform::default()));
+        let interp = if zoom.ease { Interp::Smooth } else { Interp::Linear };
+        let ends = zoom.ends();
+        for (name, v) in [("Center X", ends.map(|e| e.0[0])), ("Center Y", ends.map(|e| e.0[1])), ("Size", ends.map(|e| e.1))] {
+            let mut keys = vec![Key { t: a, v: v[0], interp }, Key { t: b, v: v[1], interp }];
+            keys.sort_by_key(|k| k.t);
+            if let Some(n) = c.nodes.iter_mut().find(|n| n.id == id) {
+                n.anim.insert(name.into(), Curve { keys });
+            }
+        }
+        c
+    }
+
+    /// A copy with one more step just before Media Out, and that step's id.
+    fn with_last(&self, op: Op) -> (Comp, u32) {
         let mut c = self.clone();
         let out = c.output().unwrap_or_else(|| c.add(Op::MediaOut, [420.0, 80.0]));
-        let id = c.add(Op::Fade(fade), [0.0, 0.0]);
+        let id = c.add(op, [0.0, 0.0]);
         match c.node(out).and_then(|n| n.inputs[0]) {
             Some(src) => c.insert_after(src, id),
             None => {
                 c.connect(id, out, 0);
             }
         }
-        c
+        (c, id)
     }
 
     /// The clip's Inspector node, added just before Media Out if it has none yet.

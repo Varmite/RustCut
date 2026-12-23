@@ -39,3 +39,11 @@ Name: "{autodesktop}\RustCut"; Filename: "{app}\rustcut.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\rustcut.exe"; Description: "{cm:LaunchProgram,RustCut}"; Flags: nowait postinstall skipifsilent
+; An update from inside RustCut (src/update.rs) opens it again.
+Filename: "{app}\rustcut.exe"; Flags: nowait; Check: Relaunch
+
+[Code]
+function Relaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;

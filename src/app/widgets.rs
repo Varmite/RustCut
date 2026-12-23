@@ -552,10 +552,9 @@ impl App {
             let row = ui.max_rect();
             let width = if source { self.source_info().map(|i| i.width) } else { self.canvas().map(|c| c[0]) };
             let mon = if source { &mut self.source_mon } else { &mut self.timeline_mon };
-            let time = fps.timecode(mon.playhead);
             zoom_menu(ui, mon, width, &mut self.prefs.safe_areas);
             ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
-                ui.label(RichText::new(time).strong());
+                self.time_ui(ui, source, fps);
                 extra(self, ui);
             });
             let w = ui.painter().layout_no_wrap(format!("{name}  ▾"), FontId::proportional(12.5), Color32::WHITE).size().x.min(row.width() * 0.45) + 14.0;

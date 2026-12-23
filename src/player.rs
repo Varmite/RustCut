@@ -101,7 +101,11 @@ impl Stack {
         for (l, path, shift) in self.sources() {
             // Playheads are rounded to ticks: look a hair later, so a frame's own start always finds that frame.
             let (rate, at) = (l.seg.rate, l.seg.rate.file(l.seg.src_in + t) + shift + if l.seg.rate.speed < 0.0 { 0 } else { SEC / 1000 });
-            let shown = if rate.speed < 0.0 { reels.present_back(path, at.max(0)) } else { reels.present(path, at.max(0)) };
+            let shown = match rate.speed {
+                s if s < 0.0 => reels.present_back(path, at.max(0)),
+                _ if rate.is_slow() => reels.present_slow(path, at.max(0), rate.blend),
+                _ => reels.present(path, at.max(0)),
+            };
             let (f, start, _) = shown.map_err(|e| format!("{}: {e}", path.display()))?;
             // Before a source's first frame and past its last one, those frames hold.
             out.push((f.unwrap_or_else(black), start));
@@ -347,6 +351,33 @@ impl Reels {
                 o.back.push((f, a, b));
                 at = b;
             }
+        })
+    }
+
+    /// `present` for slow motion: a frame asked for again is kept instead of decoded again. `blend`: mixed with the next
+    /// one, by how far `t` is between the two.
+    pub fn present_slow(&mut self, path: &Path, t: i64, blend: bool) -> windows::core::Result<(Option<Frame>, i64, i64)> {
+        self.with(path, t, |o| {
+            let old = std::mem::take(&mut o.back);
+            let get = |o: &mut Open, t: i64| match old.iter().find(|f| f.1 <= t && t < f.2) {
+                Some((f, a, b)) => Ok((Some(f.clone()), *a, *b)),
+                None => present(o, t),
+            };
+            let (f, a, b) = get(o, t)?;
+            let Some(f) = f else { return Ok((None, a, b)) };
+            o.back.push((f.clone(), a, b));
+            if !blend || b == i64::MAX {
+                return Ok((Some(f), a, b));
+            }
+            let (Some(next), a2, b2) = get(o, b)? else { return Ok((Some(f), a, b)) };
+            let k = ((t - a) as f32 / (b - a).max(1) as f32 * 256.0) as u32;
+            let mut mix = f;
+            comp::par_chunks(&mut mix.rgba, next.width * 4, |y, row| {
+                let at = y * next.width * 4;
+                row.iter_mut().zip(&next.rgba[at..]).for_each(|(p, q)| *p = ((*p as u32 * (256 - k) + *q as u32 * k + 128) >> 8) as u8);
+            });
+            o.back.push((next, a2, b2));
+            Ok((Some(mix), a, b))
         })
     }
 
@@ -720,13 +751,13 @@ mod tests {
         };
         let frame = |t: i64| Fps(30, 1).frame_of(t + SEC / 100);
         for n in 0..30 {
-            assert_eq!(frame(at(Rate { speed: -1.0, from: 3 * SEC }, SEC, n)), 59 - n);
-            assert_eq!(frame(at(Rate { speed: -0.5, from: 3 * SEC }, 0, n)), 89 - n / 2);
+            assert_eq!(frame(at(Rate { speed: -1.0, from: 3 * SEC, blend: false }, SEC, n)), 59 - n);
+            assert_eq!(frame(at(Rate { speed: -0.5, from: 3 * SEC, blend: false }, 0, n)), 89 - n / 2);
         }
         for n in 0..30 {
-            assert_eq!(frame(at(Rate { speed: 0.5, from: 0 }, 0, n)), n / 2);
-            assert_eq!(frame(at(Rate { speed: 2.0, from: 0 }, 0, n)), n * 2);
-            assert_eq!(frame(at(Rate { speed: 0.0, from: 2 * SEC }, 0, n)), 60);
+            assert_eq!(frame(at(Rate { speed: 0.5, from: 0, blend: false }, 0, n)), n / 2);
+            assert_eq!(frame(at(Rate { speed: 2.0, from: 0, blend: false }, 0, n)), n * 2);
+            assert_eq!(frame(at(Rate { speed: 0.0, from: 2 * SEC, blend: false }, 0, n)), 60);
         }
     }
 
