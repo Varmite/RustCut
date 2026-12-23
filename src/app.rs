@@ -14,10 +14,12 @@ mod edit_tests;
 mod effects;
 mod eq;
 mod gallery;
+mod icons;
 mod grading;
 mod keymap;
 mod sound;
 mod subtitles;
+mod transcribe;
 mod keys;
 mod manager;
 mod media;
@@ -96,6 +98,8 @@ enum Msg {
     Loudness { tl: usize, found: Vec<(ClipRef, Clip, crate::loud::Loud)>, how: sound::Normalize },
     /// A frame of the pool clip under the pointer.
     Skimmed(PathBuf, Frame),
+    /// What was said on timeline `tl`; `stop` says which transcription this is from.
+    Transcribed { tl: usize, words: Result<Vec<crate::speech::Word>, String>, stop: Arc<std::sync::atomic::AtomicBool> },
     /// Scene cuts found in clips of a timeline.
     Scenes(usize, Result<cutting::Found, String>),
     /// Something finished: for the status line.
@@ -251,6 +255,10 @@ pub enum Sort {
 pub enum Dialog {
     /// The first start: what's being fetched, and what else there is.
     Welcome,
+    /// The first start after an update that has something new to download.
+    News,
+    /// Make captions of what's said, or share the words of a track's captions out again.
+    Transcribe(transcribe::Source),
     /// There's a new version.
     Update,
     NewProject(String),
@@ -400,6 +408,9 @@ pub struct App {
     /// A time being typed in a viewer (true: the source viewer's).
     time_entry: Option<(bool, String)>,
     scenes: Option<cutting::Scenes>,
+    /// The running transcription, and what one heard for a timeline (by number) that isn't open.
+    listening: Option<crate::speech::Job>,
+    transcript: Option<(usize, Vec<crate::speech::Word>)>,
     /// The new version was offered.
     update_asked: bool,
     /// Where the Edit timeline's zoom and scroll are gliding to.
@@ -734,6 +745,8 @@ impl App {
             renaming: None,
             time_entry: None,
             scenes: None,
+            listening: None,
+            transcript: None,
             update_asked: false,
             tl_glide: None,
             custom_format: [false; 2],
@@ -772,7 +785,10 @@ impl App {
             leave: false,
         };
         app.restore_panels();
-        app.effects.on |= std::env::var_os("RUSTCUT_EFFECTS").is_some();
+        if let Ok(tab) = std::env::var("RUSTCUT_EFFECTS") {
+            app.effects.on = true;
+            app.effects.tab = tab.parse::<usize>().unwrap_or(1).saturating_sub(1);
+        }
         app.refresh_projects(&ctx);
         // Files given on the command line open in a fresh project, laid on the timeline.
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -780,6 +796,10 @@ impl App {
             app.new_project("Untitled Project", &ctx);
             app.import(args, Then::Append);
             app.page = Page::Edit;
+        }
+        // RUSTCUT_TRANSCRIBE=1 shows the Transcribe window, for screenshots.
+        if std::env::var_os("RUSTCUT_TRANSCRIBE").is_some() {
+            app.dialog = Some(Dialog::Transcribe(transcribe::Source::Timeline));
         }
         // RUSTCUT_OPEN=<project id> opens that project with the top clip selected and showing.
         if let Ok(id) = std::env::var("RUSTCUT_OPEN") {
@@ -1042,6 +1062,7 @@ impl App {
             return false;
         }
         self.look_before = None;
+        self.stop_listening();
         self.desk.forget();
         self.clip_board.clear(); // its clips point into this project's pool
         (self.comp_sel, self.comp_view, self.comp_right, self.cut_sel) = (None, None, None, None);
@@ -2004,6 +2025,7 @@ impl App {
                 Msg::Note(s) => self.status = s,
                 Msg::Ai(c) => self.ai_calls.push_back(c),
                 Msg::Scenes(tl, found) => self.on_scenes(tl, found),
+                Msg::Transcribed { tl, words, stop } => self.on_transcribed(tl, words, &stop),
                 Msg::Skimmed(path, f) => self.skimmed(path, f, ctx),
                 Msg::Loudness { tl, found, how } if tl == self.current_tl => self.normalize_to(found, how),
                 Msg::Loudness { .. } => self.status = "Another timeline is open now: no levels were changed".into(),
@@ -2211,6 +2233,7 @@ impl App {
             "nudge_right" => self.nudge(1),
             "nudge_left_5" => self.nudge(-5),
             "nudge_right_5" => self.nudge(5),
+            "transcribe" => self.open_transcribe(),
             "join" => {
                 let (before, t) = (self.timeline.clone(), self.timeline_mon.playhead);
                 // With nothing selected: the cuts at the playhead.
@@ -2436,6 +2459,10 @@ impl App {
             });
             ui.menu_button("Timeline", |ui| {
                 ui.menu_button("Timelines", |ui| self.timelines_menu(ui));
+                let text = format!("{}{}", self.transcribe_label(), if self.listening.is_some() { "" } else { "…" });
+                if ui.add(egui::Button::new(text).shortcut_text(self.keymap.label("transcribe"))).on_hover_text("Captions made from what's said, in English").clicked() {
+                    self.open_transcribe();
+                }
                 ui.separator();
                 if ui.add(egui::Button::new("Split Clips at Playhead").shortcut_text(self.keymap.label("split"))).clicked() {
                     self.split_at(self.timeline_mon.playhead);
@@ -2729,7 +2756,7 @@ impl App {
     fn dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.dialog.take() else { return };
         let mut done = false;
-        let margin = if matches!(dialog, Dialog::Welcome) { 30.0 } else { 16.0 };
+        let margin = if matches!(dialog, Dialog::Welcome | Dialog::News) { 30.0 } else { 16.0 };
         let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(egui::Frame::new().inner_margin(margin)).show(ctx, |ui| {
             let back = ui.painter().add(egui::Shape::Noop); // the window itself, once its size is known
             ui.set_width(340.0);
@@ -2753,7 +2780,7 @@ impl App {
                         manager::logo(ui.painter(), logo.center(), 17.0);
                         ui.label(RichText::new("Welcome to RustCut").size(30.0).color(Color32::from_gray(245)));
                         ui.add_space(2.0);
-                        ui.label(RichText::new("FFmpeg installs by itself. The other two are up to you, now or later in the settings.").size(13.5).weak());
+                        ui.label(RichText::new("FFmpeg installs by itself. The others are up to you, now or later in the settings.").size(13.5).weak());
                     });
                     ui.add_space(12.0);
                     // All of it in sight, or scrolled in a small window.
@@ -2762,6 +2789,18 @@ impl App {
                     ui.add_space(22.0);
                     ui.vertical_centered(|ui| done |= widgets::round_button(ui, "Start Editing", true).clicked());
                 }
+                Dialog::News => {
+                    ui.set_width(600.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("New in RustCut").size(30.0).color(Color32::from_gray(245)));
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("It needs a download. Get it now, or later in the settings.").size(13.5).weak());
+                    });
+                    self.speech_item(ui);
+                    ui.add_space(22.0);
+                    ui.vertical_centered(|ui| done |= widgets::round_button(ui, "Start Editing", true).clicked());
+                }
+                Dialog::Transcribe(from) => done |= self.transcribe_ui(ui, from),
                 Dialog::Update => {
                     ui.set_width(460.0);
                     ui.heading("Update available");
@@ -3020,6 +3059,7 @@ impl eframe::App for App {
         }
         self.timeline_mon.canvas = self.timeline.format.map(|f| [f.width, f.height]);
         self.show_scenes(&ctx);
+        self.show_listening(&ctx);
 
         // A page's panels keep their share of the window when its size changes.
         // shortcut: this forgets widths dragged by hand; scale each panel if people miss them.
@@ -3510,7 +3550,7 @@ mod tests {
         r.app.effects.on = true;
         r.step(vec![]);
         r.step(vec![]);
-        let (pool, fx) = (r.find("Bins"), r.find("Video Transitions"));
+        let (pool, fx) = (r.find("Bins"), r.find("Transitions"));
         assert!(fx.y > pool.y + 100.0 && (fx.x - pool.x).abs() < 200.0, "{pool:?} {fx:?}");
         r.app.show_pool = false;
         r.app.split_at(2 * SEC);
@@ -3527,7 +3567,7 @@ mod tests {
             r.app.effects.show(&name.to_lowercase()); // so the search box's own text isn't found
             r.step(vec![]);
             r.step(vec![]);
-            let from = r.find(name) - vec2(0.0, 30.0);
+            let from = r.find(name);
             // Track headers name the rows, on their top line.
             let row = r.find(if kind == Kind::Video { "V1" } else { "A1" });
             r.drag(from, egui::pos2(x0 + (t as f64 / SEC as f64 * 150.0) as f32, row.y + 10.0));

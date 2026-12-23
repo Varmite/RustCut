@@ -14,7 +14,7 @@ use crate::update;
 
 const RED: Color32 = Color32::from_rgb(230, 110, 90);
 
-fn done(ui: &mut egui::Ui, text: &str) {
+pub(super) fn done(ui: &mut egui::Ui, text: &str) {
     let green = Color32::from_rgb(120, 190, 120);
     ui.horizontal(|ui| {
         let c = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover()).0.center();
@@ -34,9 +34,15 @@ impl App {
         }
         let root = self.library.root.clone();
         std::thread::spawn(move || crate::matte::tidy(&root));
-        if !self.prefs.welcomed {
-            self.prefs.welcomed = true;
-            if !ff::installed() || !crate::smart::FAST.installed() {
+        // Raise this when something new needs a download: people who have RustCut already are told once.
+        const OFFERS: u32 = 1;
+        let new = std::mem::replace(&mut self.prefs.offered, OFFERS) < OFFERS && !crate::smart::SPEECH.installed();
+        if std::mem::replace(&mut self.prefs.welcomed, true) {
+            if new {
+                self.dialog = Some(super::Dialog::News);
+            }
+        } else {
+            if new || !ff::installed() || !crate::smart::FAST.installed() {
                 self.dialog = Some(super::Dialog::Welcome);
             }
         }
@@ -175,6 +181,7 @@ impl App {
                 if Kit::of(best).installed() { done(ui, if best { "Best installed" } else { "Fast installed" }) } else { self.model_ui(ui, best, true) }
             }
         });
+        self.speech_item(ui);
         item(ui, voice, "NVIDIA Audio Effects", "Optional", "Takes noise and echo out of recordings and brings lost detail back. For RTX graphics cards.", |ui| {
             if self.nvidia_ui(ui, true) {
                 done(ui, "Installed");
@@ -184,7 +191,7 @@ impl App {
 }
 
 /// One thing to download: its picture, and beside it the name, what it's for and `state`.
-fn item(ui: &mut egui::Ui, picture: fn(&egui::Painter, Rect), name: &str, tag: &str, what: &str, state: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn item(ui: &mut egui::Ui, picture: fn(&egui::Painter, Rect), name: &str, tag: &str, what: &str, state: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(14.0);
     ui.horizontal_top(|ui| {
         let rect = ui.allocate_exact_size(vec2(176.0, 99.0), Sense::hover()).0;
@@ -241,6 +248,21 @@ fn person(p: &egui::Painter, r: Rect) {
         p.circle_filled(end, 2.5, green);
     }
     p.add(Shape::line(stroke, Stroke::new(5.0, green)));
+}
+
+/// Somebody speaks, and a caption shows it.
+pub(super) fn subtitles(p: &egui::Painter, r: Rect) {
+    let c = r.center();
+    let screen = Rect::from_center_size(c, vec2(120.0, 72.0));
+    round_fill(p, screen, 9.0, Color32::from_gray(66));
+    for i in 0..15 {
+        let k = i as f32;
+        let h = 3.0 + 13.0 * ((k * 0.75).sin() * (k * 0.21 + 0.4).sin()).abs();
+        p.vline(c.x + (k - 7.0) * 5.0, c.y - 13.0 - h..=c.y - 13.0 + h, Stroke::new(2.0, Color32::from_rgb(120, 200, 150)));
+    }
+    for (x, w, now) in [(-38.0, 22.0, false), (-5.0, 34.0, true), (32.0, 28.0, false)] {
+        round_fill(p, Rect::from_center_size(c + vec2(x, 20.0), vec2(w, 10.0)), 4.0, if now { ACCENT } else { Color32::from_gray(225) });
+    }
 }
 
 /// A recording: noise all over it, then only the voice.

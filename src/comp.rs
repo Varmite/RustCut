@@ -1793,7 +1793,7 @@ impl Comp {
                 let here = invert(&self.placement(node, t, w, h).0).unwrap_or(IDENTITY);
                 motion::expose(crate::text::render(x, w, h), |k| mul(&self.placement(node, node.open(t, k), w, h).0, &here), Edge::Clear)
             }
-            Op::Text(x) => crate::text::render(x, w, h),
+            Op::Text(x) => crate::text::render_at(x, t, w, h),
             Op::Background { color } => {
                 let a = color[3];
                 Img { w, h, px: vec![[color[0] * a, color[1] * a, color[2] * a, a]; w * h] }

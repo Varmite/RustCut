@@ -1663,7 +1663,7 @@ fn the_first_start_says_hello_once() {
     r.app.dialog = Some(super::Dialog::Welcome);
     r.step(vec![]);
     r.step(vec![]);
-    for text in ["Welcome to RustCut", "FFmpeg", "Smart Mask models", "NVIDIA Audio Effects"] {
+    for text in ["Welcome to RustCut", "FFmpeg", "Smart Mask models", "Transcription", "NVIDIA Audio Effects"] {
         r.find(text);
     }
     r.click_text("Start Editing");
@@ -1675,5 +1675,123 @@ fn the_first_start_says_hello_once() {
         r.app.dialog = None;
         r.app.first_start(&ctx);
         assert!(r.app.dialog.is_none());
+        // Someone who had RustCut before there was transcription hears of it, once.
+        r.app.prefs.offered = 0;
+        r.app.first_start(&ctx);
+        assert_eq!(matches!(r.app.dialog, Some(super::Dialog::News)), !crate::smart::SPEECH.installed());
+        r.app.dialog = None;
+        r.app.first_start(&ctx);
+        assert!(r.app.dialog.is_none());
     }
+}
+
+/// Transcribe: what it's called, its window, the captions it makes, and sharing their words out again.
+#[test]
+fn transcribing_makes_captions() {
+    use crate::speech::{Job, Word};
+    let mut r = rig("transcribe");
+    r.app.open_transcribe();
+    assert!(r.app.dialog.is_none() && r.app.status.contains("no sound"), "{}", r.app.status);
+    put(&mut r, 0, 0, (0, 8), 0, 0);
+    r.app.selection.clear();
+    assert_eq!(r.app.transcribe_label(), "Transcribe Current Timeline");
+    let sound = ClipRef { kind: Kind::Audio, track: 0, start: 0 };
+    r.app.selection = vec![sound];
+    assert_eq!(r.app.transcribe_label(), "Transcribe Selected Clips");
+    r.app.run_action("transcribe", &r.ctx().clone());
+    r.step(vec![]);
+    for text in ["Transcribe Selected Clips", "Words at once", "Karaoke", "Word Pop"] {
+        r.find(text);
+    }
+    if !crate::smart::SPEECH.installed() {
+        r.find("Transcription"); // and where to get it
+    }
+    // A style and a way to share the words out; the picture of the style is its button.
+    let p = r.find("Karaoke") - egui::vec2(0.0, 30.0);
+    r.drag(p, p);
+    wheel(&mut r, Modifiers::NONE, p, -2000.0);
+    r.click_text("Few Words");
+    assert_eq!((r.app.prefs.captions.split.words, r.app.prefs.captions.style.look.map(|l| l.keep)), (3, Some(true)));
+    r.click_text("Cancel");
+    assert!(r.app.dialog.is_none());
+
+    // As if it had been listening.
+    let words = "Welcome back to the channel. Today we cut a video.".split(' ').enumerate().map(|(i, w)| Word { start: SEC + i as i64 * SEC / 2, end: SEC + i as i64 * SEC / 2 + SEC * 4 / 10, text: w.into() }).collect::<Vec<_>>();
+    let undo = r.app.undo.len();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    r.app.on_transcribed(0, Ok(words.clone()), &stop);
+    r.step(vec![]);
+    assert_eq!(r.app.timeline.video.len(), 1, "nobody asked for these");
+    r.app.listening = Some(Job { stop: stop.clone(), percent: Default::default() });
+    assert_eq!(r.app.transcribe_label(), "Stop Transcribing");
+    r.app.on_transcribed(0, Ok(words), &stop);
+    r.step(vec![]);
+    let names = |r: &Rig| r.app.timeline.video[1].clips.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&r), ["Welcome back", "to the channel.", "Today we", "cut a video."]);
+    let t = &r.app.timeline.video[1];
+    assert!(t.subtitle.as_ref().unwrap().look.is_some() && t.clips[0].start == SEC && t.clips[0].words == [0, SEC / 2]);
+    assert_eq!(r.app.undo.len(), undo + 1);
+    // The word being said is drawn differently, and a corrected word keeps its time.
+    let c = t.clips[0].clone();
+    let comp = r.app.caption_comp(&t.clips[0]);
+    let at = |s: i64| comp.render(crate::comp::Img::new(320, 180), s, None).px;
+    assert!(at(SEC / 4) != at(SEC * 3 / 4));
+    r.app.timeline.video[1].clips[0].name = "Welcome bach".into();
+    assert_eq!(super::subtitles::times(&r.app.timeline.video[1].clips[0]), c.words);
+    r.app.timeline.video[1].clips[0].name = "Welcome".into();
+    assert_eq!(super::subtitles::times(&r.app.timeline.video[1].clips[0]), [0]);
+    r.app.timeline.video[1].clips[0].name = c.name;
+
+    // The inspector has it all; one word at a time from there.
+    r.app.show_inspector = true;
+    r.app.selection = vec![ClipRef { kind: Kind::Video, track: 1, start: SEC }];
+    r.step(vec![]);
+    r.step(vec![]);
+    r.find("Track Style");
+    r.click_text("Split Captions Again…");
+    let p = r.find_all("One Word").pop().unwrap(); // the style in the inspector is behind the window
+    r.drag(p, p);
+    r.click_text("Split");
+    assert_eq!(names(&r).len(), 10);
+    assert!(r.app.timeline.video[1].clips.iter().enumerate().all(|(i, c)| c.start == SEC + i as i64 * SEC / 2), "{:?}", r.app.timeline.video[1].clips);
+    r.app.undo();
+    assert_eq!(names(&r).len(), 4);
+
+    // Its own look for the track, kept with the project.
+    let saved = serde_json::to_string(&r.app.timeline).unwrap();
+    assert_eq!(serde_json::from_str::<crate::timeline::Timeline>(&saved).unwrap(), r.app.timeline);
+}
+
+/// The Transcribe button on a real recording (`VOICE`) with the real model (`RUSTCUT_MODEL`).
+#[test]
+#[ignore]
+fn a_recording_is_transcribed_from_the_window() {
+    let voice = std::env::var("VOICE").expect("VOICE: a recording of English speech");
+    let mut r = Rig::new(&std::env::temp_dir().join("rustcut-test").join("edit-voice"));
+    r.app.page = Page::Edit;
+    r.app.import(vec![voice.into()], super::Then::Append);
+    let wait = |r: &mut Rig, done: fn(&super::App) -> bool| {
+        let t0 = std::time::Instant::now();
+        while !done(&r.app) {
+            assert!(t0.elapsed().as_secs() < 60, "{}", r.app.status);
+            r.step(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        r.step(vec![]);
+    };
+    wait(&mut r, |a| !a.timeline.is_empty());
+    let clip = r.app.timeline.audio[0].clips[0].clone();
+    // Only the second half, moved along the timeline: captions belong where its sound is now.
+    r.app.timeline.audio[0].clips[0] = crate::timeline::Clip { src_in: clip.src_out / 2, start: 7 * SEC, ..clip };
+    r.app.selection = vec![ClipRef { kind: Kind::Audio, track: 0, start: 7 * SEC }];
+    let end = r.app.timeline.audio[0].clips[0].end();
+    r.app.open_transcribe();
+    (0..5).for_each(|_| r.step(vec![]));
+    r.click_text("Transcribe");
+    assert!(r.app.listening.is_some(), "{}", r.app.status);
+    wait(&mut r, |a| a.listening.is_none() && a.transcript.is_none());
+    let t = r.app.timeline.video.iter().find(|t| t.subtitle.is_some()).unwrap_or_else(|| panic!("{}", r.app.status));
+    println!("{:?}", t.clips.iter().map(|c| (c.start as f64 / SEC as f64, &c.name)).collect::<Vec<_>>());
+    assert!(t.clips.iter().any(|c| c.name.contains("watching")), "the end is missing");
+    assert!(t.clips.len() > 2 && t.clips.iter().all(|c| c.start >= 7 * SEC && c.end() <= end + SEC));
 }

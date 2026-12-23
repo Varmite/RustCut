@@ -267,12 +267,17 @@ pub struct Kit {
     frames: usize,
     /// Its files are in full precision: half of it is faster on a graphics card.
     whole: bool,
+    /// How far its download is (0..1), or why that stopped.
+    state: Mutex<Option<std::result::Result<f32, String>>>,
 }
 
-pub static FAST: Kit = Kit { folder: "sam2.1-tiny-video", files: &TINY, frames: 4, whole: true };
+pub static FAST: Kit = Kit { folder: "sam2.1-tiny-video", files: &TINY, frames: 4, whole: true, state: Mutex::new(None) };
 /// Follows better, and finds fine edges (`matte.rs`).
-pub static BEST: Kit = Kit { folder: "sam2.1-large-video", files: &LARGE, frames: 4, whole: false };
+pub static BEST: Kit = Kit { folder: "sam2.1-large-video", files: &LARGE, frames: 4, whole: false, state: Mutex::new(None) };
+/// Not for masks: Whisper, which writes down what's said (`speech.rs`).
+pub static SPEECH: Kit = Kit { folder: "whisper-large-v3-turbo", files: &WHISPER, frames: 0, whole: false, state: Mutex::new(None) };
 
+const WHISPER: [(&str, &str, u64, &str); 1] = [("ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1", "ggml-large-v3-turbo-q5_0.bin", 574_041_195, "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2")];
 const TINY: [(&str, &str, u64, &str); 6] = [
     (TINY_AT, "onnx/vision_encoder.onnx", 134_335_567, "aa7a8542942f042e235a993a1ab0ccf5f049918500577802a7f10ec1b39bb873"),
     (TINY_AT, "onnx/mask_decoder.onnx", 17_794_355, "0461896de3db00936fe1643506f129d71cb6d5d2ae15754811756b7ea1b070c6"),
@@ -298,7 +303,7 @@ impl Kit {
         if best { &BEST } else { &FAST }
     }
 
-    /// Where its files live (`RUSTCUT_MODEL`: the fast one's folder, the other beside it).
+    /// Where its files live (`RUSTCUT_MODEL`: the fast one's folder, the others beside it).
     pub fn dir(&self) -> PathBuf {
         let fast = std::env::var_os("RUSTCUT_MODEL").map_or_else(|| crate::project::app_dir("LOCALAPPDATA").join("models").join(FAST.folder), PathBuf::from);
         if self.folder == FAST.folder { fast } else { fast.with_file_name(self.folder) }
@@ -317,9 +322,13 @@ impl Kit {
     }
 
     /// How far its download is (0..1), or why that stopped.
-    pub fn download(&self) -> &'static Mutex<Option<std::result::Result<f32, String>>> {
-        static STATE: [Mutex<Option<std::result::Result<f32, String>>>; 2] = [Mutex::new(None), Mutex::new(None)];
-        &STATE[(self.folder == BEST.folder) as usize]
+    pub fn download(&self) -> &Mutex<Option<std::result::Result<f32, String>>> {
+        &self.state
+    }
+
+    /// The name of its first file, in `dir`.
+    pub fn main_file(&self) -> &'static str {
+        self.files[0].1.rsplit('/').next().unwrap()
     }
 }
 

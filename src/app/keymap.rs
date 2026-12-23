@@ -93,6 +93,7 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("nudge_right", "Nudge One Frame Right", &["Period"]),
     ("nudge_left_5", "Nudge Five Frames Left", &["Shift+Comma"]),
     ("nudge_right_5", "Nudge Five Frames Right", &["Shift+Period"]),
+    ("transcribe", "Transcribe Speech", &[]),
     ("join", "Join Clips", &["Alt+Backslash"]),
     ("swap_left", "Swap Clips Towards Left", &["Ctrl+Shift+Comma"]),
     ("swap_right", "Swap Clips Towards Right", &["Ctrl+Shift+Period"]),
@@ -163,7 +164,7 @@ pub fn pages(id: &str) -> Option<&'static [Page]> {
     Some(match id {
         "split" | "goto_time" | "extend_edit" | "marker" | "marker_new" | "marker_edit" | "marker_delete" | "insert" | "overwrite" | "append" | "replace" | "on_top" | "ripple_overwrite" | "fit_to_fill" | "toggle_clip" | "select_forward" | "select_backward" | "select_tool" | "blade_tool" | "snapping"
         | "add_transition" | "add_transition_video" | "add_transition_audio" | "transform_box" | "ripple_cut" | "paste_insert" | "paste_attributes" | "trim_start" | "trim_end" | "trim_tool" | "nudge_left" | "nudge_right" | "match_frame" | "freeze" | "prev_marker" | "next_marker"
-        | "prev_gap" | "next_gap" | "close_gaps" | "clip_first" | "clip_last" | "mark_selection" | "nudge_left_5" | "nudge_right_5" | "join" | "swap_left" | "swap_right" | "dest_up" | "dest_down" | "move_up" | "move_down" | "select_at" | "select_forward_track" => &[Page::Edit, Page::Sound],
+        | "prev_gap" | "next_gap" | "close_gaps" | "clip_first" | "clip_last" | "mark_selection" | "nudge_left_5" | "nudge_right_5" | "join" | "transcribe" | "swap_left" | "swap_right" | "dest_up" | "dest_down" | "move_up" | "move_down" | "select_at" | "select_forward_track" => &[Page::Edit, Page::Sound],
         "zoom_in" | "zoom_out" => &[Page::Edit, Page::Sound, Page::Deliver],
         "mark_clip" => &[Page::Edit, Page::Sound, Page::Media],
         // The timeline, or on the pages without one that zooms the viewer.

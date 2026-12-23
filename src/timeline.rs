@@ -143,6 +143,9 @@ pub struct Clip {
     /// A subtitle: `name` holds its words, drawn in the style of its track.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub caption: bool,
+    /// When each of its words is said, in source time. Another number of them than it has words: they're said evenly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<i64>,
     /// Its colour versions, once it has more than one. `grade` is the one in use, whose own entry is out of date.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub versions: Vec<Version>,

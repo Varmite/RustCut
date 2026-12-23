@@ -84,21 +84,28 @@ impl App {
     /// Getting a model. `brief`: the details are in the button's hint.
     pub(super) fn model_ui(&mut self, ui: &mut egui::Ui, best: bool, brief: bool) {
         let kit = Kit::of(best);
-        let now = kit.download().lock().unwrap().clone();
         let (name, made) = if best {
             ("Best", "SAM 2.1 Large by Meta, converted by Diffusion Studio, and ViTMatte by HUST, converted by Xenova; both Apache 2.0")
         } else {
             ("Fast", "SAM 2.1 Tiny by Meta, Apache 2.0, converted by square-zero-labs")
         };
+        if self.kit_ui(ui, kit, name, "Smart Mask needs this model once", made, brief) {
+            self.prefs.smart_best = best;
+        }
+    }
+
+    /// Getting a model: its button, how far it is, or what went wrong. `need`: who needs it. True when it's pressed.
+    pub(super) fn kit_ui(&mut self, ui: &mut egui::Ui, kit: &'static Kit, name: &str, need: &str, made: &str, brief: bool) -> bool {
+        let now = kit.download().lock().unwrap().clone();
         let mb = kit.size() as f32 / 1e6;
-        let about = format!("Smart Mask needs this model once: about {mb:.0} MB ({made}) from huggingface.co. It then works offline; your video never leaves this PC.");
+        let about = format!("{need}: about {mb:.0} MB ({made}) from huggingface.co. It then works offline; your video never leaves this PC.");
         if !brief {
             ui.add(egui::Label::new(&about).wrap());
         }
         if let Some(Ok(p)) = now {
             ui.add(egui::ProgressBar::new(p).text(format!("{name}  {:.0} of {mb:.0} MB", p * mb)));
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-            return;
+            return false;
         }
         if let Some(Err(e)) = now {
             ui.colored_label(Color32::from_rgb(230, 110, 90), format!("Didn't work: {e}"));
@@ -106,8 +113,9 @@ impl App {
         if super::widgets::round_button(ui, &format!("Download {name} ({mb:.0} MB)"), false).on_hover_text(about).clicked() {
             *kit.download().lock().unwrap() = Some(Ok(0.0));
             std::thread::spawn(|| smart::download(kit));
-            self.prefs.smart_best = best;
+            return true;
         }
+        false
     }
 
     /// Shows the selection and strokes over the picture (`img`) and takes new ones. True when `m` got a stroke.

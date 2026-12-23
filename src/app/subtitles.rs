@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use eframe::egui;
 
-use super::widgets::{dial, section_head};
 use super::App;
 use crate::comp::{Comp, Op};
 use crate::srt::{self, Caption};
@@ -14,20 +13,25 @@ use crate::text::Text;
 use crate::timeline::{Clip, ClipRef, Kind, Track};
 
 /// How captions look at first.
-pub fn style() -> Text {
-    Text { text: String::new(), size: 0.05, center: [0.5, 0.88], outline: 0.0035, wrap: 0.9, ..Text::default() }
-}
+pub use crate::text::captions as style;
 
-/// Styles and the compositions made with them, by the caption's words.
-pub type Made = std::collections::HashMap<String, (Option<Arc<Text>>, Arc<Comp>)>;
+/// Styles and the compositions made with them, by the caption's words and (where they matter) its times.
+pub type Made = std::collections::HashMap<(String, Vec<i64>), (Option<Arc<Text>>, Arc<Comp>)>;
+
+/// When each word of a caption begins, in source time.
+pub(super) fn times(c: &Clip) -> Vec<i64> {
+    if c.words.len() == c.name.split_whitespace().count() { c.words.clone() } else { crate::speech::evenly(&c.name, c.src_in, c.src_out) }
+}
 
 impl App {
     /// What draws caption `c` (a clip of the open timeline). Remembered, so the render cache knows it again.
     pub(super) fn caption_comp(&self, c: &Clip) -> Arc<Comp> {
         let track = self.timeline.video.iter().find(|t| t.clips.as_ptr_range().contains(&(c as *const Clip)));
         let look = track.and_then(|t| t.subtitle.clone());
+        let when = if look.as_ref().is_some_and(|t| t.look.is_some()) { [vec![c.src_in], times(c), vec![c.src_out]].concat() } else { Vec::new() };
+        let key = (c.name.clone(), when);
         let mut made = self.captions.borrow_mut();
-        if let Some((_, comp)) = made.get(&c.name).filter(|m| match (&m.0, &look) {
+        if let Some((_, comp)) = made.get(&key).filter(|m| match (&m.0, &look) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (a, b) => a.is_none() && b.is_none(),
         }) {
@@ -36,11 +40,11 @@ impl App {
         if made.len() > 5000 {
             made.clear();
         }
-        let text = Text { text: c.name.clone(), ..look.as_deref().cloned().unwrap_or_else(style) };
+        let text = Text { text: c.name.clone(), times: key.1.clone(), ..look.as_deref().cloned().unwrap_or_else(style) };
         let mut comp = Comp::new();
         comp.add_effect(Op::Text(text));
         let comp = Arc::new(comp);
-        made.insert(c.name.clone(), (look, comp.clone()));
+        made.insert(key, (look, comp.clone()));
         comp
     }
 
@@ -86,30 +90,49 @@ impl App {
 
     /// Lay captions, sorted by start, on a track of their own. `bad`: how many couldn't be read.
     pub(super) fn lay_captions(&mut self, all: Vec<Caption>, bad: usize) {
-        let before = self.timeline.clone();
+        let n = self.lay(all.into_iter().map(|c| (c, Vec::new())).collect(), None);
+        self.status = format!("{n} captions imported{}", if bad > 0 { format!("; {bad} couldn't be read") } else { String::new() });
+    }
+
+    /// Clips for captions sorted by start, each with when its words are said (or nothing).
+    pub(super) fn caption_clips(&mut self, all: Vec<(Caption, Vec<i64>)>) -> Vec<Clip> {
         let (fps, media) = (self.fps(), self.generator_media());
         let mut clips: Vec<Clip> = Vec::new();
-        for c in all {
+        for (c, words) in all {
             let start = fps.snap(c.start);
             // Two within one frame: the words of both.
             if let Some(last) = clips.last_mut().filter(|l| l.start == start) {
                 last.name = format!("{}\n{}", last.name, c.text);
+                last.words.clear();
                 continue;
             }
-            clips.push(Clip { media, start, src_out: (fps.snap(c.end) - start).max(fps.time_of(1)), name: c.text, caption: true, ..Clip::default() });
+            clips.push(Clip { media, start, src_out: (fps.snap(c.end) - start).max(fps.time_of(1)), name: c.text, words: words.iter().map(|w| w - start).collect(), caption: true, ..Clip::default() });
         }
         for i in 1..clips.len() {
             clips[i - 1].src_out = clips[i - 1].src_out.min(clips[i].start - clips[i - 1].start);
         }
+        clips
+    }
+
+    /// Lay captions on a subtitle track that has room for them and looks right, or on a new one; returns how many. With
+    /// a `look`, an empty track takes it on.
+    pub(super) fn lay(&mut self, all: Vec<(Caption, Vec<i64>)>, look: Option<&Text>) -> usize {
+        let before = self.timeline.clone();
+        let clips = self.caption_clips(all);
         let n = clips.len();
         let tracks = &mut self.timeline.video;
-        let track = tracks.iter().position(|t| t.subtitle.is_some() && t.clips.is_empty() && !t.locked).unwrap_or_else(|| {
-            tracks.push(Track { subtitle: Some(Arc::new(style())), name: "Subtitles".into(), ..Track::default() });
+        let room = |t: &Track| t.clips.is_empty() || look.is_some() && t.subtitle.as_deref() == look && !t.clips.iter().any(|c| clips.iter().any(|n| n.start < c.end() && c.start < n.end()));
+        let track = tracks.iter().position(|t| t.subtitle.is_some() && !t.locked && room(t)).unwrap_or_else(|| {
+            tracks.push(Track { subtitle: Some(Arc::new(look.cloned().unwrap_or_else(style))), name: "Subtitles".into(), ..Track::default() });
             tracks.len() - 1
         });
-        tracks[track].clips = clips;
+        if let Some(l) = look {
+            tracks[track].subtitle = Some(Arc::new(l.clone()));
+        }
+        tracks[track].clips.extend(clips);
+        tracks[track].clips.sort_by_key(|c| c.start);
         self.commit(before);
-        self.status = format!("{n} captions imported{}", if bad > 0 { format!("; {bad} couldn't be read") } else { String::new() });
+        n
     }
 
     pub(super) fn pick_subtitles(&mut self) {
@@ -176,28 +199,12 @@ impl App {
                 self.timeline_mon.seek(&audio, start);
             }
         });
+        if ui.add_enabled(!locked, egui::Button::new("Split Captions Again…")).on_hover_text("Share this track's words out over captions differently: more or fewer at once, shorter lines").clicked() {
+            self.dialog = Some(super::Dialog::Transcribe(super::transcribe::Source::Again(r.track)));
+        }
         let mut new = look.as_deref().cloned();
         if let Some(t) = new.as_mut() {
-            if section_head(ui, "Track Style", "The usual look again") {
-                *t = style();
-            }
-            ui.weak("For every caption on this track");
-            ui.add_enabled_ui(!locked, |ui| {
-                super::compose::text_style_ui(ui, t);
-                let (d, [x, y]) = (style(), &mut t.center);
-                for (name, v, range, d) in [
-                    ("Size", &mut t.size, 0.02..=0.2, d.size),
-                    ("Position X", x, 0.0..=1.0, d.center[0]),
-                    ("Position Y", y, 0.0..=1.0, d.center[1]),
-                    ("Line width", &mut t.wrap, 0.2..=1.0, d.wrap),
-                    ("Line spacing", &mut t.leading, 0.8..=2.0, d.leading),
-                    ("Outline", &mut t.outline, 0.0..=0.02, d.outline),
-                    ("Shadow", &mut t.shadow, 0.0..=0.05, d.shadow),
-                    ("Box padding", &mut t.padding, 0.0..=0.1, d.padding),
-                ] {
-                    dial(ui, name, v, range, false, d);
-                }
-            });
+            ui.add_enabled_ui(!locked, |ui| self.caption_look_ui(ui, t));
         } else {
             ui.weak("Its look comes from a subtitle track: move it back onto one to change that.");
         }

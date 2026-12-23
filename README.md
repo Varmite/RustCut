@@ -25,6 +25,8 @@ only, so it needs no administrator. Uninstalling leaves your projects where they
 - **Edit**: tracks for picture, sound and subtitles; trimming, rolling, slipping and sliding; speed changes with smooth
   slow motion; dynamic zoom; cutting at scene changes and removing silence; about 190 transitions, titles, generators and
   effects.
+- **Captions**: English speech is written down on your own PC, for the selected clips or the whole timeline, and becomes captions in
+  the style you like: karaoke, highlighted words, one word at a time, and everything about them can be changed.
 - **Compose**: a node graph for each clip, with masks, keying, tracking, motion blur and keyframes.
 - **Smart Mask**: draw over a person or thing and it's cut out and followed, on the Color and Compose pages. Two models to
   choose from: a fast one, and one that finds hair and soft edges up to 4K.
@@ -37,7 +39,7 @@ only, so it needs no administrator. Uninstalling leaves your projects where they
 
 Your footage stays on your PC. The program goes online for these things only: asking GitHub for a new version at the start
 (Settings ▸ General turns it off), getting FFmpeg at the first start (from GitHub), and what you ask it to download: an
-update, the Smart Mask models (from Hugging Face) or NVIDIA's Audio Effects (from NVIDIA).
+update, the Smart Mask and transcription models (from Hugging Face) or NVIDIA's Audio Effects (from NVIDIA).
 
 ## Connect an AI app
 
@@ -88,7 +90,8 @@ The media tests need a graphics card and Windows Media Foundation, and a lot of 
 
 Noise removal uses [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) by Hendrik Schröter (MIT). Smart Mask downloads
 [SAM 2.1](https://github.com/facebookresearch/sam2) by Meta and [ViTMatte](https://github.com/hustvl/ViTMatte) by HUST (both
-Apache 2.0) when asked. The interface is
+Apache 2.0) when asked; transcription downloads [Whisper](https://github.com/openai/whisper) by OpenAI in the format of
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp) (both MIT). The interface is
 built with [egui](https://github.com/emilk/egui). Every licence is installed next to the program.
 
 RustCut is an independent project. It is not connected to or endorsed by the Rust project, or by Blackmagic Design, the

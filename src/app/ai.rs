@@ -21,7 +21,7 @@ use crate::timeline::{Clip, ClipRef, Format, Kind, Marker, SEC};
 type Did = Result<Answer, String>;
 
 /// Commands that open a window or wait for typing, which an AI can't answer.
-const FOR_PEOPLE: [&str; 9] = ["import", "export_still", "settings", "goto_time", "marker", "marker_new", "marker_edit", "find_node", "rename_node"];
+const FOR_PEOPLE: [&str; 10] = ["transcribe", "import", "export_still", "settings", "goto_time", "marker", "marker_new", "marker_edit", "find_node", "rename_node"];
 
 /// Ticks as the seconds AI apps see.
 fn secs(t: i64) -> f64 {

@@ -288,7 +288,79 @@ fn preview(item: &Item, k: f32) -> Option<Img> {
     })
 }
 
+/// The panel's tabs and the library's sections on them.
+const TABS: [(&str, &[&str]); 6] = [("Video", &["Effects"]), ("Audio", &["Audio Effects"]), ("Transitions", &["Video Transitions", "Audio Transitions"]), ("Titles", &["Titles"]), ("Generators", &["Generators"]), (FAVORITES, &SECTIONS)];
 const FAVORITES: &str = "Favorites";
+
+/// Shapes, titles and generators are their own icon: a small grey picture of what they make.
+pub(super) fn draws_itself(item: &Item) -> bool {
+    super::icons::shape(item.name).is_none() && match item.what {
+        What::Transition => matches!(item.cat, "Iris" | "Wipe" | "Motion"),
+        What::Title(_) | What::Generator(_) => true,
+        _ => false,
+    }
+}
+
+fn small_picture(item: &Item) -> Option<Img> {
+    let (w, h) = (84, 48);
+    let flat = |v: f32| {
+        let mut i = Img::new(w, h);
+        for (k, p) in i.px.iter_mut().enumerate() {
+            // An edge, so that a picture that moves away can be told from one that is covered.
+            let (x, y) = (k % w, k / w);
+            let v = if x < 3 || y < 3 || x >= w - 3 || y >= h - 3 { v + 0.12 } else { v };
+            *p = [v, v, v, 1.0];
+        }
+        i
+    };
+    Some(match &item.what {
+        What::Transition => fx::transition(&Fx::named(item.name), &flat(0.17), &flat(0.5), 0.45, 0.0, SEC),
+        What::Generator(_) => {
+            let mut i = item.comp(SEC)?.render(flat(0.1), SEC, None);
+            for p in &mut i.px {
+                let v = 0.12 + 0.45 * crate::comp::luma(*p);
+                *p = [v, v, v, 1.0];
+            }
+            i
+        }
+        What::Title(_) => {
+            // A bar for each line, where the text stands.
+            let mut i = flat(0.1);
+            let len = 4 * SEC;
+            for n in &item.comp(len)?.nodes {
+                let Op::Text(t) = &*n.op_at(len * 45 / 100) else { continue };
+                let Some([x0, y0, x1, y1]) = crate::text::area(t, 16.0 / 9.0) else { continue };
+                let lines: Vec<usize> = t.text.lines().map(|l| l.chars().count()).collect();
+                let most = lines.iter().copied().max().unwrap_or(1).max(1) as f32;
+                // Bigger than it is, to be seen at this size.
+                let step = ((y1 - y0) / lines.len().max(1) as f32).max(0.13);
+                let y0 = ((y0 + y1 - step * lines.len() as f32) / 2.0).min(0.94 - step * lines.len() as f32);
+                let grown = ((x1 - x0) * 1.5).max(0.3) - (x1 - x0);
+                let a = t.align as usize as f32 / 2.0;
+                let (x0, x1, y1) = (x0 - grown * a, x1 + grown * (1.0 - a), y0 + step * lines.len() as f32);
+                let mut bar = |x0: f32, y0: f32, x1: f32, y1: f32, v: f32| {
+                    let px = |v: f32, n: usize| (v.clamp(0.0, 1.0) * n as f32) as usize;
+                    for y in px(y0, h)..px(y1, h) {
+                        for x in px(x0, w)..px(x1, w) {
+                            i.px[y * w + x] = [v, v, v, 1.0];
+                        }
+                    }
+                };
+                if t.box_color[3] > 0.0 {
+                    bar(x0 - 0.03, y0 - 0.03, x1 + 0.03, y1 + 0.03, 0.27);
+                }
+                for (k, l) in lines.iter().enumerate().filter(|l| *l.1 > 0) {
+                    let (wide, y) = ((x1 - x0) * *l as f32 / most, y0 + step * (k as f32 + 0.5));
+                    let x = x0 + (x1 - x0 - wide) * [0.0, 0.5, 1.0][t.align as usize];
+                    let half = (step * if t.bold { 0.38 } else { 0.26 }).min(0.09);
+                    bar(x, y - half, x + wide, y + half, if t.bold { 0.72 } else { 0.55 });
+                }
+            }
+            i
+        }
+        _ => return None,
+    })
+}
 
 #[derive(Default)]
 pub struct Tab {
@@ -296,13 +368,17 @@ pub struct Tab {
     pub on: bool,
     search: String,
     node_search: String,
-    /// Section and folder shown; None: all.
-    folder: Option<(&'static str, Option<&'static str>)>,
-    thumbs: HashMap<usize, TextureHandle>,
+    /// Which of `TABS` is open, and the folded groups (section and category).
+    pub tab: usize,
+    folded: std::collections::HashSet<(&'static str, &'static str)>,
+    /// Pictures for those that draw their own icon.
+    icons: HashMap<usize, TextureHandle>,
     /// The tile under the pointer, since when, and its moving preview.
     live: Option<(usize, f64, TextureHandle)>,
     /// Double-clicked on the Color page: for the selected node, once the tiles are drawn.
     for_node: Option<usize>,
+    #[cfg(test)]
+    pub star: egui::Pos2,
 }
 
 impl Tab {
@@ -321,87 +397,120 @@ pub type CutRef = (ClipRef, bool);
 
 impl App {
     pub(super) fn effects_ui(&mut self, ui: &mut egui::Ui) {
-        ui.add(egui::TextEdit::singleline(&mut self.effects.search).hint_text("Search effects").desired_width(f32::INFINITY));
-        ui.add_space(4.0);
-        egui::Panel::left("fx-folders").resizable(true).default_size(138.0).show(ui, |ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-            let mut row = |ui: &mut egui::Ui, f: Option<(&'static str, Option<&'static str>)>, label: &str, depth: f32| {
-                ui.horizontal(|ui| {
-                    ui.add_space(depth * 12.0);
-                    if ui.selectable_label(self.effects.folder == f, label).clicked() {
-                        self.effects.folder = f;
-                        self.effects.search.clear();
-                    }
-                });
-            };
-            egui::Panel::bottom("fx-favorites").frame(super::widgets::bare()).show(ui, |ui| row(ui, Some((FAVORITES, None)), FAVORITES, 0.0));
-            egui::CentralPanel::default().frame(super::widgets::bare()).show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    row(ui, None, "All", 0.0);
-                    for s in SECTIONS {
-                        row(ui, Some((s, None)), s, 0.0);
-                        let mut cats: Vec<&str> = library().iter().filter(|i| i.section == s).map(|i| i.cat).collect();
-                        let mut seen = std::collections::HashSet::new();
-                        cats.retain(|c| seen.insert(*c));
-                        if cats.len() > 1 {
-                            cats.into_iter().for_each(|c| row(ui, Some((s, Some(c))), c, 1.0));
-                        }
-                    }
-                });
-            });
-        });
-        egui::CentralPanel::default().show(ui, |ui| {
-            let needle = self.effects.search.trim().to_lowercase();
-            let shown: Vec<(usize, &Item)> = (library().iter().enumerate())
-                .filter(|(_, i)| match self.effects.folder {
-                    // A search looks everywhere.
-                    _ if !needle.is_empty() => [i.name, i.cat, i.section].iter().any(|s| s.to_lowercase().contains(&needle)),
-                    Some((FAVORITES, _)) => self.prefs.favorites.contains(&i.favorite()),
-                    Some((s, c)) => i.section == s && c.is_none_or(|c| i.cat == c),
-                    None => true,
-                })
-                .collect();
-            if shown.is_empty() {
-                let r = ui.available_rect_before_wrap();
-                let none = needle.is_empty() && self.effects.folder == Some((FAVORITES, None));
-                empty_state(ui, r, "", if none { "Point at an effect and click its star to keep it here" } else { "No effect by that name" });
-                return;
+        let wide = ui.available_width() > 560.0;
+        let search = |ui: &mut egui::Ui, text: &mut String, w: f32| ui.add(egui::TextEdit::singleline(text).hint_text("Search").desired_width(w));
+        super::widgets::strip(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (i, (name, _)) in TABS.iter().enumerate() {
+                let on = i == self.effects.tab;
+                let words = ui.painter().layout_no_wrap(name.to_string(), FontId::proportional(12.0), Color32::PLACEHOLDER);
+                let (r, resp) = ui.allocate_exact_size(vec2(words.size().x + 18.0, ui.available_height()), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, *name));
+                let color = Color32::from_gray(if on { 245 } else if resp.hovered() { 215 } else { 155 });
+                ui.painter().galley(r.center() - words.size() / 2.0, words, color);
+                if on {
+                    ui.painter().hline(r.x_range(), r.bottom() - 1.0, Stroke::new(2.0, ACCENT));
+                }
+                if resp.clicked() {
+                    self.effects.tab = i;
+                    self.effects.search.clear();
+                }
             }
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                let (now, mut budget) = (ui.input(|i| i.time), 3);
-                for s in SECTIONS {
-                    let items: Vec<_> = shown.iter().filter(|(_, i)| i.section == s).collect();
-                    if items.is_empty() {
-                        continue;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button("•••", |ui| {
+                    if ui.button("Fold All").clicked() {
+                        self.effects.folded = library().iter().map(|i| (i.section, i.cat)).collect();
                     }
-                    ui.label(RichText::new(s).small().color(Color32::from_gray(150)));
-                    ui.horizontal_wrapped(|ui| {
-                        for (i, item) in items {
-                            self.effect_tile(ui, *i, item, now, &mut budget);
-                        }
-                    });
+                    if ui.button("Unfold All").clicked() {
+                        self.effects.folded.clear();
+                    }
+                });
+                if wide {
                     ui.add_space(6.0);
+                    search(ui, &mut self.effects.search, 150.0);
                 }
             });
+        });
+        if !wide {
+            ui.add_space(4.0);
+            search(ui, &mut self.effects.search, f32::INFINITY);
+        }
+        let needle = self.effects.search.trim().to_lowercase();
+        let (name, sections) = TABS[self.effects.tab.min(TABS.len() - 1)];
+        let mut groups: Vec<((&'static str, &'static str), Vec<usize>)> = Vec::new();
+        for s in SECTIONS {
+            for (i, item) in library().iter().enumerate().filter(|(_, i)| i.section == s) {
+                // A search looks everywhere.
+                let shown = if needle.is_empty() { sections.contains(&s) && (name != FAVORITES || self.prefs.favorites.contains(&item.favorite())) } else { [item.name, item.cat, s].iter().any(|s| s.to_lowercase().contains(&needle)) };
+                if shown {
+                    match groups.iter_mut().find(|g| g.0 == (s, item.cat)) {
+                        Some(g) => g.1.push(i),
+                        None => groups.push(((s, item.cat), vec![i])),
+                    }
+                }
+            }
+        }
+        if groups.is_empty() {
+            let r = ui.available_rect_before_wrap();
+            empty_state(ui, r, "", if needle.is_empty() { "Point at an effect and click its star to keep it here" } else { "No effect by that name" });
+            return;
+        }
+        ui.add_space(2.0);
+        egui::ScrollArea::vertical().id_salt(("effects", self.effects.tab)).auto_shrink(false).show(ui, |ui| {
+            for (key, items) in groups {
+                let heading = match key.0 {
+                    "Video Transitions" => format!("{} Transitions", key.1),
+                    "Titles" if !matches!(key.1, "Lower Thirds" | "Credits") => format!("{} Titles", key.1),
+                    _ => key.1.to_string(),
+                };
+                self.effect_group(ui, key, &heading, &items, !needle.is_empty());
+            }
         });
     }
 
-    fn effect_tile(&mut self, ui: &mut egui::Ui, i: usize, item: &'static Item, now: f64, budget: &mut i32) {
-        let (rect, resp) = ui.allocate_exact_size(TILE + vec2(0.0, 18.0), Sense::click_and_drag());
+    /// A heading that folds, a line under it, and its effects in as many columns as fit. `open`: folded or not.
+    fn effect_group(&mut self, ui: &mut egui::Ui, key: (&'static str, &'static str), heading: &str, items: &[usize], open: bool) {
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+        let folded = self.effects.folded.contains(&key) && !open;
+        let color = Color32::from_gray(if resp.hovered() { 235 } else { 190 });
+        let p = ui.painter();
+        p.text(r.left_center(), Align2::LEFT_CENTER, heading, FontId::proportional(12.0), color);
+        p.hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0, Color32::from_gray(58)));
+        let (c, up) = (r.right_center() - vec2(9.0, 0.0), if folded { -2.0 } else { 2.0 });
+        p.add(egui::Shape::line(vec![c + vec2(-4.0, up), c - vec2(0.0, up), c + vec2(4.0, up)], Stroke::new(1.3, color)));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, heading));
+        if resp.clicked() && !self.effects.folded.remove(&key) {
+            self.effects.folded.insert(key);
+        }
+        if folded {
+            return ui.add_space(4.0);
+        }
+        ui.add_space(3.0);
+        const GAP: f32 = 6.0;
+        let columns = ((ui.available_width() + GAP) / (142.0 + GAP)).floor().max(1.0);
+        let w = (ui.available_width() + GAP) / columns - GAP;
+        for row in items.chunks(columns as usize) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                row.iter().for_each(|&i| self.effect_tile(ui, i, w));
+            });
+        }
+        ui.add_space(8.0);
+    }
+
+    /// An effect: its icon and name. Under the pointer, a moving picture of what it does.
+    fn effect_tile(&mut self, ui: &mut egui::Ui, i: usize, w: f32) {
+        const ICON: f32 = 42.0;
+        let item: &'static Item = &library()[i];
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click_and_drag());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, item.name));
         if !ui.is_rect_visible(rect) {
             return;
         }
-        let pic = Rect::from_min_size(rect.min, TILE);
+        let now = ui.input(|i| i.time);
         let tab = &mut self.effects;
-        // A few pictures a frame, so opening the tab doesn't stall; each is made once.
-        if !tab.thumbs.contains_key(&i) && item.kind() == Kind::Video {
-            if *budget > 0 {
-                *budget -= 1;
-                if let Some(img) = preview(item, 0.45) {
-                    tab.thumbs.insert(i, ui.ctx().load_texture(format!("fx-{i}"), image(&img), TextureOptions::LINEAR));
-                }
-            }
-            ui.ctx().request_repaint();
+        if !tab.icons.contains_key(&i) && let Some(img) = Some(item).filter(|i| draws_itself(i)).and_then(small_picture) {
+            tab.icons.insert(i, ui.ctx().load_texture(format!("fx-{i}"), image(&img), TextureOptions::LINEAR));
         }
         // Under the pointer it plays, over two seconds.
         if resp.hovered() && item.kind() == Kind::Video {
@@ -414,37 +523,31 @@ impl App {
             tab.live = None;
         }
         let p = ui.painter();
-        round_fill(p, pic, 6.0, Color32::from_rgb(38, 40, 46));
-        match tab.live.as_ref().filter(|l| l.0 == i).map(|l| &l.2).or(tab.thumbs.get(&i)) {
-            Some(t) => round_image(p, t, pic, 6.0),
-            None if item.kind() == Kind::Audio => {
-                // Sound: a little waveform; for a cross fade one that sinks under one that rises.
-                let green = Color32::from_rgb(110, 180, 130);
-                for k in 0..26 {
-                    let (x, u) = (pic.left() + 8.0 + k as f32 * 3.8, k as f32 / 25.0);
-                    let a = (6.0 + 15.0 * (k as f32 * 1.7 + i as f32).sin().abs()) * if item.is_transition() { 1.0 - u } else { 1.0 };
-                    p.line_segment([pos2(x, pic.center().y - a), pos2(x, pic.center().y + a)], Stroke::new(1.5, green));
-                    if item.is_transition() {
-                        let b = (6.0 + 15.0 * (k as f32 * 1.3).cos().abs()) * u;
-                        p.line_segment([pos2(x + 1.9, pic.center().y - b), pos2(x + 1.9, pic.center().y + b)], Stroke::new(1.5, ACCENT));
-                    }
-                }
+        let hot = resp.hovered() || resp.dragged();
+        round_fill(p, rect, 4.0, Color32::from_gray(if hot { 48 } else { 33 }));
+        let icon = Rect::from_min_size(rect.min, vec2(ICON, rect.height()));
+        let left = p.with_clip_rect(icon.intersect(ui.clip_rect()));
+        round_fill(&left, rect, 4.0, Color32::from_gray(if hot { 60 } else { 46 }));
+        match self.effects.icons.get(&i) {
+            Some(t) => round_image(p, t, icon.shrink(1.0), 3.0),
+            None => {
+                super::icons::paint(&left, icon, item.name, Color32::from_gray(if hot { 235 } else { 165 }));
             }
-            None => {}
         }
-        if resp.hovered() {
-            round_stroke(p, pic, 6.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
-        }
-        let color = Color32::from_gray(if resp.hovered() { 240 } else { 200 });
-        p.with_clip_rect(rect).text(pos2(rect.center().x, pic.bottom() + 9.0), Align2::CENTER_CENTER, item.name, FontId::proportional(11.0), color);
-        // A star on every one that's marked, and on the one under the pointer to mark it.
+        p.vline(icon.right(), rect.y_range(), Stroke::new(1.0, Color32::from_gray(20)));
+        round_stroke(p, rect, 4.0, if hot { Stroke::new(1.0, ACCENT) } else { Stroke::new(1.0, Color32::from_gray(20)) }, StrokeKind::Inside);
         let marked = self.prefs.favorites.contains(&item.favorite());
+        let starred = marked || ui.rect_contains_pointer(rect);
+        let room = Rect::from_min_max(rect.min, rect.max - vec2(if starred { 20.0 } else { 4.0 }, 0.0));
+        p.with_clip_rect(room.intersect(ui.clip_rect())).text(pos2(icon.right() + 9.0, rect.center().y), Align2::LEFT_CENTER, item.name, FontId::proportional(11.5), Color32::from_gray(if hot { 240 } else { 185 }));
+        // A star on every one that's marked, and on the one under the pointer to mark it.
         let mut mark = false;
-        if marked || ui.rect_contains_pointer(rect) {
-            let at = pic.left_top() + vec2(12.0, 12.0);
+        if starred {
+            let at = rect.right_center() - vec2(11.0, 0.0);
+            #[cfg(test)]
+            (self.effects.star = at);
             let star = ui.interact(Rect::from_center_size(at, vec2(20.0, 20.0)), resp.id.with("star"), Sense::click()).on_hover_text(if marked { "Remove from Favorites" } else { "Add to Favorites" });
-            super::widgets::paint_icon(p, "star", at, 7.5, Color32::from_black_alpha(150));
-            super::widgets::paint_icon(p, "star", at, 6.0, if marked { Color32::from_rgb(240, 200, 90) } else { Color32::from_gray(if star.hovered() { 255 } else { 170 }) });
+            super::widgets::paint_icon(p, "star", at, 6.0, if marked { Color32::from_rgb(240, 200, 90) } else { Color32::from_gray(if star.hovered() { 255 } else { 130 }) });
             mark = star.clicked();
         }
         if resp.double_clicked() {
@@ -462,7 +565,8 @@ impl App {
             let std = if item.kind() == Kind::Video { &self.prefs.std_video } else { &self.prefs.std_audio };
             // A corner mark on the one Add Transition uses.
             if std == item.name {
-                ui.painter().add(egui::Shape::convex_polygon(vec![pic.right_top() + vec2(-15.0, 4.0), pic.right_top() + vec2(-4.0, 4.0), pic.right_top() + vec2(-4.0, 15.0)], ACCENT, Stroke::NONE));
+                let c = icon.left_top() + vec2(3.0, 3.0);
+                ui.painter().add(egui::Shape::convex_polygon(vec![c, c + vec2(8.0, 0.0), c + vec2(0.0, 8.0)], ACCENT, Stroke::NONE));
             }
         }
         resp.context_menu(|ui| {
@@ -474,7 +578,16 @@ impl App {
         if mark && !self.prefs.favorites.remove(&item.favorite()) {
             self.prefs.favorites.insert(item.favorite());
         }
-        resp.on_hover_text(format!("{}\n{tip}", item.name));
+        let live = self.effects.live.as_ref().filter(|l| l.0 == i).map(|l| l.2.clone());
+        resp.on_hover_ui(|ui| {
+            ui.set_max_width(TILE.x * 2.0);
+            if let Some(t) = live {
+                let r = ui.allocate_exact_size(TILE * 2.0, Sense::hover()).0;
+                round_image(ui.painter(), &t, r, 8.0);
+            }
+            ui.strong(item.name);
+            ui.weak(tip);
+        });
     }
 
     // ---- on colour nodes ------------------------------------------------------------------------
@@ -496,7 +609,6 @@ impl App {
             ui.add(egui::TextEdit::singleline(&mut self.effects.node_search).hint_text("Search effects").desired_width(f32::INFINITY));
             ui.add_space(4.0);
             let needle = self.effects.node_search.trim().to_lowercase();
-            let (now, mut budget) = (ui.input(|i| i.time), 3);
             let cats = node_effects();
             egui::ScrollArea::vertical().id_salt("effects").auto_shrink(false).show(ui, |ui| {
                 let mut any = false;
@@ -506,9 +618,7 @@ impl App {
                         continue;
                     }
                     any = true;
-                    ui.label(RichText::new(*cat).small().color(Color32::from_gray(150)));
-                    ui.horizontal_wrapped(|ui| shown.into_iter().for_each(|i| self.effect_tile(ui, i, &library()[i], now, &mut budget)));
-                    ui.add_space(6.0);
+                    self.effect_group(ui, ("Effects", cat), cat, &shown, !needle.is_empty());
                 }
                 if !any {
                     ui.weak("No effect by that name");

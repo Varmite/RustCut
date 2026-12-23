@@ -44,6 +44,16 @@ pub struct Text {
     pub box_color: [f32; 4],
     /// Longer lines go on in the next one: how wide they may get, in picture widths. 0: as long as they are.
     pub wrap: f32,
+    /// A caption that does more than stand there, and its times: its start, that of each word, and its end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub look: Option<crate::caption::Look>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub times: Vec<i64>,
+}
+
+/// How captions look at first.
+pub fn captions() -> Text {
+    Text { text: String::new(), size: 0.05, center: [0.5, 0.88], outline: 0.0035, wrap: 0.9, ..Text::default() }
 }
 
 impl Default for Text {
@@ -68,18 +78,35 @@ impl Default for Text {
             padding: 0.02,
             box_color: [0.0; 4],
             wrap: 0.0,
+            look: None,
+            times: Vec::new(),
         }
     }
 }
 
 /// Coverage (0..1) of a block of text, with `pad` pixels of room around it for the outline.
-struct Mask {
-    w: usize,
-    h: usize,
-    pad: usize,
-    fill: Vec<f32>,
+pub struct Mask {
+    pub w: usize,
+    pub h: usize,
+    pub pad: usize,
+    pub fill: Vec<f32>,
     /// The letters grown by the outline's width; empty without one.
-    outline: Vec<f32>,
+    pub outline: Vec<f32>,
+    /// All of it blurred, for a soft shadow; empty without one.
+    pub soft: Vec<f32>,
+}
+
+impl Mask {
+    /// `v` (one of its layers) between the pixels.
+    pub fn at(&self, v: &[f32], x: f32, y: f32) -> f32 {
+        let (xi, yi) = (x.floor(), y.floor());
+        let g = |dx: f32, dy: f32| {
+            let (a, b) = (xi + dx, yi + dy);
+            if a < 0.0 || b < 0.0 || a >= self.w as f32 || b >= self.h as f32 { 0.0 } else { v[b as usize * self.w + a as usize] }
+        };
+        let (fx, fy) = (x - xi, y - yi);
+        (g(0.0, 0.0) * (1.0 - fx) + g(1.0, 0.0) * fx) * (1.0 - fy) + (g(0.0, 1.0) * (1.0 - fx) + g(1.0, 1.0) * fx) * fy
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -89,10 +116,11 @@ fn wide(s: &str) -> Vec<u16> {
 /// The largest text block drawn, in pixels a side.
 const MAX: i32 = 6000;
 
-fn draw(t: &Text, px: f32, outline: usize, room: usize) -> Option<Mask> {
-    // Twice the size, scaled down after: smoother than GDI's own smoothing.
-    let scale = 2.0;
-    let size = (px * scale).round().clamp(2.0, MAX as f32 / 2.0);
+// Twice the size, scaled down after: smoother than GDI's own smoothing.
+const SCALE: f32 = 2.0;
+
+/// Does `f` with the text's font, `size` high.
+fn with_font<R>(t: &Text, size: f32, f: impl FnOnce(HDC) -> Option<R>) -> Option<R> {
     unsafe {
         let dc = CreateCompatibleDC(None);
         if dc.is_invalid() {
@@ -105,11 +133,58 @@ fn draw(t: &Text, px: f32, outline: usize, room: usize) -> Option<Mask> {
         let font = CreateFontIndirectW(&lf);
         let old_font = SelectObject(dc, font.into());
         SetTextCharacterExtra(dc, (t.tracking * size) as i32);
-        let width = |l: &str| {
-            let mut s = SIZE::default();
-            let _ = GetTextExtentPoint32W(dc, &wide(l), &mut s);
-            s.cx
-        };
+        let r = f(dc);
+        SelectObject(dc, old_font);
+        let _ = DeleteObject(font.into());
+        let _ = DeleteDC(dc);
+        r
+    }
+}
+
+fn width(dc: HDC, l: &str) -> i32 {
+    let mut s = SIZE::default();
+    let _ = unsafe { GetTextExtentPoint32W(dc, &wide(l), &mut s) };
+    s.cx
+}
+
+/// A line of a caption: how wide it is, and its words with their number, place and width.
+pub struct Line {
+    pub width: f32,
+    pub words: Vec<(usize, String, f32, f32)>,
+}
+
+/// Where the words of `lines` go when no line may be wider than `room` pixels (0: any width).
+// shortcut: measured again for every frame (well under a millisecond); remember it if long texts show up in profiles.
+pub fn layout(t: &Text, px: f32, room: usize, lines: &[Vec<(usize, String)>]) -> Vec<Line> {
+    let size = (px * SCALE).round().clamp(2.0, MAX as f32 / 2.0);
+    let all = with_font(t, size, |dc| {
+        let mut out = Vec::new();
+        for words in lines {
+            let (mut line, mut shown) = (Line { width: 0.0, words: Vec::new() }, String::new());
+            for (n, w) in words {
+                let own = width(dc, w) as f32 / SCALE;
+                let mut x = if shown.is_empty() { 0.0 } else { width(dc, &format!("{shown} ")) as f32 / SCALE };
+                if room > 0 && !shown.is_empty() && x + own > room as f32 {
+                    out.push(std::mem::replace(&mut line, Line { width: 0.0, words: Vec::new() }));
+                    shown.clear();
+                    x = 0.0;
+                }
+                shown = if shown.is_empty() { w.clone() } else { format!("{shown} {w}") };
+                line.width = x + own;
+                line.words.push((*n, w.clone(), x, own));
+            }
+            out.push(line);
+        }
+        Some(out)
+    });
+    all.unwrap_or_default()
+}
+
+fn draw(t: &Text, px: f32, outline: usize, room: usize, soft: usize) -> Option<Mask> {
+    let scale = SCALE;
+    let size = (px * scale).round().clamp(2.0, MAX as f32 / 2.0);
+    let mut m = with_font(t, size, |dc| unsafe {
+        let width = |l: &str| width(dc, l);
         let mut lines: Vec<String> = Vec::new();
         for l in t.text.lines() {
             let mut line = l.to_string();
@@ -131,7 +206,7 @@ fn draw(t: &Text, px: f32, outline: usize, room: usize) -> Option<Mask> {
         let widths: Vec<i32> = lines.iter().map(|l| width(l)).collect();
         let step = (size * t.leading.clamp(0.2, 5.0)) as i32;
         // Italics and tall letters reach outside their box a little.
-        let pad = (outline as i32 + 2) * scale as i32 + (size * 0.25) as i32;
+        let pad = (outline as i32 + 2 + 3 * soft as i32) * scale as i32 + (size * 0.25) as i32;
         let pad = pad + pad % 2;
         let w = (widths.iter().copied().max().unwrap_or(0).max(1) + 2 * pad).clamp(2, MAX) & !1;
         let h = ((step * (lines.len() as i32 - 1)).max(0) + (size * 1.35) as i32 + 2 * pad).clamp(2, MAX) & !1;
@@ -160,20 +235,22 @@ fn draw(t: &Text, px: f32, outline: usize, room: usize) -> Option<Mask> {
                 let (x, y) = (i % (w / 2) * 2, i / (w / 2) * 2);
                 [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|(dx, dy)| data[((y + dy) * w + x + dx) * 4] as f32).sum::<f32>() / 1020.0
             });
-            let mask = Mask { w: w / 2, h: h / 2, pad: pad as usize / 2, fill: fill.collect(), outline: Vec::new() };
+            let mask = Mask { w: w / 2, h: h / 2, pad: pad as usize / 2, fill: fill.collect(), outline: Vec::new(), soft: Vec::new() };
             SelectObject(dc, old);
             let _ = DeleteObject(bmp.into());
             mask
         });
-        SelectObject(dc, old_font);
-        let _ = DeleteObject(font.into());
-        let _ = DeleteDC(dc);
-        let mut m = mask?;
-        if outline > 0 {
-            m.outline = grow(&m.fill, m.w, m.h, outline);
-        }
-        Some(m)
+        mask
+    })?;
+    if outline > 0 {
+        m.outline = grow(&m.fill, m.w, m.h, outline);
     }
+    if soft > 0 {
+        let solid = if outline > 0 { &m.outline } else { &m.fill };
+        let all = Img { w: m.w, h: m.h, px: solid.iter().map(|v| [*v; 4]).collect() };
+        m.soft = blur(&all, soft, soft).px.into_iter().map(|p| p[0]).collect();
+    }
+    Some(m)
 }
 
 /// Coverage grown by a disc of radius `r`.
@@ -198,19 +275,28 @@ fn grow(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
 type Memo = Vec<((String, String), Arc<Mask>)>;
 
 /// The text's mask, remembered: most frames of a title show the same letters.
-fn mask(t: &Text, px: f32, outline: usize, room: usize) -> Option<Arc<Mask>> {
+pub fn mask(t: &Text, px: f32, outline: usize, room: usize, soft: usize) -> Option<Arc<Mask>> {
     static MEMO: LazyLock<Mutex<Memo>> = LazyLock::new(Default::default);
-    let key = (t.text.clone(), format!("{} {} {} {:?} {} {} {} {px} {outline} {room}", t.font, t.bold, t.italic, t.align, t.tracking, t.leading, t.write_on));
+    let key = (t.text.clone(), format!("{} {} {} {:?} {} {} {} {px} {outline} {room} {soft}", t.font, t.bold, t.italic, t.align, t.tracking, t.leading, t.write_on));
     if let Some((_, m)) = MEMO.lock().unwrap().iter().find(|(k, _)| *k == key) {
         return Some(m.clone());
     }
-    let m = Arc::new(draw(t, px, outline, room)?);
+    let m = Arc::new(draw(t, px, outline, room, soft)?);
     let mut memo = MEMO.lock().unwrap();
-    if memo.len() >= 48 {
+    // Captions are remembered by the word.
+    if memo.len() >= 256 {
         memo.remove(0);
     }
     memo.push((key, m.clone()));
     Some(m)
+}
+
+/// The text at one moment (in its clip's source time): only captions change with it.
+pub fn render_at(text: &Text, t: i64, w: usize, h: usize) -> Img {
+    match &text.look {
+        Some(l) => crate::caption::render(text, l, t, w, h),
+        None => render(text, w, h),
+    }
 }
 
 /// The text on a transparent picture of `w`×`h`.
@@ -221,21 +307,12 @@ pub fn render(t: &Text, w: usize, h: usize) -> Img {
     }
     let hf = h as f32;
     let outline = (t.outline.clamp(0.0, 0.1) * hf).round() as usize;
-    let Some(m) = mask(t, (t.size.min(3.0) * hf).round(), outline, (t.wrap.max(0.0) * w as f32) as usize) else { return out };
+    let Some(m) = mask(t, (t.size.min(3.0) * hf).round(), outline, (t.wrap.max(0.0) * w as f32) as usize, 0) else { return out };
     // The block's top left corner on the picture.
     let inner = (m.w - 2 * m.pad) as f32;
     let x0 = t.center[0] * w as f32 - m.pad as f32 - inner * [0.0, 0.5, 1.0][t.align as usize];
     let y0 = t.center[1] * hf - m.h as f32 / 2.0;
-    let at = |v: &[f32], x: f32, y: f32| {
-        let (x, y) = (x - x0, y - y0);
-        let (xi, yi) = (x.floor(), y.floor());
-        let g = |dx: f32, dy: f32| {
-            let (a, b) = (xi + dx, yi + dy);
-            if a < 0.0 || b < 0.0 || a >= m.w as f32 || b >= m.h as f32 { 0.0 } else { v[b as usize * m.w + a as usize] }
-        };
-        let (fx, fy) = (x - xi, y - yi);
-        (g(0.0, 0.0) * (1.0 - fx) + g(1.0, 0.0) * fx) * (1.0 - fy) + (g(0.0, 1.0) * (1.0 - fx) + g(1.0, 1.0) * fx) * fy
-    };
+    let at = |v: &[f32], x: f32, y: f32| m.at(v, x - x0, y - y0);
     let pre = |c: [f32; 4], k: f32| [c[0] * c[3] * k, c[1] * c[3] * k, c[2] * c[3] * k, c[3] * k];
     let over = |a: [f32; 4], b: [f32; 4]| std::array::from_fn(|i| a[i] + b[i] * (1.0 - a[3]));
     let solid = if m.outline.is_empty() { &m.fill } else { &m.outline };
@@ -278,7 +355,7 @@ pub fn render(t: &Text, w: usize, h: usize) -> Img {
 pub fn area(t: &Text, aspect: f32) -> Option<[f32; 4]> {
     let h = 540.0; // any size will do; always the same one keeps the memo small
     let all = Text { write_on: 1.0, ..t.clone() };
-    let m = mask(&all, (t.size.clamp(0.01, 3.0) * h).round(), 0, (t.wrap.max(0.0) * aspect * h) as usize).filter(|_| !t.text.trim().is_empty())?;
+    let m = mask(&all, (t.size.clamp(0.01, 3.0) * h).round(), 0, (t.wrap.max(0.0) * aspect * h) as usize, 0).filter(|_| !t.text.trim().is_empty())?;
     let (w, half) = ((m.w - 2 * m.pad) as f32 / h, (m.h - 2 * m.pad) as f32 / h / 2.0);
     let x = t.center[0] - w * [0.0, 0.5, 1.0][t.align as usize] / aspect;
     Some([x, t.center[1] - half, x + w / aspect, t.center[1] + half])

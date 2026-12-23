@@ -603,10 +603,12 @@ fn starred_effects_are_in_favorites() {
     r.app.effects.on = true;
     r.app.effects.show("twirl");
     (0..3).for_each(|_| r.step(vec![]));
-    // The star is in the picture's corner, over the name.
+    // The star is at the tile's right end, once the pointer is on it.
     let name = r.find("Twirl");
+    r.step(vec![egui::Event::PointerMoved(name)]);
+    r.step(vec![]);
     let (undo, prefs) = (r.app.undo.len(), r.app.prefs.favorites.len());
-    let star = name + vec2(12.0 - crate::app::effects::TILE.x / 2.0, 12.0 - 9.0 - crate::app::effects::TILE.y);
+    let star = r.app.effects.star;
     click(&mut r, star);
     click(&mut r, star);
     click(&mut r, star);

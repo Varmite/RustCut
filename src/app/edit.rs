@@ -2079,12 +2079,7 @@ impl App {
                 }
             });
         }
-        let heard: Vec<ClipRef> = {
-            let mut v: Vec<ClipRef> = self.selection.iter().flat_map(|&r| self.timeline.with_links(r)).filter(|r| r.kind == Kind::Audio).collect();
-            v.sort_by_key(|r| (r.track, r.start));
-            v.dedup();
-            v
-        };
+        let heard = self.heard();
         if let Some(first) = heard.first() {
             let mut on = self.timeline.get(*first).is_some_and(|c| c.clean.is_some());
             if ui.checkbox(&mut on, "Remove Background Noise").on_hover_text("The strength is in the inspector's Audio tab").clicked() {
@@ -2104,6 +2099,10 @@ impl App {
         }
         if !heard.is_empty() && ui.button("Remove Silence…").on_hover_text("Cut out the pauses, picture included").clicked() {
             self.dialog = Some(super::Dialog::Silence(heard.clone()));
+            ui.close();
+        }
+        if (!heard.is_empty() || self.listening.is_some()) && ui.button(format!("{}…", self.transcribe_label()).replace("ing…", "ing")).on_hover_text("Captions made from what's said, in English").clicked() {
+            self.open_transcribe();
             ui.close();
         }
         let scenes: Vec<ClipRef> = self.selection.iter().flat_map(|&r| self.timeline.with_links(r)).filter(|&r| r.kind == Kind::Video && self.timeline.get(r).is_some_and(|c| self.has_scenes(c))).collect();

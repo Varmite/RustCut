@@ -63,14 +63,18 @@ pub struct Prefs {
     /// Which panels are open (`open`: the ones of `App::open_panels`).
     pub panels: super::Panels,
     pub open: std::collections::BTreeMap<String, bool>,
-    /// The welcome was shown.
+    /// The welcome was shown, and how many of the things that need a download since then were.
     pub welcomed: bool,
+    pub offered: u32,
     /// Get FFmpeg at the start while it's missing (off once that was cancelled).
     pub fetch_ffmpeg: bool,
     /// Ask GitHub for a new version at the start.
     pub check_updates: bool,
     /// The last choices in Remove Silence.
     pub silence: super::cutting::Silence,
+    /// The last choices in the Transcribe window, and the caption styles someone saved.
+    pub captions: super::transcribe::Choices,
+    pub caption_styles: std::collections::BTreeMap<String, crate::text::Text>,
     /// Smart Mask works with its Best model.
     pub smart_best: bool,
     /// AI apps can reach this window (off until someone turns it on).
@@ -97,7 +101,7 @@ pub const TRACK_RANGE: std::ops::RangeInclusive<f32> = 28.0..=260.0;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { cache: cache::Settings::default(), layout: None, ui_scale: 1.0, animations: true, live_save: true, backups: true, autosave_min: 5, snapping: true, linked: true, follow_selection: false, track_h: None, clip_pictures: true, waveforms: true, safe_areas: false, ripple_speed: true, render_dir: None, still_secs: 5.0, trans_secs: 1.0, std_video: "Cross Dissolve".into(), std_audio: "Equal Power Fade".into(), favorites: Default::default(), render: Default::default(), render_presets: Default::default(), normalize: Default::default(), panels: Default::default(), open: Default::default(), welcomed: false, fetch_ffmpeg: true, check_updates: true, silence: Default::default(), smart_best: false, ai: false }
+        Self { cache: cache::Settings::default(), layout: None, ui_scale: 1.0, animations: true, live_save: true, backups: true, autosave_min: 5, snapping: true, linked: true, follow_selection: false, track_h: None, clip_pictures: true, waveforms: true, safe_areas: false, ripple_speed: true, render_dir: None, still_secs: 5.0, trans_secs: 1.0, std_video: "Cross Dissolve".into(), std_audio: "Equal Power Fade".into(), favorites: Default::default(), render: Default::default(), render_presets: Default::default(), normalize: Default::default(), panels: Default::default(), open: Default::default(), welcomed: false, offered: 0, fetch_ffmpeg: true, check_updates: true, silence: Default::default(), captions: Default::default(), caption_styles: Default::default(), smart_best: false, ai: false }
     }
 }
 
