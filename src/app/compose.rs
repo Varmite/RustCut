@@ -15,7 +15,7 @@ use crate::carry::Shot;
 use crate::flow::Fill;
 use crate::monitor::Fps;
 use crate::player::{Layer, Reels, Seg, Stack};
-use crate::comp::{Adapt, Blend, Combine, Comp, FRAME, FxPart, Img, Node, Op, PlanarOp, PointOp, SHAPE};
+use crate::comp::{Adapt, Blend, Combine, Comp, FRAME, FxPart, Img, Mix, Node, Op, PlanarOp, PointOp, SHAPE};
 use crate::decode::{Decoder, VIDEO, VideoOut};
 use crate::mf;
 use crate::fx::Fx;
@@ -96,7 +96,7 @@ fn tint(op: &Op) -> Color32 {
             _ => Color32::from_rgb(112, 92, 48),
         },
         Op::Dissolve { .. } => Color32::from_rgb(56, 90, 138),
-        Op::Stretch { .. } => Color32::from_rgb(128, 78, 44),
+        Op::Stretch { .. } | Op::Trails { .. } => Color32::from_rgb(128, 78, 44),
         Op::Invert => Color32::from_rgb(124, 68, 68),
         Op::ChromaKey { .. } | Op::LumaKey { .. } | Op::Smart(_) => Color32::from_rgb(70, 110, 60),
         Op::ColorCorrect { .. } | Op::ColorSpace(_) => Color32::from_rgb(124, 68, 68),
@@ -1041,6 +1041,15 @@ impl App {
                 ui.weak("Source Frame is the frame of the clip shown at the playhead. Fewer frames between two keys is slower, the same frame twice holds, going down plays backwards.")
                     .on_hover_text("0 is the clip's first frame. A new node has keys at the clip's first and last frame, so nothing changes until you set others. Picture only: the clip keeps its length and sound. Everything wired in before this node is shown at that frame too, keyframes included.");
             }
+            Op::Trails { mix, .. } => {
+                combo(ui, "Mix", mix, &[(Mix::Average, "Average"), (Mix::Lighten, "Lighten"), (Mix::Behind, "Behind")]);
+                ui.weak(match mix {
+                    Mix::Average => "Smears what moves over the frames before.",
+                    Mix::Lighten => "Bright things leave light trails.",
+                    Mix::Behind => "Older frames behind a cut-out or a title.",
+                });
+                ui.weak("Echoes is how many older frames show, Spacing how many frames lie between two of them.").on_hover_text("Put it after a Time Stretcher, not before. Older frames start at the file's beginning, also before the clip's own start.");
+            }
             Op::Smart(m) => smart_go = self.smart_ui(ui, m, r),
             Op::Rectangle(s) => {
                 ui.horizontal(|ui| {
@@ -1054,7 +1063,9 @@ impl App {
             Op::Polygon(s) => {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut s.invert, "Invert");
-                    ui.checkbox(&mut s.smooth, "Curves").on_hover_text("Round lines through the points");
+                    let mut sides = (s.smooth, s.spline);
+                    combo(ui, "Sides", &mut sides, &[((false, false), "Straight"), ((true, false), "Curves"), ((true, true), "Soft curves")]);
+                    (s.smooth, s.spline) = sides;
                     if ui.button("Draw Again").clicked() {
                         (s.points, s.open) = (Vec::new(), true);
                         s.keys.clear();
@@ -1595,6 +1606,9 @@ impl App {
             }
         } else {
             painter.add(egui::Shape::closed_line(outline.clone(), line));
+            if shown.smooth && shown.spline {
+                painter.add(egui::Shape::closed_line(spots.clone(), Stroke::new(1.0, line.color.gamma_multiply(0.35))));
+            }
         }
         for (i, p) in spots.iter().enumerate() {
             let hot = hover.and_then(near) == Some(i) || self.overlay_drag == Some(Handle::Corner(i));
@@ -1750,7 +1764,8 @@ impl App {
             return;
         }
         let path = self.media[c.media].path.clone();
-        let comp = self.comp_of(r);
+        let fps = Fps::of(&self.media[c.media].info);
+        let comp = self.comp_of(r).paced((if c.rate.speed < 0.0 { -fps.0 } else { fps.0 }, fps.1));
         let op = match target {
             Target::Node(id) => comp.node(id).map(|n| n.op.clone()),
             Target::Grade(i) => self.grade_of(r).nodes().nth(i).and_then(|n| n.smart.clone()).map(Op::Smart),

@@ -176,8 +176,22 @@ impl Qualifier {
             return None;
         }
         let (lo, hi) = (self.clean[0], 1.0 - self.clean[1]);
-        let r = self.blur * h as f32 / 1080.0;
-        // A wide blur looks the same made on a smaller matte, and costs far less.
+        let soft = Soft::of(rgba, w, h, self.blur * h as f32 / 1080.0, |c| ((self.matte(c) - lo) / (hi - lo).max(0.001)).clamp(0.0, 1.0));
+        let shift = self.ratio.clamp(-1.0, 1.0);
+        Some(move |x: usize, y: usize| (soft.at(x, y) * (1.0 + shift.abs()) + shift.min(0.0)).clamp(0.0, 1.0))
+    }
+}
+
+/// One value for each pixel of a picture, blurred.
+struct Soft {
+    small: Img,
+    n: usize,
+}
+
+impl Soft {
+    /// `r`: how far it's blurred, in pixels.
+    fn of(rgba: &[u8], w: usize, h: usize, r: f32, value: impl Fn([f32; 3]) -> f32 + Sync) -> Self {
+        // A wide blur looks the same made on a smaller picture, and costs far less.
         let n = (r / 6.0).ceil().clamp(1.0, 16.0) as usize;
         let mut small = Img::new(w.div_ceil(n), h.div_ceil(n));
         let sw = small.w;
@@ -186,8 +200,7 @@ impl Qualifier {
                 let (mut sum, mut count) = (0.0, 0.0f32);
                 for y in y * n..(y * n + n).min(h) {
                     for p in rgba[(y * w + x * n) * 4..(y * w + (x * n + n).min(w)) * 4].chunks_exact(4) {
-                        let k = self.matte([p[0], p[1], p[2]].map(|v| v as f32 / 255.0));
-                        sum += ((k - lo) / (hi - lo).max(0.001)).clamp(0.0, 1.0);
+                        sum += value([p[0], p[1], p[2]].map(|v| v as f32 / 255.0));
                         count += 1.0;
                     }
                 }
@@ -195,13 +208,12 @@ impl Qualifier {
             }
         });
         let r = (r / n as f32).round() as usize;
-        let small = if r > 0 { crate::comp::blur(&small, r, r) } else { small };
-        let shift = self.ratio.clamp(-1.0, 1.0);
-        Some(move |x: usize, y: usize| {
-            let at = |v: usize, max: usize| ((v as f32 + 0.5) / n as f32 - 0.5).clamp(0.0, (max - 1) as f32);
-            let k = small.sample(at(x, small.w), at(y, small.h))[0];
-            (k * (1.0 + shift.abs()) + shift.min(0.0)).clamp(0.0, 1.0)
-        })
+        Self { small: if r > 0 { crate::comp::blur(&small, r, r) } else { small }, n }
+    }
+
+    fn at(&self, x: usize, y: usize) -> f32 {
+        let at = |v: usize, max: usize| ((v as f32 + 0.5) / self.n as f32 - 0.5).clamp(0.0, (max - 1) as f32);
+        self.small.sample(at(x, self.small.w), at(y, self.small.h))[0]
     }
 }
 
@@ -266,6 +278,12 @@ pub struct Grade {
     pub offset: [f32; 4],
     /// Lift, gamma and gain of the brightness alone: the colours keep their distance from grey.
     pub luma: [f32; 3],
+    /// Wheels that each work on one part of the brightness: the dark, the middle and the bright one (as `lift`).
+    pub log_shadow: [f32; 4],
+    pub log_mid: [f32; 4],
+    pub log_high: [f32; 4],
+    /// Where the dark part meets the middle one, and that the bright one.
+    pub log_range: [f32; 2],
     pub contrast: f32,
     /// More contrast bends towards black and white instead of clipping. None, in files from before this: a
     /// straight line there (`settle`).
@@ -294,6 +312,8 @@ pub struct Grade {
     pub shadows: f32,
     pub highlights: f32,
     pub boost: f32,
+    /// -1..1: soften or bring out the detail in the middle tones.
+    pub detail: f32,
     /// Colour nodes: this grade is node 1; `more` holds nodes 2.. applied after it in order (their own
     /// `more` stays empty). A node that is `off` is skipped. `label` is shown in the node strip.
     #[serde(default)]
@@ -338,6 +358,9 @@ pub struct Grade {
     pub highlight_matte: bool,
 }
 
+/// `Grade::log_range` at rest.
+pub const LOG_RANGE: [f32; 2] = [0.333, 0.55];
+
 impl Default for Grade {
     fn default() -> Self {
         Self {
@@ -346,6 +369,10 @@ impl Default for Grade {
             gain: [0.0; 4],
             offset: [0.0; 4],
             luma: [0.0; 3],
+            log_shadow: [0.0; 4],
+            log_mid: [0.0; 4],
+            log_high: [0.0; 4],
+            log_range: LOG_RANGE,
             contrast: 1.0,
             s_curve: Some(true),
             pivot: 0.435,
@@ -361,6 +388,7 @@ impl Default for Grade {
             shadows: 0.0,
             highlights: 0.0,
             boost: 0.0,
+            detail: 0.0,
             off: false,
             label: String::new(),
             more: Vec::new(),
@@ -737,7 +765,7 @@ impl Grade {
     /// This node with its wheels, contrast, temperature, tint, shadows and highlights at rest.
     pub fn level(&self) -> Grade {
         let d = Grade::default();
-        Grade { lift: d.lift, gamma: d.gamma, gain: d.gain, offset: d.offset, luma: d.luma, contrast: d.contrast, s_curve: d.s_curve, pivot: d.pivot, temperature: 0.0, tint: 0.0, shadows: 0.0, highlights: 0.0, ..self.clone() }
+        Grade { lift: d.lift, gamma: d.gamma, gain: d.gain, offset: d.offset, luma: d.luma, log_shadow: d.log_shadow, log_mid: d.log_mid, log_high: d.log_high, log_range: d.log_range, contrast: d.contrast, s_curve: d.s_curve, pivot: d.pivot, temperature: 0.0, tint: 0.0, shadows: 0.0, highlights: 0.0, ..self.clone() }
     }
 
     /// Balance the picture whose colours, as this node receives them, are `px`: grey is grey, the darkest and the
@@ -835,6 +863,7 @@ impl Grade {
         let (lift, gain) = (self.lift[3] + self.lift[c], 1.0 + self.gain[3] + self.gain[c]);
         v = lift + v * (gain - lift);
         v = v.max(0.0).powf(2f32.powf(-(self.gamma[3] + self.gamma[c])));
+        v = self.log_wheels(c, v);
         let k = self.contrast;
         if k > 1.0 && self.s_curve == Some(true) {
             // The same slope at the pivot as the straight line, flattening out towards 0 and 1.
@@ -847,6 +876,24 @@ impl Grade {
         // Black and white stay put; the pull is strongest a third in from its own end.
         let x = v.clamp(0.0, 1.0);
         v + 0.9 * x * (1.0 - x) * (self.shadows * (1.0 - x) + self.highlights * x)
+    }
+
+    /// The log wheels: a curve whose dark, middle and bright part are moved. Its points never fall, so tones keep their order.
+    fn log_wheels(&self, c: usize, v: f32) -> f32 {
+        if [self.log_shadow, self.log_mid, self.log_high] == [[0.0; 4]; 3] {
+            return v;
+        }
+        let [s, m, h] = [self.log_shadow, self.log_mid, self.log_high].map(|w| w[3] + w[c]);
+        let low = self.log_range[0].clamp(0.02, 0.9);
+        let high = self.log_range[1].clamp(low + 0.04, 0.96);
+        // Where two parts meet both wheels count half, so all three together are an offset.
+        let mid = (low + high) / 2.0;
+        let mut pts = [[0.0, s], [low, low + (s + m) / 2.0], [mid, mid + m], [high, high + (m + h) / 2.0], [1.0, 1.0 + h]];
+        for i in 1..5 {
+            pts[i][1] = pts[i][1].max(pts[i - 1][1]);
+        }
+        let x = v.clamp(0.0, 1.0);
+        v - x + curve(&pts, x) // past black and white it goes straight on
     }
 
     /// Temperature and tint that make `rgb` grey.
@@ -876,6 +923,7 @@ impl Grade {
             *wheel = [need[0][i] - master, need[1][i] - master, need[2][i] - master, master];
         }
         (self.luma[0], self.luma[2]) = (0.0, 0.0);
+        (self.log_shadow, self.log_high) = ([0.0; 4], [0.0; 4]);
     }
 
     /// How much `luma` changes a brightness of `x`.
@@ -962,8 +1010,11 @@ impl Grade {
             let c = c.prepare();
             per_pixel(rgba, |rgb| c.apply(rgb));
         }
-        if (Grade { cst: None, qualifier: None, window: None, smart: None, lut: None, key_gain: 1.0, key_invert: false, alpha: false, fx: Vec::new(), ..self.settings() }) != Grade::default() {
+        if (Grade { cst: None, qualifier: None, window: None, smart: None, lut: None, key_gain: 1.0, key_invert: false, alpha: false, detail: 0.0, fx: Vec::new(), ..self.settings() }) != Grade::default() {
             self.apply_own(rgba);
+        }
+        if self.detail != 0.0 {
+            self.midtone_detail(rgba, w);
         }
         if let Some(l) = self.lut.as_deref().and_then(crate::lut::get) {
             per_pixel(rgba, |rgb| l.apply(rgb));
@@ -977,6 +1028,25 @@ impl Grade {
             let out = c.render(img, t, None).to_rgba();
             crate::comp::par_chunks(rgba, w * 4, |y, row| row.chunks_exact_mut(4).zip(out[y * w * 4..].chunks_exact(4)).for_each(|(p, o)| p[..3].copy_from_slice(&o[..3])));
         }
+    }
+
+    /// Bring out or soften the detail of the middle tones. The colours keep their distance from grey.
+    fn midtone_detail(&self, rgba: &mut [u8], w: usize) {
+        let h = rgba.len() / 4 / w.max(1);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let soft = Soft::of(rgba, w, h, 24.0 * h as f32 / 1080.0, luma);
+        let k = self.detail.clamp(-1.0, 1.0) * if self.detail > 0.0 { 2.0 } else { 1.0 };
+        crate::comp::par_chunks(rgba, w * 4, |y, row| {
+            for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                let l = luma([p[0], p[1], p[2]].map(|v| v as f32 / 255.0));
+                let d = l - soft.at(x, y);
+                // Nothing at black and white, and less across hard edges, which would get a halo.
+                let add = k * d / (1.0 + (d / 0.15).powi(2)) * 4.0 * l * (1.0 - l) * 255.0;
+                (0..3).for_each(|c| p[c] = (p[c] as f32 + add).round().clamp(0.0, 255.0) as u8);
+            }
+        });
     }
 
     /// Keep the node's result only where its qualifier, window and smart mask say so (highlighting: grey elsewhere).
@@ -1131,6 +1201,65 @@ mod tests {
         let mut px = [rgb[0], rgb[1], rgb[2], 255];
         g.apply_rgba(&mut px, 1, 0);
         [px[0], px[1], px[2]]
+    }
+
+    #[test]
+    fn log_wheels_work_on_their_own_part() {
+        let ramp = |g: &Grade| {
+            let mut px: Vec<u8> = (0..=255u8).flat_map(|v| [v, v, v, 255]).collect();
+            g.apply_rgba(&mut px, 256, 0);
+            px.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect::<Vec<_>>()
+        };
+        let all = [-0.5f32, 0.0, 0.5];
+        for (a, b, c) in (0..27).map(|i| (all[i / 9], all[i / 3 % 3], all[i % 3])) {
+            let r = ramp(&Grade { log_shadow: [0.0, 0.0, 0.0, a], log_mid: [0.0, 0.0, 0.0, b], log_high: [0.0, 0.0, 0.0, c], ..Default::default() });
+            assert!(r.windows(2).all(|w| w[0][0] <= w[1][0]), "{a} {b} {c}");
+        }
+        let up = [0.0, 0.0, 0.0, 0.1];
+        let dark = ramp(&Grade { log_shadow: up, ..Default::default() });
+        assert!((25..=26).contains(&dark[0][0]) && dark[255][0] == 255 && dark[200][0] == 200, "{:?}", dark[0]);
+        let bright = ramp(&Grade { log_high: [0.0, 0.0, 0.0, -0.1], ..Default::default() });
+        assert!(bright[0][0] == 0 && bright[40][0] == 40 && (229..=230).contains(&bright[255][0]), "{:?}", bright[255]);
+        let (three, offset) = (ramp(&Grade { log_shadow: up, log_mid: up, log_high: up, ..Default::default() }), ramp(&Grade { offset: up, ..Default::default() }));
+        assert!(three.iter().zip(&offset).all(|(a, b)| a[0].abs_diff(b[0]) <= 1));
+        let c = balance(0.3, 0.6);
+        let tinted = ramp(&Grade { log_mid: [c[0], c[1], c[2], 0.0], ..Default::default() });
+        assert!(tinted[112][0].abs_diff(tinted[112][2]) > 20 && tinted[0] == [0; 3] && tinted[255] == [255; 3]);
+        ramp(&Grade { log_mid: up, log_range: [0.9, 0.1], ..Default::default() });
+        let mut g = Grade { log_shadow: up, log_high: up, ..Default::default() };
+        g.end_at([0.2; 3], false);
+        assert_eq!(ramp(&g)[51], [0; 3], "the black point is black");
+        assert_eq!(Grade { log_mid: up, ..Default::default() }.level(), Grade::default());
+    }
+
+    /// Where a flat picture ends there's nothing to bring out.
+    #[test]
+    fn detail_draws_no_outline_round_a_small_picture() {
+        let mut img = Img::new(400, 270);
+        for y in 60..200 {
+            (100..300).for_each(|x| img.px[y * 400 + x] = [0.5, 0.5, 0.5, 1.0]);
+        }
+        for detail in [1.0, -1.0] {
+            let out = img.clone().graded(&Grade { detail, ..Grade::default() }, 0);
+            assert!(out.px.iter().zip(&img.px).all(|(a, b)| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.02)));
+        }
+    }
+
+    #[test]
+    fn detail_changes_only_the_middle_tones() {
+        let (w, h) = (128, 72);
+        // Fine stripes between two greys, with a colour cast.
+        let made = |a: u8, b: u8, detail: f32| {
+            let mut px: Vec<u8> = (0..w * h).flat_map(|i| { let v = if i % w / 2 % 2 == 0 { a } else { b }; [v, v, v.saturating_add(10), 255] }).collect();
+            let was = px.clone();
+            Grade { detail, ..Default::default() }.apply_rgba(&mut px, w, 0);
+            let row = &px[h / 2 * w * 4..][..w * 4];
+            let spread = row.chunks_exact(4).map(|p| p[0]).max().unwrap() - row.chunks_exact(4).map(|p| p[0]).min().unwrap();
+            assert!(px.chunks_exact(4).all(|p| (p[2] as i32 - p[0] as i32 - 10).abs() <= 1), "the colours stay");
+            (spread, was.iter().zip(&px).map(|(a, b)| a.abs_diff(*b)).max().unwrap())
+        };
+        assert!(made(110, 140, 1.0).0 > 45 && made(110, 140, -1.0).0 < 15, "{:?} {:?}", made(110, 140, 1.0), made(110, 140, -1.0));
+        assert!(made(0, 4, 1.0).1 <= 1 && made(120, 120, 1.0).1 == 0);
     }
 
     #[test]

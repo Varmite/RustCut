@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use eframe::egui::{self, RichText};
 use serde::{Deserialize, Serialize};
 
-use super::{App, Msg, WAVE_RATE};
+use super::effects::CutRef;
+use super::{App, Msg, Tool, WAVE_RATE};
 use crate::decode::{Decoder, VIDEO, VideoOut, is_generator};
 use crate::monitor::Fps;
 use crate::timeline::{Clip, ClipRef, Kind, SEC, Timeline};
@@ -164,6 +165,14 @@ impl Fps {
     }
 }
 
+/// Which side of an edit is trimmed: both (the cut rolls), the clip before it, or the one after it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Side {
+    Both,
+    Left,
+    Right,
+}
+
 impl App {
     /// Cut these clips where their picture changes to another scene (or stop looking for that).
     pub(super) fn split_at_scenes(&mut self, refs: &[ClipRef], ctx: &egui::Context) {
@@ -299,29 +308,92 @@ impl App {
         };
     }
 
-    /// Extend Edit: the edit nearest the playhead (of the selected clips, if any) moves to it.
-    pub(super) fn extend_edit(&mut self) {
-        let fps = self.fps();
-        let t = fps.snap(self.timeline_mon.playhead);
-        let away = |&(r, end): &(ClipRef, bool)| self.timeline.get(r).map_or(i64::MAX, |c| (if end { c.end() } else { c.start } - t).abs());
-        let Some((r, end)) = [Kind::Video, Kind::Audio].into_iter().filter_map(|k| self.nearest_edge(k, t)).min_by_key(away) else {
-            return self.status = "Put a clip on the timeline first".into();
+    /// The edit nearest `t`, of the selected clips if any.
+    fn nearest_edit(&self, t: i64) -> Option<CutRef> {
+        let away = |&(r, end): &CutRef| self.timeline.get(r).map_or(i64::MAX, |c| (if end { c.end() } else { c.start } - t).abs());
+        // The Sound page shows no picture tracks.
+        [Kind::Video, Kind::Audio].into_iter().filter(|&k| k == Kind::Audio || self.page != super::Page::Sound).filter_map(|k| self.nearest_edge(k, t)).min_by_key(away)
+    }
+
+    /// The picked edit, while it's still there on an unlocked track and nothing else is selected.
+    pub fn edit_point(&self) -> Option<(CutRef, Side)> {
+        let seen = |r: ClipRef| self.page != super::Page::Sound || self.timeline.with_links(r).iter().any(|x| x.kind == Kind::Audio);
+        self.edit_point.filter(|&((r, end), _)| self.selection.is_empty() && self.cut_sel.is_none() && self.timeline.get(r).is_some() && !self.timeline.tracks(r.kind)[r.track].locked && self.edge(r, end) == (r, end) && seen(r))
+    }
+
+    /// Pick the edit nearest the playhead or, with `turn`, the next side of the one picked.
+    pub(super) fn pick_edit(&mut self, turn: bool) {
+        let next = match self.edit_point().filter(|_| turn) {
+            Some((cut, Side::Both)) => Some((cut, Side::Left)),
+            Some((cut, Side::Left)) => Some((cut, Side::Right)),
+            Some((cut, Side::Right)) => Some((cut, Side::Both)),
+            None => self.nearest_edit(self.fps().snap(self.timeline_mon.playhead)).map(|c| (c, Side::Both)),
         };
-        let before = self.timeline.clone();
+        let Some((cut, side)) = next else { return self.status = "Put a clip on the timeline first".into() };
+        self.selection.clear();
+        self.timeline.solo.0 = false;
+        self.let_go();
+        (self.pool_focus, self.source_focus) = (None, false);
+        self.edit_point = Some((cut, side));
+        self.status = match side {
+            _ if self.before_cut(cut).is_none() => "Clip end picked",
+            Side::Both => "Edit picked: both sides",
+            Side::Left => "Edit picked: the clip before it",
+            Side::Right => "Edit picked: the clip after it",
+        }
+        .into();
+    }
+
+    /// The clip that ends at a cut.
+    pub(super) fn before_cut(&self, (r, end): CutRef) -> Option<ClipRef> {
+        self.timeline.tracks(r.kind)[r.track].clips.iter().find(|c| !end && c.end() == r.start).map(|c| ClipRef { start: c.start, ..r })
+    }
+
+    /// Move an edit to `to`. One side alone ripples with the trim tool, as dragging it does.
+    fn trim_edit(&mut self, (cut, side): (CutRef, Side), to: i64, ripple: bool) {
+        let (before, frame, picked) = (self.timeline.clone(), self.fps().time_of(1), self.edit_point().is_some());
         let lens: Vec<i64> = self.media.iter().map(|m| m.info.duration).collect();
-        if !self.timeline.roll(r, !end, t, |m| lens[m], fps.time_of(1)) {
-            let len = self.timeline.get(r).map_or(0, |c| lens[c.media]);
-            self.timeline.trim(r, !end, t, len, fps.time_of(1));
+        let prev = self.before_cut(cut);
+        let (who, left) = prev.filter(|_| side == Side::Left).map_or((cut.0, !cut.1), |p| (p, false));
+        if side == Side::Both && prev.is_some() {
+            self.timeline.roll(who, true, to, |m| lens[m], frame);
+        } else if ripple {
+            self.timeline.ripple_trim(&[who], left, to, |m| lens[m], frame);
+        } else {
+            let len = self.timeline.get(who).map_or(0, |c| lens[c.media]);
+            self.timeline.trim(who, left, to, len, frame);
         }
         self.reselect(&before);
+        if picked && let Some(now) = super::edit::moved_to(&before, &self.timeline, who) {
+            self.edit_point = Some((self.edge(now, !left), side)); // where it is now, whether or not there's a gap beside it
+        }
         if self.timeline == before {
-            self.status = "Nothing to extend: the media ends there, or another clip is in the way".into();
+            self.status = "Nothing to trim: the media ends there, or another clip is in the way".into();
         }
         self.commit(before);
     }
 
+    /// Extend Edit: the picked edit, else the one nearest the playhead (of the selected clips, if any), moves to it.
+    pub(super) fn extend_edit(&mut self) {
+        let t = self.fps().snap(self.timeline_mon.playhead);
+        let picked = self.edit_point();
+        let Some(edit) = picked.or_else(|| self.nearest_edit(t).map(|c| (c, Side::Both))) else {
+            return self.status = "Put a clip on the timeline first".into();
+        };
+        self.trim_edit(edit, t, picked.is_some() && self.tool == Tool::Trim);
+    }
+
+    /// Nudge the picked edit by whole frames.
+    pub(super) fn nudge_edit(&mut self, edit: (CutRef, Side), frames: i64) {
+        let (fps, (r, end)) = (self.fps(), edit.0);
+        let Some(at) = self.timeline.get(r).map(|c| if end { c.end() } else { c.start }) else { return };
+        // Before 0 only a ripple goes, giving back exactly what it took.
+        let to = fps.frame_of(at) + frames;
+        self.trim_edit(edit, fps.time_of(to.abs()) * to.signum(), self.tool == Tool::Trim);
+    }
+
     /// How long `c` lasts, on whole frames. (`len` can be a tick short of a frame's time where rates don't divide.)
-    fn frames_long(&self, c: &Clip) -> i64 {
+    pub(super) fn frames_long(&self, c: &Clip) -> i64 {
         let fps = self.fps();
         fps.time_of(fps.frame_of(c.end()) - fps.frame_of(c.start))
     }

@@ -7,7 +7,7 @@ use eframe::egui::{self, Align, Align2, Color32, CursorIcon, FontId, Layout, Rec
 use super::keys::{KEYS_W, around, key_buttons};
 use super::widgets::{LINE, PANEL, STRIP, bare, dial, dropped, empty_state, mode_button, pane, round_fill, round_stroke, split_line, strip, title, tool_button};
 use super::effects::{CutRef, DragFx, library};
-use super::{ACCENT, App, DragMedia, Page, SourceEdit, Then, Tool};
+use super::{ACCENT, App, cutting, DragMedia, Page, SourceEdit, Then, Tool};
 use crate::decode::is_generator;
 use crate::monitor::{Fps, paint_fit};
 use crate::timeline::{Clip, ClipRef, Kind, SEC, Timeline};
@@ -181,7 +181,7 @@ fn snap_to(points: &[i64], t: i64, tol: i64) -> Option<i64> {
 }
 
 /// Where clip `r` of `before` is in `after`, in which clips have moved but none came or went.
-fn moved_to(before: &Timeline, after: &Timeline, r: ClipRef) -> Option<ClipRef> {
+pub(super) fn moved_to(before: &Timeline, after: &Timeline, r: ClipRef) -> Option<ClipRef> {
     let i = before.tracks(r.kind)[r.track].clips.iter().position(|c| c.start == r.start)?;
     Some(ClipRef { start: after.tracks(r.kind)[r.track].clips.get(i)?.start, ..r })
 }
@@ -225,6 +225,9 @@ impl App {
                 egui::CentralPanel::default().frame(pane()).show(ui, |ui| app.pool_ui(ui, Page::Edit));
             });
         };
+        if self.panels.index {
+            egui::Panel::left("edit-index").resizable(true).default_size((w * 0.2).max(340.0)).min_size(220.0).frame(pane()).show(ui, |ui| self.index_ui(ui));
+        }
         if !two && library {
             egui::Panel::right("edit-viewer").resizable(true).default_size((w * 0.179).max(270.0)).frame(pane()).show(ui, |ui| {
                 let source = self.source_focus && self.source.is_some();
@@ -734,7 +737,7 @@ impl App {
                 row("Linked", if c.link != 0 { "Yes" } else { "No" }.into());
             }
         });
-        if made {
+        if crate::decode::is_made(&m.path) {
             return;
         }
         ui.add_space(8.0);
@@ -1090,6 +1093,9 @@ impl App {
             self.source_focus = false;
             self.vol_key = None;
             let gap = self.gap_sel.take();
+            if p.y >= ruler.bottom() {
+                self.edit_point = None; // the playhead can move with it picked
+            }
             let row = row_at(p.y).filter(|r| !locked(&self.timeline, r));
             let h = row.map_or(Hit::Empty, |r| hit(&self.timeline, r.kind, r.track, p.x, grab, to_x));
             let near = |t: i64, px: f32| p.y < ruler.top() + 13.0 && (to_x(t) - p.x).abs() <= px;
@@ -1254,7 +1260,7 @@ impl App {
             }
             (Some(Drag::Trim { r, left, off, how, before }), Some(p)) if down => {
                 if let Some(i) = before.tracks(r.kind)[r.track].clips.iter().position(|c| c.start == r.start) {
-                    let mut t = (to_t(p.x) - off).max(0);
+                    let mut t = to_t(p.x) - off; // below 0 gives back what a ripple took off the first clip
                     if self.prefs.snapping {
                         let moving: HashSet<ClipRef> = before.with_links(r).into_iter().collect();
                         t = snap_to(&self.snap_points(&before, &moving), t, tol).unwrap_or(t);
@@ -1528,7 +1534,7 @@ impl App {
                 }
                 Hit::Empty => {
                     self.selection.clear();
-                    self.cut_sel = None;
+                    (self.cut_sel, self.edit_point) = (None, None);
                     let row = row_at(p.y).filter(|r| !locked(&self.timeline, r));
                     self.gap_sel = row.and_then(|r| self.timeline.gap_at(r.kind, r.track, to_t(p.x)).map(|(a, b)| (r.kind, r.track, a, b)));
                 }
@@ -1599,6 +1605,15 @@ impl App {
         };
         // Tracks scrolled out of their band aren't drawn over the other one.
         let within = |row: &Row| painter.with_clip_rect(rect.intersect(row.band));
+        // The picked edit: where, which side, whether it's a cut (else that clip's end or start), on which tracks.
+        let point = self.edit_point().and_then(|(cut, side)| {
+            let c = self.timeline.get(cut.0)?;
+            let at = if cut.1 { c.end() } else { c.start };
+            let before = self.before_cut(cut);
+            let touches = |r: &ClipRef| self.timeline.get(*r).is_some_and(|c| c.start == at || c.end() == at);
+            let tracks: Vec<(Kind, usize)> = std::iter::once(cut.0).chain(before).flat_map(|r| self.timeline.linked(r)).filter(touches).map(|r| (r.kind, r.track)).collect();
+            Some((at, side, before.is_some(), cut.1, tracks))
+        });
         for row in rows.iter().filter(|r| r.rect.intersects(r.band)) {
             if row.track >= self.timeline.tracks(row.kind).len() {
                 continue; // gone since the rows were laid out
@@ -1789,6 +1804,17 @@ impl App {
                     let at = b.center() - g.size() / 2.0;
                     bp.rect_filled(Rect::from_min_size(at, g.size()).expand2(vec2(3.0, 0.0)), 0.0, Color32::from_black_alpha(150));
                     bp.galley(at, g, Color32::WHITE);
+                }
+            }
+            if let Some((at, side, both, end, _)) = point.as_ref().filter(|p| p.4.contains(&(row.kind, row.track)) && to_x(p.0) >= x0) {
+                // The picked edit: a line, with a bracket round each side that's trimmed.
+                let (p, x, y) = (within(row), to_x(*at), row.rect.y_range());
+                let line = Stroke::new(2.0, ACCENT);
+                p.vline(x, y, line);
+                for (k, on) in [(-6.0, if *both { *side != cutting::Side::Right } else { *end }), (6.0, if *both { *side != cutting::Side::Left } else { !*end })] {
+                    if on {
+                        [y.min + 1.0, y.max - 1.0].into_iter().for_each(|y| _ = p.line_segment([pos2(x, y), pos2(x + k, y)], line));
+                    }
                 }
             }
             if track.locked {
@@ -2055,7 +2081,7 @@ impl App {
                     self.commit(before);
                     // They name tracks by number, and the ones after this have a new one.
                     self.selection.clear();
-                    (self.cut_sel, self.vol_key, self.gap_sel) = (None, None, None);
+                    self.let_go();
                     let dest = &mut self.dest[(row.kind == Kind::Audio) as usize];
                     *dest = dest.map(|d| d - (d > row.track) as usize);
                 }
@@ -2108,6 +2134,10 @@ impl App {
             && let Some(i) = self.timeline.markers.iter().position(|m| (to_x(m.t) - p.x).abs() <= 6.0)
         {
             self.edit_marker(i);
+        }
+        // Double-click a compound clip to open it. The first click has picked what's under the pointer.
+        if resp.double_clicked() && selecting && !ui.input(|i| i.modifiers.any()) && hover.is_some_and(|p| p.y > ruler.bottom() && on_volume(&self.timeline, p).is_none()) && self.selection.first().is_some_and(|&r| self.nest_of(r).is_some()) {
+            self.open_compound();
         }
         self.tl_width = rect.right() - x0;
         let x = to_x(self.timeline_mon.playhead);
@@ -2240,6 +2270,7 @@ impl App {
             self.run_action("clip_duration", &ui.ctx().clone());
             ui.close();
         }
+        self.compound_menu(ui);
         let any = !self.selection.is_empty();
         let off = any && self.selection.iter().all(|&r| self.timeline.get(r).is_some_and(|c| c.disabled));
         if ui.add_enabled(any, egui::Button::new(if off { "Enable Clip" } else { "Disable Clip" }).shortcut_text(self.keymap.label("toggle_clip"))).clicked() {

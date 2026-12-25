@@ -105,6 +105,8 @@ pub struct Desk {
     version_name: Option<(ClipRef, String)>,
     /// Highlighting shows the key as white on black.
     pub matte: bool,
+    /// The wheels panel shows the log wheels.
+    pub log: bool,
     /// What the selected node receives, for picking colours: its player, what was asked of it, and the picture.
     input: Option<(Player, (Vec<Seg>, i64), Option<Frame>)>,
     /// Where the pointer went over the picture since it was pressed, 0..1, while picking colours.

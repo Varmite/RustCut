@@ -54,6 +54,9 @@ pub enum Codec {
     Av1,
     ProRes,
     DnxHr,
+    /// Numbered pictures in a folder of their own; `profile` is 0 for PNG, 1 TIFF, 2 JPEG.
+    // shortcut: 8 bits and no transparency; add 16 bits and alpha when someone composites elsewhere.
+    Images,
     /// No picture.
     SoundOnly,
 }
@@ -117,7 +120,7 @@ pub struct Settings {
     /// Use half the processor, so other programs stay quick.
     pub gentle: bool,
     /// The size and rate to write (see `write`).
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<Format>,
 }
 
@@ -142,9 +145,13 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// ProRes or DNxHR: made for editing, big files with no bitrate to choose.
+    /// ProRes, DNxHR or pictures: big files with no bitrate to choose.
     pub fn master(&self) -> bool {
-        matches!(self.codec, Codec::ProRes | Codec::DnxHr)
+        matches!(self.codec, Codec::ProRes | Codec::DnxHr | Codec::Images)
+    }
+
+    pub fn images(&self) -> bool {
+        self.codec == Codec::Images
     }
 
     /// FFmpeg makes the picture, rather than Windows (which uses the graphics card).
@@ -173,11 +180,12 @@ impl Settings {
 
     /// Put right what doesn't go together.
     pub fn fix(&mut self) {
-        if self.master() && self.container == Container::Mp4 {
+        if self.master() && !self.images() && self.container == Container::Mp4 {
             self.container = Container::Mov;
         }
         let fits = match (self.codec, self.container) {
             (Codec::SoundOnly, _) => self.sound != Sound::None,
+            (Codec::Images, _) => true, // they have none
             (_, Container::Mp4) => matches!(self.sound, Sound::None | Sound::Aac | Sound::Mp3),
             (_, Container::Mov) => matches!(self.sound, Sound::None | Sound::Aac | Sound::Pcm),
             (_, Container::Mkv) => true,
@@ -188,7 +196,7 @@ impl Settings {
         let ok = match self.codec {
             Codec::H264 => [0, 66, 77, 100].contains(&self.profile),
             Codec::ProRes => self.profile < 4,
-            Codec::DnxHr => self.profile < 3,
+            Codec::DnxHr | Codec::Images => self.profile < 3,
             _ => self.profile == 0,
         };
         if !ok {
@@ -201,9 +209,10 @@ impl Settings {
         self.quality = self.quality.clamp(1, 100);
     }
 
-    /// The file name's ending.
+    /// The file name's ending; none for a folder of pictures.
     pub fn ext(&self) -> &'static str {
         match (self.codec, self.container) {
+            (Codec::Images, _) => "",
             (Codec::SoundOnly, _) => match self.sound {
                 Sound::Aac => "m4a",
                 Sound::Mp3 => "mp3",
@@ -238,6 +247,16 @@ impl Settings {
 
     /// FFmpeg's arguments for the picture.
     fn picture_args(&self, fps: (u32, u32)) -> Vec<String> {
+        if self.images() {
+            // What JPEG files mean by their colours, whatever the picture's size.
+            let jpeg = "scale=flags=accurate_rnd+full_chroma_int:out_color_matrix=bt601:out_range=pc,format=yuvj444p";
+            let v: &[&str] = match self.profile {
+                0 => &["-c:v", "png", "-pix_fmt", "rgb24"],
+                1 => &["-c:v", "tiff", "-compression_algo", "lzw", "-pix_fmt", "rgb24"],
+                _ => &["-vf", jpeg, "-c:v", "mjpeg", "-q:v", "2"],
+            };
+            return v.iter().chain(&["-f", "image2", "-start_number", "1"]).map(|s| s.to_string()).collect();
+        }
         let pick = |v: [&str; 3]| v[self.effort as usize].to_string();
         let mut a: Vec<String> = Vec::new();
         let mut add = |k: &str, v: String| a.extend([k.to_string(), v]);
@@ -318,18 +337,52 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+/// Move a finished render into place. Something else (a virus scanner, a preview) may have it open for a moment.
+fn put(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..12 {
+        if std::fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    std::fs::rename(from, to)
+}
+
 /// Render `p` to `out`. It's written next to it first and moved into place when it's whole, so a render that
 /// fails or is stopped never harms a file already there. Refuses to replace one of the program's own sources.
 pub fn export(p: &Program, out: &Path, s: &Settings, progress: &AtomicI64, stop: &AtomicBool) -> Result<String> {
-    if p.paths().any(|src| same_file(src, out)) {
+    if crate::nest::files(p).iter().any(|src| same_file(src, out)) {
         return Err(Error::new(E_INVALIDARG, "that file is one of the clips on the timeline; pick another name"));
     }
     let mut s = s.clone();
     s.fix();
+    if s.images() {
+        if out.exists() {
+            return Err(Error::new(E_INVALIDARG, "there's something by that name already; pick another one"));
+        }
+        s.sound = Sound::None;
+        // `with_extension` would take the ".2" off "cut v1.2". One left behind by a crash stays: it may not be ours.
+        let part = |n: u32| {
+            let mut dir = out.as_os_str().to_owned();
+            dir.push(if n == 1 { ".part".to_string() } else { format!(".part{n}") });
+            std::path::PathBuf::from(dir)
+        };
+        let dir = (1..).map(part).find(|d| !d.exists()).unwrap();
+        std::fs::create_dir(&dir).map_err(|e| fail(format!("{}: {e}", dir.display())))?;
+        // For FFmpeg a % begins a number.
+        let name = dir.join(out.file_name().unwrap_or_default()).to_string_lossy().replace('%', "%%");
+        let pictures = format!("{name}_%06d.{}", ["png", "tif", "jpg"][s.profile.min(2) as usize]);
+        let done = make(p, Path::new(&pictures), Path::new(""), Path::new(""), &s, progress, stop);
+        if done.is_err() {
+            let _ = std::fs::remove_dir_all(&dir); // made just now, by us
+        }
+        let how = done?;
+        return put(&dir, out).map(|_| how).map_err(|e| fail(format!("the pictures are done, but still in {}: {e}", dir.display())));
+    }
     let part = out.with_extension(format!("part.{}", s.ext()));
     // Sound for FFmpeg, and a picture it only has to pack, wait in files of their own.
     let (pcm, picture) = (out.with_extension("part.pcm"), out.with_extension("part.picture.mp4"));
-    let done = make(p, &part, &pcm, &picture, &s, progress, stop).and_then(|r| std::fs::rename(&part, out).map(|_| r).map_err(fail));
+    let done = make(p, &part, &pcm, &picture, &s, progress, stop).and_then(|r| put(&part, out).map(|_| r).map_err(fail));
     for f in [&part, &pcm, &picture] {
         let _ = std::fs::remove_file(f);
     }
@@ -1062,6 +1115,40 @@ pub(crate) mod tests {
     }
 
     /// Every setting offered makes a file that really has it, with the right frames, colours and sound.
+    /// Pictures in a folder: as many as there are frames, in order, in the right colours; nothing is overwritten or left over.
+    #[test]
+    fn image_sequences_come_out_whole() {
+        let Some(src) = crate::ff::tests::make("pictures.mp4", &["-f", "lavfi", "-i", "color=red:s=640x360:r=30:d=1,format=yuv420p[a];color=blue:s=640x360:r=30:d=1,format=yuv420p[b];[a][b]concat,scale=out_color_matrix=bt709:out_range=tv", "-c:v", "libx264", "-bf", "0", "-colorspace", "bt709", "-color_range", "tv"]) else {
+            return eprintln!("FFmpeg not installed: skipped");
+        };
+        let p = Program { video: vec![Seg { path: Some(src), src_out: 2 * SEC, ..Seg::default() }], audio: Vec::new() };
+        let dir = std::env::temp_dir().join("rustcut-test").join("pictures 100% v1.2");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |out: &Path, s: &Settings, stop: bool| super::export(&p, out, s, &AtomicI64::new(0), &AtomicBool::new(stop));
+        for (profile, ext) in [(0, "png"), (1, "tif"), (2, "jpg")] {
+            let s = Settings { codec: Codec::Images, profile, ..Default::default() };
+            let out = dir.join(format!("{ext} 50% v2.1"));
+            run(&out, &s, false).unwrap_or_else(|e| panic!("{ext}: {}", e.message()));
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 60, "{ext}");
+            for (n, want) in [(1, [254, 0, 0]), (30, [254, 0, 0]), (31, [0, 0, 255]), (60, [0, 0, 255])] {
+                let file = out.join(format!("{ext} 50% v2.1_{n:06}.{ext}"));
+                let mut d = crate::decode::Decoder::open(&file, None, crate::decode::VideoOut::Rgb { max_width: 640 }, false).unwrap();
+                let s = d.read(crate::decode::VIDEO).unwrap().unwrap();
+                let f = d.to_rgba(&s).unwrap();
+                let px = &f[(180 * 640 + 320) * 4..][..3];
+                assert!((d.width, d.height) == (640, 360) && px.iter().zip(want).all(|(a, b)| (*a as i32 - b).abs() <= 3), "{ext} {n}: {px:?}");
+            }
+            assert!(run(&out, &s, false).is_err() && out.exists());
+        }
+        // One left behind by a crash is in nobody's way.
+        std::fs::create_dir(dir.join("again.part")).unwrap();
+        run(&dir.join("again"), &Settings { codec: Codec::Images, ..Default::default() }, false).unwrap();
+        assert!(dir.join("again.part").exists() && !dir.join("again.part2").exists());
+        assert!(run(&dir.join("stopped"), &Settings { codec: Codec::Images, ..Default::default() }, true).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
+    }
+
     #[test]
     fn every_render_setting_works() {
         // Red for a second, then blue: order, count and colour all show.

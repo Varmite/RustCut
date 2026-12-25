@@ -1346,17 +1346,18 @@ fn random_commands_undo_and_redo_exactly() {
         seed ^= seed << 17;
         (seed % n.max(1) as u64) as usize
     };
-    const ACTIONS: [&str; 46] = [
+    const ACTIONS: [&str; 51] = [
         "split", "clear_marks", "mark_in", "mark_out", "mark_clip", "mark_selection", "insert", "overwrite", "append", "replace", "on_top", "ripple_overwrite", "fit_to_fill", "delete", "ripple_delete", "close_gaps",
         "marker", "select_all", "select_forward", "select_backward", "select_at", "select_forward_track", "toggle_clip", "add_transition", "add_transition_video", "add_transition_audio", "copy", "cut", "ripple_cut", "paste",
-        "paste_insert", "paste_attributes", "trim_start", "trim_end", "nudge_left_5", "nudge_right", "join", "swap_left", "swap_right", "dest_up", "dest_down", "move_up", "move_down", "freeze", "match_frame", "deselect",
+        "paste_insert", "paste_attributes", "trim_start", "trim_end", "nudge_left_5", "nudge_right", "join", "swap_left", "swap_right", "dest_up", "dest_down", "move_up", "move_down", "freeze", "match_frame", "deselect", "new_compound", "decompose", "select_edit", "edit_side", "extend_edit",
     ];
     let n: usize = std::env::var("FUZZ").map_or(150, |v| v.parse().unwrap());
     let (mut moved, mut tried) = (0, 0);
     for round in 0..n {
         r.app.timeline = Default::default();
         (r.app.undo, r.app.redo) = Default::default();
-        (r.app.selection, r.app.cut_sel, r.app.gap_sel, r.app.dest) = (Vec::new(), None, None, [Some(0); 2]);
+        (r.app.selection, r.app.dest) = (Vec::new(), [Some(0); 2]);
+        r.app.let_go();
         r.app.source = Some(r.app.media[0].path.clone());
         put(&mut r, 0, 0, (0, 5), 0, 0);
         put(&mut r, 1, 5, (2, 8), 0, 0);
@@ -1487,6 +1488,138 @@ fn random_commands_undo_and_redo_exactly() {
         }
     }
     println!("{moved} of {tried} drags did something");
+}
+
+/// Picking edits and trimming them with keys.
+/// The picked edit is where sound transitions go too, the first clip gets back what was rippled off its start, and the
+/// Sound page picks only what it shows.
+#[test]
+fn picked_edits_count_for_sound_and_at_the_start() {
+    let mut r = rig("edit-point-sound");
+    let ctx = r.ctx().clone();
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    put(&mut r, 1, 4, (0, 4), 0, 0);
+    let press = |r: &mut Rig, ids: &[&str]| ids.iter().for_each(|id| { r.app.run_action(id, &ctx); r.step(vec![]); });
+    r.app.timeline_mon.playhead = 4 * SEC;
+    press(&mut r, &["select_edit"]);
+    r.app.timeline_mon.playhead = 8 * SEC;
+    r.step(vec![]);
+    press(&mut r, &["add_transition_audio"]);
+    let faded = |r: &Rig| r.app.timeline.audio[0].clips.iter().map(|c| (c.trans_in.is_some(), c.trans_out.is_some())).collect::<Vec<_>>();
+    assert_eq!(faded(&r), [(false, false), (true, false)]);
+    press(&mut r, &["undo"]);
+    let was = r.app.timeline.clone();
+    r.app.timeline_mon.playhead = 0;
+    r.app.tool = super::Tool::Trim;
+    press(&mut r, &["deselect", "select_edit", "nudge_right"]);
+    assert!(r.app.timeline != was);
+    press(&mut r, &["nudge_left"]);
+    let spots = |t: &crate::timeline::Timeline| t.video[0].clips.iter().chain(&t.audio[0].clips).map(|c| [c.start, c.src_in, c.src_out]).collect::<Vec<_>>();
+    assert_eq!(spots(&r.app.timeline), spots(&was), "{}", r.app.status);
+    // Pictures alone aren't on the Sound page.
+    r.app.timeline.audio[0].clips.clear();
+    r.app.page = super::Page::Sound;
+    press(&mut r, &["deselect", "select_edit"]);
+    assert!(r.app.edit_point().is_none());
+}
+
+#[test]
+fn edits_are_picked_and_trimmed_with_keys() {
+    let mut r = rig("edit-point");
+    let ctx = r.ctx().clone();
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    put(&mut r, 1, 4, (2, 6), 0, 0);
+    r.app.timeline_mon.playhead = 9 * SEC / 2;
+    let f = r.app.fps().time_of(1);
+    let near = |a: i64, b: i64| (a - b).abs() < 10;
+    let shape = |r: &Rig| r.app.timeline.video[0].clips.iter().map(|c| [c.start, c.end(), c.src_in]).collect::<Vec<_>>();
+    let press = |r: &mut Rig, ids: &[&str]| ids.iter().for_each(|id| { r.app.run_action(id, &ctx); r.step(vec![]); });
+    let is = |r: &Rig, want: [[i64; 3]; 2]| assert!(shape(r).iter().flatten().zip(want.iter().flatten()).all(|(a, b)| near(*a, *b)), "{:?} {want:?}", shape(r));
+    let (was, steps) = (r.app.timeline.clone(), r.app.undo.len());
+    // V: the cut rolls, picture and sound.
+    press(&mut r, &["select_edit", "nudge_right"]);
+    is(&r, [[0, 4 * SEC + f, 0], [4 * SEC + f, 8 * SEC, 2 * SEC + f]]);
+    assert_eq!(r.app.timeline.audio[0].clips[1].start, r.app.timeline.video[0].clips[1].start);
+    press(&mut r, &["nudge_left"]);
+    is(&r, [[0, 4 * SEC, 0], [4 * SEC, 8 * SEC, 2 * SEC]]);
+    // Only the clip before: a gap that closes again, the edit picked all along.
+    press(&mut r, &["edit_side", "nudge_left"]);
+    is(&r, [[0, 4 * SEC - f, 0], [4 * SEC, 8 * SEC, 2 * SEC]]);
+    press(&mut r, &["nudge_right"]);
+    assert_eq!(r.app.edit_point().map(|e| e.1), Some(super::cutting::Side::Left));
+    is(&r, [[0, 4 * SEC, 0], [4 * SEC, 8 * SEC, 2 * SEC]]);
+    // Only the clip after; with the trim tool what follows comes along.
+    press(&mut r, &["edit_side", "nudge_right"]);
+    is(&r, [[0, 4 * SEC, 0], [4 * SEC + f, 8 * SEC, 2 * SEC + f]]);
+    press(&mut r, &["nudge_left", "edit_side", "edit_side"]);
+    r.app.tool = super::Tool::Trim;
+    press(&mut r, &["nudge_right"]);
+    is(&r, [[0, 4 * SEC + f, 0], [4 * SEC + f, 8 * SEC + f, 2 * SEC]]);
+    r.app.tool = super::Tool::Select;
+    assert_eq!(r.app.undo.len(), steps + 7);
+    (0..7).for_each(|_| r.app.undo());
+    assert!(r.app.timeline == was);
+    // The playhead can move with it picked, then E takes it there. A clip picked, or a locked track, lets it go.
+    r.app.prefs.follow_selection = true;
+    r.app.timeline_mon.playhead = 7 * SEC / 2;
+    r.step(vec![]);
+    press(&mut r, &["deselect", "select_edit"]);
+    r.app.timeline_mon.playhead = 5 * SEC;
+    r.step(vec![]);
+    press(&mut r, &["extend_edit"]);
+    is(&r, [[0, 5 * SEC, 0], [5 * SEC, 8 * SEC, 3 * SEC]]);
+    (r.app.timeline.mark_in, r.app.timeline.mark_out) = (Some(0), Some(SEC));
+    let now = r.app.timeline.clone();
+    press(&mut r, &["delete"]);
+    assert!(r.app.timeline == now && r.app.edit_point().is_some());
+    r.app.timeline.video[0].locked = true;
+    r.step(vec![]);
+    r.app.timeline.video[0].locked = false;
+    assert!(r.app.edit_point().is_none());
+}
+
+/// The index lists, finds and goes to clips and markers; smart bins show what fits.
+#[test]
+fn index_and_smart_bins_find_things() {
+    use super::index::Item;
+    use crate::project::{Rule, SmartBin, Test};
+    let mut r = rig("index");
+    put(&mut r, 0, 0, (1, 5), 0, 0);
+    put(&mut r, 1, 100, (0, 6), 0, 0);
+    r.app.timeline.markers.push(crate::timeline::Marker { t: 3 * SEC, name: "here".into(), note: String::new(), color: 0, len: 0 });
+    r.app.panels.index = true;
+    r.step(vec![]);
+    let all = r.app.index_items();
+    assert_eq!((all.len(), all[2]), (5, (3, Item::Marker(0))), "{all:?}");
+    r.app.index_search = "v1".into();
+    assert_eq!(r.app.index_items().iter().map(|a| a.0).collect::<Vec<_>>(), [1, 4]);
+    r.app.index_search.clear();
+    (r.app.pps, r.app.scroll, r.app.prefs.follow_selection, r.app.prefs.animations) = (40.0, 0.0, true, false);
+    let steps = r.app.undo.len();
+    let at = r.find("4");
+    r.drag(at, at);
+    (0..2).for_each(|_| r.step(vec![]));
+    assert!((r.app.timeline_mon.playhead, r.app.selection.len(), r.app.undo.len()) == (100 * SEC, 2, steps) && r.app.scroll > 50.0, "{:?} {}", r.app.selection, r.app.scroll);
+    r.app.timeline.audio[0].locked = true;
+    r.app.index_go(all[1].1);
+    r.step(vec![]);
+    assert!(r.app.timeline_mon.playhead == 0 && r.app.selection.is_empty());
+
+    let whole = r.app.pool_items();
+    r.app.smart_bins.push(SmartBin { name: "Unused".into(), any: false, rules: vec![Rule { not: true, test: Test::Used }] });
+    r.app.selected_media = Some(0);
+    let click = |r: &mut Rig, t: &str| { let at = r.find(t); r.drag(at, at); };
+    click(&mut r, "Unused");
+    assert_eq!((r.app.smart_bin, r.app.pool_items()), (Some(0), whole.iter().copied().filter(|i| *i > 1).collect::<Vec<_>>()));
+    assert!(r.app.pool_selected().is_empty());
+    r.app.new_timeline("Other"); // the clips of the one that isn't open count too
+    assert_eq!(r.app.pool_items().len(), whole.len() - 2);
+    r.app.dialog = Some(super::Dialog::SmartBin { index: None, bin: SmartBin { name: "Films".into(), any: true, rules: vec![Rule { not: false, test: Test::Name("x".into()) }, Rule { not: false, test: Test::Size(1280) }, Rule { not: false, test: Test::Rate((25, 1)) }] } });
+    (0..2).for_each(|_| r.step(vec![]));
+    key(&mut r, Key::Enter, Modifiers::NONE);
+    assert_eq!((r.app.smart_bin, r.app.smart_bins.len()), (Some(1), 2));
+    click(&mut r, "Master");
+    assert_eq!((r.app.smart_bin, r.app.pool_items().len()), (None, whole.len()));
 }
 
 /// Scene cuts, silence, dynamic zoom and smooth slow motion on a real file, up to the finished picture.

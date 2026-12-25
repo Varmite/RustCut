@@ -2,6 +2,7 @@
 //! through Windows Imaging Component (JPEG, PNG, TIFF, HEIC, AVIF, camera RAW, JPEG XR ...), and FFmpeg
 //! takes the rest (ProRes, DNxHR, AV1/HEVC without the Windows extensions, Ogg/Opus, AIFF, GIF, EXR, DPX, PSD ...).
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -13,9 +14,12 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{Error, HSTRING, Result};
 
 pub use crate::mf::{AUDIO, Info, VIDEO, VideoOut};
+use crate::audio::{Decoders, Source, mix};
 use crate::comp::Img;
 use crate::ff::{self, Pixels, STILL_LEN};
-use crate::mf::{self, Gpu};
+use crate::mf::{self, Gpu, RATE};
+use crate::nest::{self, Nest};
+use crate::player::{self, Reels};
 use crate::timeline::SEC;
 
 pub const VIDEO_EXTS: &[&str] = &[
@@ -40,6 +44,11 @@ pub const GENERATOR: &str = "generator:";
 
 pub fn is_generator(p: &Path) -> bool {
     p == Path::new(GENERATOR)
+}
+
+/// Made here: there's no file on disk (titles, generators, compound clips).
+pub fn is_made(p: &Path) -> bool {
+    is_generator(p) || nest::id(p).is_some()
 }
 
 pub fn generator_info() -> Info {
@@ -77,6 +86,8 @@ enum Data {
     Mf(IMFSample),
     /// RGBA, NV12 or s16 PCM, as the decoder was asked for.
     Bytes(Arc<Vec<u8>>),
+    /// A picture of a compound clip at this time: only made when it's asked for, as jumps read through many.
+    Later(i64),
 }
 
 #[derive(Clone)]
@@ -92,6 +103,7 @@ impl Sample {
         match &self.data {
             Data::Mf(s) => Ok(s.clone()),
             Data::Bytes(b) => mf::sample_from_bytes(b),
+            Data::Later(_) => Err(fail("compound clips are made as RGB")),
         }
     }
 
@@ -100,6 +112,7 @@ impl Sample {
         match &self.data {
             Data::Mf(s) => mf::pcm_bytes(s),
             Data::Bytes(b) => Ok(b.to_vec()),
+            Data::Later(_) => Err(fail("a picture has no sound")),
         }
     }
 }
@@ -109,6 +122,8 @@ enum Inner {
     Ff { video: Option<ff::Reader>, audio: Option<ff::Reader>, codec: String, px: Pixels },
     /// One picture, handed out once per frame (30 fps) for as long as it's asked for.
     Still { frame: Arc<Vec<u8>>, next: i64, how: &'static str },
+    /// A timeline: its next frame, and its next sample.
+    Nest { nest: Arc<Nest>, reels: RefCell<Reels>, next: i64, sound: Vec<Source>, decoders: Vec<Decoders>, pcm: i64 },
 }
 
 pub struct Decoder {
@@ -134,6 +149,19 @@ impl Decoder {
                 VideoOut::Off => (0, 0, Vec::new()),
             };
             return Ok(Self::still(info, w, h, frame, "generated"));
+        }
+        if nest::id(path).is_some() {
+            let nest = nest::get(path).ok_or_else(|| fail("the timeline of this compound clip is missing"))?;
+            let info = nest.info.clone();
+            let (width, height) = match out {
+                VideoOut::Rgb { max_width } if info.has_video() => fit(info.width, info.height, max_width),
+                VideoOut::Nv12 { .. } => return Err(fail("compound clips are made as RGB")),
+                _ => (0, 0),
+            };
+            let reels = RefCell::new(Reels::new(gpu.cloned(), width.max(16)));
+            let mut d = Self { audio: audio && info.has_audio, info, width, height, inner: Inner::Nest { nest, reels, next: 0, sound: Vec::new(), decoders: Vec::new(), pcm: 0 } };
+            d.seek(0)?;
+            return Ok(d);
         }
         let e = ext(path);
         let image = IMAGE_EXTS.contains(&e.as_str()) && e != "gif";
@@ -190,6 +218,12 @@ impl Decoder {
                 *next = t.max(0) * 30 / SEC;
                 Ok(())
             }
+            Inner::Nest { nest, next, sound, pcm, .. } => {
+                let t = t.max(0);
+                (*next, *pcm) = (nest.fps.frame_of(t), t * RATE / SEC);
+                *sound = nest.program.audio.iter().filter(|_| self.audio).map(|s| Source::new(s.clone(), t)).collect();
+                Ok(())
+            }
         }
     }
 
@@ -211,14 +245,36 @@ impl Decoder {
                 *next += 1;
                 Ok(Some(Sample { data: Data::Bytes(frame.clone()), time, duration: SEC / 30 }))
             }
+            Inner::Nest { nest, next, sound, decoders, pcm, .. } => {
+                if stream == VIDEO {
+                    let time = nest.fps.time_of(*next);
+                    if self.width == 0 || time >= self.info.duration {
+                        return Ok(None);
+                    }
+                    *next += 1;
+                    return Ok(Some(Sample { data: Data::Later(time), time, duration: nest.fps.time_of(*next) - time }));
+                }
+                let n = (self.info.duration * RATE / SEC - *pcm).min(4800);
+                if !self.audio || n <= 0 {
+                    return Ok(None);
+                }
+                // Rounded up, so it comes back to the same sample.
+                let time = (*pcm * SEC + RATE - 1) / RATE;
+                *pcm += n;
+                Ok(Some(Sample { data: Data::Bytes(Arc::new(mix(sound, decoders, n as usize))), time, duration: n * SEC / RATE }))
+            }
         }
     }
 
-    /// Tightly packed opaque RGBA of a video sample (from an `Rgb` decoder).
+    /// Tightly packed RGBA of a video sample (from an `Rgb` decoder): opaque, but for a compound clip's.
     pub fn to_rgba(&self, s: &Sample) -> Result<Vec<u8>> {
         match (&self.inner, &s.data) {
             (Inner::Mf(d), Data::Mf(m)) => d.to_rgba(m),
             (_, Data::Bytes(b)) => Ok(b.to_vec()),
+            (Inner::Nest { nest, reels, .. }, Data::Later(t)) => {
+                let img = player::picture(&nest.program, &mut reels.borrow_mut(), *t, (self.info.width, self.info.height), nest.fps, (self.width, self.height));
+                Ok(img.map_err(fail)?.to_clear_rgba())
+            }
             _ => Err(fail("sample from another decoder")),
         }
     }
@@ -238,6 +294,7 @@ impl Decoder {
             Inner::Mf(d) => d.pipeline(),
             Inner::Ff { codec, .. } => format!("FFmpeg ({codec})"),
             Inner::Still { how, .. } => format!("{how} (still)"),
+            Inner::Nest { .. } => "compound clip".into(),
         }
     }
 }

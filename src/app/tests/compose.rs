@@ -1053,6 +1053,288 @@ fn strip_pictures_follow_their_clip() {
     assert!(picture(&mut r) != old, "the old poster frame, graded");
 }
 
+/// A compound clip looks and sounds like the clips in it, follows edits inside, can be sped up, nested, taken apart and saved.
+#[test]
+fn compound_clips_work_end_to_end() {
+    use crate::timeline::Kind;
+    let dir = std::env::temp_dir().join("rustcut-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("nested.mp4");
+    crate::export::tests::make_clip(&path, 4);
+    let library = dir.join("nested-library");
+    let _ = std::fs::remove_dir_all(&library);
+    let mut r = Rig::new(&library);
+    let ctx = r.ctx().clone();
+    r.app.new_project("Nested", &ctx);
+    r.app.import(vec![path.clone()], Then::Append);
+    wait(&mut r, |r| !r.app.timeline.is_empty());
+    r.app.page = Page::Edit;
+    let still = |r: &Rig, t: i64| {
+        let (p, fps, [w, h]) = (r.app.output_program(), r.app.fps(), r.app.canvas().unwrap());
+        std::thread::spawn(move || crate::player::still(&p, t, (w, h), fps).unwrap().rgba).join().unwrap()
+    };
+    let sound = |r: &Rig, t: i64| {
+        let p = r.app.output_program();
+        std::thread::spawn(move || {
+            crate::mf::init_thread().unwrap();
+            let mut s: Vec<_> = p.audio.iter().map(|a| crate::audio::Source::new(a.clone(), t)).collect();
+            crate::audio::mix(&mut s, &mut Vec::new(), 9600).chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>()
+        }).join().unwrap()
+    };
+    let near = |a: &[u8], b: &[u8]| a.len() == b.len() && a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>() as f64 / (a.len() as f64) < 1.0;
+    let rms = |s: &[i16]| (s.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / s.len() as f64).sqrt();
+    // Two halves with a dissolve, the second quieter, and a title over them that lets the picture through.
+    r.app.split_at(2 * SEC);
+    r.app.timeline.audio[0].clips[1].volume = -6.0;
+    r.app.timeline_mon.playhead = 2 * SEC;
+    r.app.selection.clear();
+    r.app.add_transition(&[Kind::Video]);
+    let title = crate::app::effects::library().iter().position(|i| i.name == "Lower Third").unwrap();
+    r.app.place_generated(title, SEC, 2 * SEC, None);
+    let times = [SEC / 2, 3 * SEC / 2, 2 * SEC, 3 * SEC];
+    let (looks, was): (Vec<_>, _) = (times.iter().map(|&t| still(&r, t)).collect(), r.app.timeline.clone());
+    let (loud, quiet) = (rms(&sound(&r, SEC)), rms(&sound(&r, 3 * SEC)));
+    assert!(loud > 1000.0 && (loud / quiet - 2.0).abs() < 0.1);
+    r.app.run_action("select_all", &ctx);
+    let steps = r.app.undo.len();
+    r.app.new_compound();
+    let on = |r: &Rig| r.app.timeline.video.iter().chain(&r.app.timeline.audio).map(|t| t.clips.len()).sum::<usize>();
+    assert_eq!((r.app.undo.len(), on(&r), r.app.timelines.len()), (steps + 1, 2, 2), "{}", r.app.status);
+    for (t, look) in times.iter().zip(&looks) {
+        assert!(near(&still(&r, *t), look), "the picture at {t}");
+    }
+    assert!((rms(&sound(&r, SEC)) / loud - 1.0).abs() < 0.02 && (rms(&sound(&r, 3 * SEC)) / quiet - 1.0).abs() < 0.02);
+    // It has a picture of its own and a waveform, and stays out of the pool.
+    wait(&mut r, |r| { let m = r.app.media.last().unwrap(); m.thumb.is_some() && r.app.waves.get(&m.path).is_some_and(|w| w.len() > 100) });
+    assert!(!r.app.media.last().unwrap().offline && !r.app.pool_items().contains(&(r.app.media.len() - 1)));
+    // A render shows it too, and won't write over a file inside it.
+    let out = dir.join("nested-out.mp4");
+    let render = |r: &Rig, out: std::path::PathBuf| {
+        let p = r.app.output_program();
+        std::thread::spawn(move || crate::export::export(&p, &out, &Default::default(), &Default::default(), &Default::default()).map_err(|e| e.message())).join().unwrap()
+    };
+    render(&r, out.clone()).unwrap();
+    assert!(render(&r, path.clone()).unwrap_err().contains("one of the clips"));
+    // Undo and redo.
+    r.app.undo();
+    assert!(r.app.timeline == was);
+    r.app.redo();
+    // Backwards and frozen it goes by its own time.
+    let (v, whole) = (CLIP, r.app.timeline.clone());
+    r.app.change_speed(&[v], -1.0);
+    let t = r.app.timeline.get(v).unwrap().when(3 * SEC / 2 + SEC / 60);
+    assert!((-1..=1).any(|n| near(&still(&r, t + n * SEC / 30), &looks[1])), "{t}");
+    r.app.timeline = whole.clone();
+    r.app.timeline.freeze(v, SEC / 2);
+    assert!(near(&still(&r, 3 * SEC), &looks[0]));
+    r.app.timeline = whole;
+    // Double-click opens it where the playhead is; an edit in there shows outside.
+    r.step(vec![]);
+    r.app.timeline_mon.playhead = SEC;
+    let old = r.app.media.last().unwrap().path.clone();
+    let name = r.find_all("Compound Clip").into_iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    r.step(vec![egui::Event::PointerMoved(name)]);
+    for pressed in [true, false, true, false] {
+        r.step(vec![egui::Event::PointerButton { pos: name, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+    }
+    r.step(vec![]);
+    assert_eq!((r.app.current_tl, r.app.timeline_mon.playhead), (1, SEC), "{}", r.app.status);
+    r.app.timeline.video[1].clips.clear();
+    r.app.clip_board = vec![(Kind::Video, 0, crate::timeline::Clip { media: r.app.media.len() - 1, src_out: SEC, ..Default::default() })];
+    let now = r.app.timeline.clone();
+    r.app.paste_clips(false);
+    assert!(r.app.timeline == now && r.app.status.contains("inside itself"), "{}", r.app.status);
+    r.app.switch_timeline(0);
+    assert!(r.app.media.last().unwrap().path != old && !near(&still(&r, 3 * SEC / 2), &looks[1]) && near(&still(&r, SEC / 2), &looks[0]));
+    // One in another, then from disk again: the same picture, and nothing to save.
+    r.app.run_action("select_all", &ctx);
+    r.app.new_compound();
+    let look = still(&r, 3 * SEC / 2);
+    r.app.save_project();
+    let id = r.app.open.clone().unwrap();
+    r.app.close_project(&ctx);
+    r.app.open_project(&id, &ctx);
+    assert!(!r.app.edited() && near(&still(&r, 3 * SEC / 2), &look));
+    // The timelines in use stay; taken apart twice the clips are back.
+    r.app.delete_timeline(1);
+    assert_eq!(r.app.timelines.len(), 3, "{}", r.app.status);
+    for _ in 0..2 {
+        r.app.run_action("select_all", &ctx);
+        r.app.decompose();
+    }
+    let bare = |t: &crate::timeline::Track| t.clips.iter().map(|c| (c.start, c.src_in, c.src_out, c.volume, c.trans_in.clone())).collect::<Vec<_>>();
+    assert_eq!((bare(&r.app.timeline.video[0]), bare(&r.app.timeline.audio[0])), (bare(&was.video[0]), bare(&was.audio[0])));
+    assert!(near(&still(&r, 3 * SEC / 2), &look));
+    let links: Vec<u64> = r.app.timeline.video[0].clips.iter().map(|c| c.link).collect();
+    assert!(links[0] != 0 && links[0] != links[1] && links == r.app.timeline.audio[0].clips.iter().map(|c| c.link).collect::<Vec<_>>());
+    // Now they can go, with their hidden pool items.
+    r.app.delete_timeline(2);
+    r.app.delete_timeline(1);
+    assert_eq!((r.app.timelines.len(), r.app.media.iter().filter(|m| crate::nest::id(&m.path).is_some()).count()), (1, 0), "{}", r.app.status);
+    assert!(near(&still(&r, 3 * SEC / 2), &look));
+}
+
+/// Compound clips keep each track's sound, never end up inside themselves, and show titles in a project without pictures.
+#[test]
+fn compound_clips_keep_what_tracks_do() {
+    let dir = std::env::temp_dir().join("rustcut-test").join("compound-tracks");
+    let mut r = Rig::new(&dir);
+    let info = crate::mf::Info { width: 0, height: 0, fps: (30, 1), duration: 9 * SEC, has_audio: true, still: false };
+    r.app.media.push(crate::app::Media { path: "no-such.wav".into(), name: "a".into(), bin: 0, info, meta: Default::default(), thumb: None, thumb_px: None, offline: true });
+    let put = |r: &mut Rig, track: usize| r.app.timeline.place(Kind::Audio, track, crate::timeline::Clip { src_out: 4 * SEC, ..Default::default() });
+    let (a, b) = (put(&mut r, 0), put(&mut r, 1));
+    (r.app.timeline.audio[0].volume, r.app.timeline.audio[1].pan) = (-10.0, 0.5);
+    let sound = |r: &Rig| r.app.output_program().audio.iter().flatten().filter(|s| s.path.is_some()).map(|s| (s.volume, s.pan)).collect::<Vec<_>>();
+    let levels = |r: &Rig| {
+        let mut v: Vec<_> = r.app.timeline.audio.iter().filter(|t| !t.clips.is_empty()).map(|t| (t.volume, t.pan)).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v
+    };
+    let (heard, was) = (sound(&r), levels(&r));
+    r.app.selection = vec![a, b];
+    r.app.new_compound();
+    // Both faders are inside now, and the clip goes through neither again.
+    assert_eq!(levels(&r), [(0.0, 0.0)]);
+    let clip = r.app.selection[0];
+    let inside = crate::nest::get(&r.app.media[r.app.timeline.get(clip).unwrap().media].path).unwrap();
+    assert_eq!(inside.program.audio.iter().flatten().filter(|s| s.path.is_some()).map(|s| (s.volume, s.pan)).collect::<Vec<_>>(), heard);
+    r.app.decompose();
+    assert_eq!(levels(&r), was, "{}", r.app.status);
+    r.app.undo();
+    // Put where it's turned down and beside a muted track, what comes back is turned down and not muted.
+    r.app.timeline.audio[clip.track].volume = -6.0;
+    r.app.timeline.audio.push(crate::timeline::Track { off: true, ..Default::default() });
+    r.app.selection = vec![clip];
+    r.app.decompose();
+    assert_eq!(levels(&r), [(-16.0, 0.0), (-6.0, 0.5)]);
+    assert!(r.app.timeline.audio.iter().all(|t| t.clips.is_empty() || !t.off));
+
+    // Soloed inside: the silent one stays silent when it comes back.
+    let mut r = Rig::new(&dir.join("solo"));
+    r.app.media.push(crate::app::Media { path: "no-such.wav".into(), name: "a".into(), bin: 0, info: crate::mf::Info { width: 0, height: 0, fps: (30, 1), duration: 9 * SEC, has_audio: true, still: false }, meta: Default::default(), thumb: None, thumb_px: None, offline: true });
+    r.app.selection = (0..2).map(|t| r.app.timeline.place(Kind::Audio, t, crate::timeline::Clip { src_out: 4 * SEC, ..Default::default() })).collect();
+    r.app.new_compound();
+    let i = r.app.timelines.len() - 1;
+    r.app.timelines[i].timeline.audio[0].solo = true;
+    r.app.decompose();
+    assert_eq!(r.app.timeline.audio.iter().filter(|t| !t.clips.is_empty() && !t.off).count(), 1);
+    // Captions alone keep their look.
+    let mut r = Rig::new(&dir.join("captions"));
+    r.app.media.push(crate::app::Media { path: "no-such.wav".into(), name: "a".into(), bin: 0, info: crate::mf::Info { width: 0, height: 0, fps: (30, 1), duration: 9 * SEC, has_audio: true, still: false }, meta: Default::default(), thumb: None, thumb_px: None, offline: true });
+    let look = std::sync::Arc::new(crate::text::Text { size: 0.2, ..Default::default() });
+    r.app.timeline.video = vec![Default::default(), crate::timeline::Track { subtitle: Some(look.clone()), ..Default::default() }];
+    r.app.timeline.video[1].clips = vec![crate::timeline::Clip { src_out: SEC, caption: true, name: "Hello".into(), ..Default::default() }];
+    r.app.timeline.video[0].volume = 1.0; // not plain: the compound clip gets a track of its own
+    r.app.selection = vec![crate::timeline::ClipRef { kind: Kind::Video, track: 1, start: 0 }];
+    r.app.new_compound();
+    assert_eq!(r.app.timelines.last().unwrap().timeline.video[0].subtitle, Some(look), "{}", r.app.status);
+
+    // Titles alone, in a project with only sound: as big as the timeline shows them.
+    let mut r = Rig::new(&dir.join("titles"));
+    let i = crate::app::effects::library().iter().position(|i| i.name == "Lower Third").unwrap();
+    r.app.place_generated(i, 0, 4 * SEC, None);
+    r.app.selection = vec![CLIP];
+    r.app.new_compound();
+    let m = r.app.timeline.get(r.app.selection[0]).unwrap().media;
+    assert_eq!((r.app.media[m].info.width, r.app.media[m].info.height), (1920, 1080));
+    // Main shows A, A shows C. C taken out of A, A put into C: undoing the first would close the loop.
+    r.app.open_compound();
+    r.step(vec![]);
+    let a = r.app.current_tl;
+    r.app.selection = vec![CLIP];
+    r.app.new_compound();
+    r.app.open_compound();
+    r.step(vec![]);
+    let c = r.app.current_tl;
+    assert!(a != 0 && c != a);
+    r.app.switch_timeline(a);
+    let before = r.app.timeline.clone();
+    r.app.timeline.remove(&[CLIP]);
+    r.app.commit(before);
+    r.app.switch_timeline(c);
+    r.app.timeline.place(Kind::Video, 3, crate::timeline::Clip { media: m, src_out: SEC, ..Default::default() });
+    r.app.switch_timeline(a);
+    r.app.undo();
+    assert!(r.app.timeline.is_empty() && r.app.status.contains("inside itself"), "{}", r.app.status);
+}
+
+/// Trails shows the frames before, forwards and backwards, the same in the viewer's way, a still's and a render's.
+#[test]
+fn trails_show_the_frames_before() {
+    use crate::comp::Mix;
+    let dir = std::env::temp_dir().join("rustcut-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("trails.mp4");
+    crate::app::compose::tests::panning_clip(&path, 40);
+    let mut r = Rig::new(&dir.join("trails-library"));
+    r.app.import(vec![path.clone()], Then::Append);
+    wait(&mut r, |r| !r.app.timeline.is_empty());
+    let frame = SEC / 30;
+    let still = |r: &Rig, n: i64| {
+        let (p, fps) = (r.app.output_program(), r.app.fps());
+        std::thread::spawn(move || crate::player::still(&p, n * frame + SEC / 1000, (960, 540), fps).unwrap().rgba).join().unwrap()
+    };
+    let put = |r: &mut Rig, echoes: f32, spacing: f32, strength: f32, mix: Mix| {
+        let mut c = Comp::new();
+        let out = c.output();
+        super::super::compose::add_node(&mut c, Op::Trails { echoes, spacing, strength, mix, fps: None }, out, [0.0; 2]);
+        r.app.set_comp(CLIP, c);
+        r.step(vec![]);
+    };
+    // The most any pixel is off, compression aside.
+    let off = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64;
+    for speed in [1.0, -1.0] {
+        let c = r.app.timeline.get_mut(CLIP).unwrap();
+        (c.comp, c.rate) = (None, crate::timeline::Rate { speed, from: if speed < 0.0 { 40 * frame } else { 0 }, ..Default::default() });
+        r.step(vec![]);
+        // Played backwards, the frames before on screen are the later ones of the file.
+        let plain: Vec<Vec<u8>> = (16..=20).map(|n| still(&r, n)).collect();
+        assert!(off(&plain[4], &plain[2]) > 3.0);
+        put(&mut r, 2.0, 2.0, 1.0, Mix::Average);
+        let want: Vec<u8> = (0..plain[0].len()).map(|i| ((plain[4][i] as u32 + plain[2][i] as u32 + plain[0][i] as u32) as f32 / 3.0).round() as u8).collect();
+        assert!(off(&still(&r, 20), &want) < 0.6, "{speed}: {}", off(&still(&r, 20), &want));
+        put(&mut r, 1.0, 2.0, 1.0, Mix::Lighten);
+        let want: Vec<u8> = (0..plain[0].len()).map(|i| plain[4][i].max(plain[2][i])).collect();
+        assert!(off(&still(&r, 20), &want) < 0.6, "{speed}");
+        put(&mut r, 5.0, 1.0, 0.0, Mix::Average);
+        assert!(off(&still(&r, 20), &plain[4]) < 0.6);
+        // One decoder, however many frames it shows, and the same picture as a still's.
+        put(&mut r, 5.0, 1.0, 0.6, Mix::Average);
+        let stack = r.app.output_program().video[0].stack.clone().unwrap();
+        let shown = std::thread::spawn(move || {
+            crate::mf::init_thread().unwrap();
+            let mut reels = crate::player::Reels::new(crate::mf::Gpu::new().ok(), 960);
+            let all: Vec<_> = (10..=20).map(|n| stack.render(&mut reels, n * frame, 960, 540).unwrap().to_rgba()).collect();
+            assert_eq!(reels.decoders(), 1);
+            all
+        }).join().unwrap();
+        assert!(off(&shown[10], &still(&r, 20)) < 0.1);
+    }
+    // Slowed down with frames mixed, the newest one is still what the clip shows without trails.
+    let c = r.app.timeline.get_mut(CLIP).unwrap();
+    (c.comp, c.src_out, c.rate) = (None, 60 * frame, crate::timeline::Rate { speed: 0.25, blend: true, ..Default::default() });
+    r.step(vec![]);
+    let plain = still(&r, 22);
+    assert!(off(&plain, &still(&r, 20)) > 1.0);
+    put(&mut r, 5.0, 1.0, 0.0, Mix::Average);
+    assert!(off(&still(&r, 22), &plain) < 0.6, "{}", off(&still(&r, 22), &plain));
+    let c = r.app.timeline.get_mut(CLIP).unwrap();
+    (c.src_out, c.rate) = (40 * frame, Default::default());
+    put(&mut r, 5.0, 1.0, 0.6, Mix::Average);
+    let out = dir.join("trails-out.mp4");
+    let (p, o) = (r.app.output_program(), out.clone());
+    std::thread::spawn(move || crate::export::export(&p, &o, &crate::export::Settings { sound: crate::export::Sound::None, ..Default::default() }, &Default::default(), &Default::default()).unwrap()).join().unwrap();
+    let look = still(&r, 20);
+    let made = std::thread::spawn(move || {
+        crate::mf::init_thread().unwrap();
+        crate::player::Reels::new(None, 960).present(&out, 20 * frame + SEC / 1000).unwrap().0.unwrap().rgba
+    }).join().unwrap();
+    assert!(off(&made, &look) < 3.0, "{}", off(&made, &look));
+    // A frozen clip has none.
+    r.app.timeline.get_mut(CLIP).unwrap().rate = crate::timeline::Rate { speed: 0.0, from: 10 * frame, ..Default::default() };
+    assert!(off(&still(&r, 3), &still(&r, 30)) < 0.01);
+}
+
 /// The Time Stretcher shows the frames it should and makes the ones between them, whatever the clip's own speed, the same in
 /// the viewer, a still and a render.
 #[test]

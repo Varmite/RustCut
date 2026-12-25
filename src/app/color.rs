@@ -8,7 +8,7 @@ use super::widgets::{BAR, GRID, LINE, PANEL, bare, dial, dropped, empty_state, g
 use super::{ACCENT, App};
 use crate::comp::Blend;
 use crate::cst::{Cst, Gamut, PRESETS, Tf};
-use crate::grade::{Grade, HUE_CURVES, Join, Mixer, Qualifier, Window, add_hue_points, balance, curve, hue_curve, hue_range, puck};
+use crate::grade::{LOG_RANGE, Grade, HUE_CURVES, Join, Mixer, Qualifier, Window, add_hue_points, balance, curve, hue_curve, hue_range, puck};
 use crate::monitor::paint_fit;
 use crate::timeline::{ClipRef, Kind};
 
@@ -24,8 +24,11 @@ pub enum Scope {
 const WHEELS: [(&str, usize, f32, f32); 4] = [("Lift", 0, 0.25, 0.5), ("Gamma", 1, 0.5, 1.0), ("Gain", 2, 0.5, 1.0), ("Offset", 3, 0.25, 0.5)];
 
 fn wheel_mut(g: &mut Grade, k: usize) -> &mut [f32; 4] {
-    [&mut g.lift, &mut g.gamma, &mut g.gain, &mut g.offset].into_iter().nth(k).unwrap()
+    [&mut g.lift, &mut g.gamma, &mut g.gain, &mut g.offset, &mut g.log_shadow, &mut g.log_mid, &mut g.log_high].into_iter().nth(k).unwrap()
 }
+
+/// The other set, each for one part of the brightness. Offset is the same one.
+const LOG_WHEELS: [(&str, usize, f32, f32); 4] = [("Shadow", 4, 0.25, 0.5), ("Midtone", 5, 0.25, 0.5), ("Highlight", 6, 0.25, 0.5), WHEELS[3]];
 
 /// Draw a scope of an RGBA frame as an image (256 levels tall).
 pub fn scope_image(rgba: &[u8], w: usize, h: usize, kind: Scope) -> ColorImage {
@@ -1246,7 +1249,7 @@ impl App {
             egui::ScrollArea::vertical().show(ui, |ui| cst_ui(ui, c));
             return;
         }
-        title(ui, "Primaries - Color Wheels", |ui| {
+        title(ui, "Primaries", |ui| {
             if tool_button(ui, "🔄", false, "Reset this node").clicked() {
                 g.reset_node(0);
             }
@@ -1269,6 +1272,15 @@ impl App {
                 }
             }
             ui.weak(format!("Node {:02}", self.color_node + 1));
+            let used = [g.log_shadow, g.log_mid, g.log_high] != [[0.0; 4]; 3];
+            super::widgets::drop_menu(ui, if self.desk.log { "Log Wheels" } else { "Color Wheels" }, |ui| {
+                for (log, name) in [(false, "Color Wheels"), (true, if used { "Log Wheels  •" } else { "Log Wheels" })] {
+                    if ui.selectable_label(self.desk.log == log, name).on_hover_text(if log { "Shadow, Midtone and Highlight: each moves only its own part of the brightness" } else { "Lift, Gamma and Gain: each reaches over the whole brightness" }).clicked() {
+                        self.desk.log = log;
+                        ui.close();
+                    }
+                }
+            });
         });
         let rgb = Color32::from_rgb;
         let (red, green, blue) = (rgb(215, 45, 45), rgb(45, 170, 60), rgb(55, 95, 220));
@@ -1280,6 +1292,7 @@ impl App {
             ("Tint", &mut g.tint, -1.0..=1.0, (100.0, 0.0), 1, 0.0, vec![green, rgb(200, 60, 190)]),
             ("Contrast", &mut g.contrast, 0.0..=2.0, (1.0, 0.0), 3, 1.0, vec![grey(10), grey(230)]),
             ("Pivot", &mut g.pivot, 0.0..=1.0, (1.0, 0.0), 3, 0.435, vec![grey(90)]),
+            ("Mid/Detail", &mut g.detail, -1.0..=1.0, (100.0, 0.0), 1, 0.0, vec![grey(90), grey(200)]),
         ]);
         let (y, x) = (ui.cursor().top(), ui.clip_rect().x_range());
         ui.painter().hline(x, y, Stroke::new(1.0, LINE));
@@ -1290,7 +1303,7 @@ impl App {
         let spare = (ui.available_height() - size - 24.0 - 24.0 - 20.0 - 36.0).max(0.0);
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.horizontal_top(|ui| {
-            for (name, k, range, master) in WHEELS {
+            for (name, k, range, master) in if self.desk.log { LOG_WHEELS } else { WHEELS } {
                 ui.vertical(|ui| {
                     ui.set_width(col);
                     let (row, _) = ui.allocate_exact_size(vec2(col, 24.0), Sense::hover());
@@ -1343,10 +1356,21 @@ impl App {
         ui.add_space(left.max(0.0));
         let y = ui.cursor().top();
         ui.painter().hline(ui.clip_rect().x_range(), y, Stroke::new(1.0, LINE));
+        let [low, high] = g.log_range;
+        let [lo, hi] = &mut g.log_range;
+        let tones = if self.desk.log {
+            [
+                ("Low Range", lo, 0.05..=(high - 0.05).max(0.05), (1.0, 0.0), 3, LOG_RANGE[0], vec![grey(8), grey(120)]),
+                ("High Range", hi, (low + 0.05).min(0.95)..=0.95, (1.0, 0.0), 3, LOG_RANGE[1], vec![grey(120), grey(235)]),
+            ]
+        } else {
+            [("Shadows", &mut g.shadows, -1.0..=1.0, (100.0, 0.0), 1, 0.0, vec![grey(8)]), ("Highlights", &mut g.highlights, -1.0..=1.0, (100.0, 0.0), 1, 0.0, vec![grey(235)])]
+        };
+        let [dark, light] = tones;
         value_row(ui, vec![
             ("Color Boost", &mut g.boost, -1.0..=1.0, (100.0, 0.0), 1, 0.0, hues.to_vec()),
-            ("Shadows", &mut g.shadows, -1.0..=1.0, (100.0, 0.0), 1, 0.0, vec![grey(8)]),
-            ("Highlights", &mut g.highlights, -1.0..=1.0, (100.0, 0.0), 1, 0.0, vec![grey(235)]),
+            dark,
+            light,
             ("Saturation", &mut g.saturation, 0.0..=2.0, (50.0, 0.0), 1, 1.0, hues.to_vec()),
             ("Hue", &mut g.hue, -180.0..=180.0, (50.0 / 180.0, 50.0), 1, 0.0, hues.to_vec()),
         ]);

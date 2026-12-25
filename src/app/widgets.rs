@@ -3,8 +3,9 @@
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 
 use super::{ACCENT, App, Dialog, DragFiles, DragMedia, DragTimeline, Page, Sort};
-use crate::decode::is_generator;
-use crate::monitor::{Monitor, paint_fit};
+use crate::decode::is_made;
+use crate::project::{Rule, SmartBin, Test};
+use crate::monitor::{Fps, Monitor, paint_fit};
 
 /// Panels, the strips along their tops, and the bars above and below the page.
 pub const PANEL: Color32 = Color32::from_rgb(40, 40, 46);
@@ -459,6 +460,43 @@ pub fn dropped<T: std::any::Any + Send + Sync>(r: &egui::Response) -> Option<std
     r.dnd_hover_payload::<T>().and_then(|_| r.dnd_release_payload::<T>())
 }
 
+/// The name and rules of a smart bin.
+pub fn smart_bin_ui(ui: &mut egui::Ui, bin: &mut SmartBin) {
+    use super::settings::{RATES, choice, row};
+    row(ui, "Name", "", |ui| ui.text_edit_singleline(&mut bin.name));
+    row(ui, "Show clips that fit", "", |ui| {
+        ui.radio_value(&mut bin.any, false, "every rule");
+        ui.radio_value(&mut bin.any, true, "any rule");
+    });
+    let mut delete = None;
+    for (i, r) in bin.rules.iter_mut().enumerate() {
+        ui.push_id(i, |ui| ui.horizontal(|ui| {
+            ui.scope(|ui| { ui.set_max_width(80.0); choice(ui, "not", &mut r.not, &[(false, "is".into()), (true, "isn't".into())]) });
+            let tests = [Test::Video, Test::Sound, Test::Photo, Test::Used, Test::Name(String::new()), Test::Keywords(String::new()), Test::Size(1920), Test::Rate((25, 1))];
+            let names = ["a video", "sound only", "a photo", "on a timeline", "named", "with keyword", "at least", "at frame rate"];
+            let now = tests.iter().position(|t| std::mem::discriminant(t) == std::mem::discriminant(&r.test)).unwrap_or(0);
+            let mut to = now;
+            ui.scope(|ui| { ui.set_max_width(140.0); choice(ui, "test", &mut to, &names.iter().enumerate().map(|(i, n)| (i, n.to_string())).collect::<Vec<_>>()) });
+            if to != now {
+                r.test = tests[to].clone();
+            }
+            match &mut r.test {
+                Test::Name(s) | Test::Keywords(s) => _ = ui.add(egui::TextEdit::singleline(s).desired_width(150.0)),
+                Test::Size(n) => _ = choice(ui, "size", n, &[(1280, "HD 720".into()), (1920, "HD 1080".into()), (2560, "2.5K".into()), (3840, "4K".into())]),
+                Test::Rate(f) => _ = choice(ui, "rate", f, &RATES.map(|(a, b)| ((a, b), Fps(a as i64, b as i64).label()))),
+                _ => {}
+            }
+            if tool_button(ui, "-", false, "Remove this rule").clicked() {
+                delete = Some(i);
+            }
+        }));
+    }
+    delete.map(|i| bin.rules.remove(i));
+    if ui.button("+ Add Rule").clicked() {
+        bin.rules.push(Rule { not: false, test: Test::Video });
+    }
+}
+
 pub fn empty_state(ui: &egui::Ui, rect: Rect, title: &str, hint: &str) {
     let p = ui.painter_at(rect);
     let size = (rect.width() / 14.0).clamp(14.0, 26.0);
@@ -724,11 +762,11 @@ impl App {
         let mut delete = None;
         let mut relink = None;
         for (i, depth) in crate::project::bin_tree(&self.bin_parent) {
-            let count = self.media.iter().filter(|m| m.bin == i && !is_generator(&m.path)).count() + self.timelines.iter().filter(|t| t.bin == i).count();
+            let count = self.media.iter().filter(|m| m.bin == i && !is_made(&m.path)).count() + self.timelines.iter().filter(|t| t.bin == i).count();
             let label = format!("{}{}", "    ".repeat(depth), self.bins[i]);
-            let resp = ui.add_sized([ui.available_width(), 22.0], egui::Button::selectable(self.bin == i, label).right_text(RichText::new(count.to_string()).weak()));
+            let resp = ui.add_sized([ui.available_width(), 22.0], egui::Button::selectable(self.bin == i && self.smart_bin.is_none(), label).right_text(RichText::new(count.to_string()).weak()));
             if resp.clicked() {
-                self.bin = i;
+                (self.bin, self.smart_bin) = (i, None);
             }
             if let Some(m) = dropped::<DragMedia>(&resp) {
                 m.0.iter().for_each(|&m| self.media[m].bin = i);
@@ -767,7 +805,7 @@ impl App {
             let n = (1..).map(|n| format!("Bin {n}")).find(|n| !self.bins.contains(n)).unwrap();
             self.bins.push(n);
             self.bin_parent.push(parent);
-            self.bin = self.bins.len() - 1;
+            (self.bin, self.smart_bin) = (self.bins.len() - 1, None);
         }
         if let Some(i) = delete {
             let map = crate::project::remove_bin(&mut self.bins, &mut self.bin_parent, i);
@@ -781,6 +819,38 @@ impl App {
                 *b = map[*b]; // files still being read land in the right bin too
             }
             self.bin = map[self.bin.min(map.len() - 1)];
+        }
+        ui.add_space(6.0);
+        title(ui, "Smart Bins", |ui| {
+            if tool_button(ui, "+", false, "New smart bin: it fills itself with the clips that fit its rules").clicked() {
+                let name = (1..).map(|n| format!("Smart Bin {n}")).find(|n| !self.smart_bins.iter().any(|b| b.name == *n)).unwrap();
+                self.dialog = Some(Dialog::SmartBin { index: None, bin: SmartBin { name, rules: vec![Rule { not: false, test: Test::Video }], ..Default::default() } });
+            }
+        });
+        if self.smart_bins.is_empty() {
+            return;
+        }
+        let (used, mut delete) = (self.used_media(), None);
+        for (i, b) in self.smart_bins.iter().enumerate() {
+            let count = self.media.iter().zip(&used).filter(|(m, used)| !is_made(&m.path) && b.holds(&m.info, &m.name, &m.meta.keywords, **used)).count();
+            let resp = ui.add_sized([ui.available_width(), 22.0], egui::Button::selectable(self.smart_bin == Some(i), &b.name).truncate().right_text(RichText::new(count.to_string()).weak()));
+            if resp.clicked() {
+                self.smart_bin = Some(i);
+            }
+            let mut edit = resp.double_clicked();
+            resp.context_menu(|ui| {
+                edit |= ui.button("Edit Smart Bin…").clicked();
+                if ui.button("Delete Smart Bin").on_hover_text("The clips stay in their bins").clicked() {
+                    delete = Some(i);
+                }
+            });
+            if edit {
+                self.dialog = Some(Dialog::SmartBin { index: Some(i), bin: b.clone() });
+            }
+        }
+        if let Some(i) = delete {
+            self.smart_bins.remove(i);
+            self.smart_bin = None;
         }
     }
 
@@ -797,8 +867,8 @@ impl App {
 
     /// The clips the pool shows, in order: the open bin's that match the search, sorted.
     pub(super) fn pool_items(&self) -> Vec<usize> {
-        let needle = self.pool_search.to_lowercase();
-        let mut items: Vec<usize> = (0..self.media.len()).filter(|&i| self.in_pool(i, &needle)).collect();
+        let shown = self.pool_test();
+        let mut items: Vec<usize> = (0..self.media.len()).filter(|&i| shown(i)).collect();
         let m = |i: usize| &self.media[i].info;
         match self.pool_sort {
             Sort::Name => items.sort_by_key(|&i| self.media[i].name.to_lowercase()),
@@ -814,10 +884,24 @@ impl App {
         items
     }
 
-    /// Whether the pool shows an item: it's in the open bin and matches the search (`needle`, in lower case).
-    pub(super) fn in_pool(&self, i: usize, needle: &str) -> bool {
-        let Some(m) = self.media.get(i) else { return false };
-        m.bin == self.bin.min(self.bins.len() - 1) && !is_generator(&m.path) && (needle.is_empty() || m.name.to_lowercase().contains(needle) || m.meta.keywords.to_lowercase().contains(needle))
+    /// Whether the pool shows an item: it's in the open bin (or fits the open smart bin) and matches the search.
+    pub(super) fn pool_test(&self) -> impl Fn(usize) -> bool + '_ {
+        let (needle, bin) = (self.pool_search.to_lowercase(), self.bin.min(self.bins.len() - 1));
+        let smart = self.smart_bin.and_then(|i| self.smart_bins.get(i)).map(|b| (b, self.used_media()));
+        move |i| {
+            let Some(m) = self.media.get(i) else { return false };
+            let here = smart.as_ref().map_or(m.bin == bin, |(b, used)| b.holds(&m.info, &m.name, &m.meta.keywords, used[i]));
+            here && !is_made(&m.path) && (needle.is_empty() || m.name.to_lowercase().contains(&needle) || m.meta.keywords.to_lowercase().contains(&needle))
+        }
+    }
+
+    /// Which pool items are on a timeline.
+    fn used_media(&self) -> Vec<bool> {
+        let mut used = vec![false; self.media.len()];
+        for t in std::iter::once(&self.timeline).chain(self.timelines.iter().map(|t| &t.timeline)) {
+            t.video.iter().chain(&t.audio).flat_map(|t| &t.clips).for_each(|c| used[c.media] = true);
+        }
+        used
     }
 
     /// How many clips on the project's timelines use a pool item.
@@ -828,7 +912,8 @@ impl App {
     /// Media in the current bin. On the Media page a click loads the source viewer;
     /// on the Edit page a double-click does.
     pub(super) fn pool_ui(&mut self, ui: &mut egui::Ui, page: Page) {
-        let name = self.bins[self.bin.min(self.bins.len() - 1)].clone();
+        let smart = self.smart_bin.and_then(|i| self.smart_bins.get(i)).map(|b| b.name.clone());
+        let name = smart.clone().unwrap_or_else(|| self.bins[self.bin.min(self.bins.len() - 1)].clone());
         title(ui, &name, |ui| {
             {
                 if tool_button(ui, "⬇", false, "Import media (Ctrl+I)").clicked() {
@@ -857,7 +942,7 @@ impl App {
 
         let bin = self.bin.min(self.bins.len() - 1);
         let needle = self.pool_search.to_lowercase();
-        let tls: Vec<usize> = (0..self.timelines.len()).filter(|&i| self.timelines[i].bin == bin && (needle.is_empty() || self.timelines[i].name.to_lowercase().contains(&needle))).collect();
+        let tls: Vec<usize> = (0..self.timelines.len()).filter(|&i| smart.is_none() && self.timelines[i].bin == bin && (needle.is_empty() || self.timelines[i].name.to_lowercase().contains(&needle))).collect();
         let items = self.pool_items();
 
         let area = ui.available_rect_before_wrap();
@@ -889,6 +974,8 @@ impl App {
         if items.is_empty() && tls.is_empty() {
             let (title, hint) = if self.media.is_empty() {
                 ("No clips in media pool", "Add clips from Media Storage, or drop files here")
+            } else if smart.is_some() {
+                ("No clips here", "Nothing fits this smart bin's rules")
             } else {
                 ("No clips here", "Drag clips onto a bin to move them")
             };

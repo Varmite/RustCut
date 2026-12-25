@@ -22,6 +22,7 @@ mod mcp;
 mod mf;
 mod monitor;
 mod motion;
+mod nest;
 mod nvafx;
 mod player;
 mod project;
@@ -51,6 +52,9 @@ fn main() -> eframe::Result {
     }
     // Says "RustCut is open" to the installer (AppMutex in tools/installer.iss); Windows drops it when the program ends.
     let open = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("RustCutIsOpen")) };
+    // SAFETY: reads this thread's last error, which the call above set.
+    let second = open.is_ok() && unsafe { windows::Win32::Foundation::GetLastError() } == windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
+    app::ONLY_WINDOW.store(!second, std::sync::atomic::Ordering::Relaxed);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustCut")

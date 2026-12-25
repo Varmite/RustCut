@@ -219,9 +219,9 @@ impl App {
 }
 
 /// Write a render's captions beside it, never over another file. Returns what to tell the user.
-pub(super) fn write_beside(out: &Path, srt: &str) -> String {
+pub(super) fn write_beside(out: &Path, folder: bool, srt: &str) -> String {
     let same = |p: &PathBuf| !p.exists() || std::fs::read(p).is_ok_and(|b| b == srt.as_bytes());
-    let name = out.file_stem().unwrap_or_default().to_string_lossy();
+    let name = if folder { out.file_name() } else { out.file_stem() }.unwrap_or_default().to_string_lossy();
     let more = (2..).map(|n| out.with_file_name(format!("{name} ({n}).srt")));
     let path = std::iter::once(out.with_file_name(format!("{name}.srt"))).chain(more).find(same).unwrap();
     match std::fs::write(&path, srt) {

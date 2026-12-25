@@ -212,7 +212,7 @@ impl App {
                 let name_color = if selected { Color32::WHITE } else { Color32::from_gray(170) };
                 p.text(pos2(thumb.center().x, thumb.bottom() + 14.0), Align2::CENTER_CENTER, &e.project.name, FontId::proportional(13.0), name_color);
                 if self.manager.details {
-                    let info = format!("{} · {} clips · {}", ago(e.project.modified), e.project.media.iter().filter(|m| !crate::decode::is_generator(&m.path)).count(), e.project.timeline.clip_count());
+                    let info = format!("{} · {} clips · {}", ago(e.project.modified), e.project.media.iter().filter(|m| !crate::decode::is_made(&m.path)).count(), e.project.timeline.clip_count());
                     p.text(pos2(thumb.center().x, thumb.bottom() + 34.0), Align2::CENTER_CENTER, info, FontId::proportional(11.0), Color32::from_gray(120));
                 }
                 if resp.clicked() {
@@ -242,7 +242,7 @@ impl App {
                 crate::monitor::paint_fit(&p, t, thumb);
             }
             p.text(pos2(thumb.right() + 14.0, rect.center().y), Align2::LEFT_CENTER, &e.project.name, FontId::proportional(14.0), Color32::WHITE);
-            let info = format!("{} clips · {} on timeline · modified {}", e.project.media.iter().filter(|m| !crate::decode::is_generator(&m.path)).count(), e.project.timeline.clip_count(), ago(e.project.modified));
+            let info = format!("{} clips · {} on timeline · modified {}", e.project.media.iter().filter(|m| !crate::decode::is_made(&m.path)).count(), e.project.timeline.clip_count(), ago(e.project.modified));
             p.text(pos2(rect.right() - 16.0, rect.center().y), Align2::RIGHT_CENTER, info, FontId::proportional(12.0), Color32::from_gray(130));
             if resp.clicked() {
                 self.manager.selected = Some(e.id.clone());

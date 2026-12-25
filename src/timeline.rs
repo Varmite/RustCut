@@ -518,6 +518,13 @@ pub struct Track {
     pub color: Option<u8>,
 }
 
+impl Track {
+    /// What it does to its clips, without them, its looks and its locks.
+    pub fn setup(&self) -> Track {
+        Track { off: self.off, solo: self.solo, volume: self.volume, pan: self.pan, fx: self.fx.clone(), eq: self.eq.clone(), subtitle: self.subtitle.clone(), ..Track::default() }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Serialize, Deserialize)]
 pub enum Kind {
     Video,
@@ -581,7 +588,7 @@ pub fn forget_media(clips: &mut Clipboard, index: usize) {
 }
 
 /// What a track does to all of its sound.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackSound {
     pub fx: Vec<Fx>,
     pub eq: Option<crate::afx::Eq>,

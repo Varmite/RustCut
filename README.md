@@ -21,19 +21,19 @@ only, so it needs no administrator. Uninstalling leaves your projects where they
 
 ## What it does
 
-- **Media**: bins, thumbnails, skimming, relinking, several timelines in a project, live save with backups.
-- **Edit**: tracks for picture, sound and subtitles; trimming, rolling, slipping and sliding; speed changes and speed ramps with smooth
+- **Media**: bins, smart bins that fill themselves by rules, thumbnails, skimming, relinking, several timelines in a project, live save with backups.
+- **Edit**: tracks for picture, sound and subtitles; trimming, rolling, slipping and sliding, also from the keyboard; compound clips; an index of every clip and marker; speed changes and speed ramps with smooth
   slow motion; dynamic zoom; cutting at scene changes and removing silence; about 190 transitions, titles, generators and
   effects.
 - **Captions**: English speech is written down on your own PC, for the selected clips or the whole timeline, and becomes captions in
   the style you like: karaoke, highlighted words, one word at a time, and everything about them can be changed.
-- **Compose**: a node graph for each clip, with masks, keying, tracking, motion blur, keyframed slow motion with optical flow (Time Stretcher) and keyframes.
+- **Compose**: a node graph for each clip, with masks, keying, tracking, motion blur, keyframed slow motion with optical flow (Time Stretcher), trails and keyframes.
 - **Smart Mask**: draw over a person or thing and it's cut out and followed, on the Color and Compose pages. Two models to
   choose from: a fast one, and one that finds hair and soft edges up to 4K.
-- **Color**: automatic balance, matching one shot to another, wheels, curves, qualifiers, tracked windows, LUTs, scopes, effects on any node, an alpha output to cut backgrounds out, and serial, parallel and layer nodes.
+- **Color**: automatic balance, matching one shot to another, wheels, log wheels, midtone detail, curves, qualifiers, tracked windows, LUTs, scopes, effects on any node, an alpha output to cut backgrounds out, and serial, parallel and layer nodes.
 - **Sound**: a mixer, equalizers, sound effects, noise removal and loudness; music that ducks under speech, markers on
   the beats of a song, and clips lined up by their sound.
-- **Deliver**: a render queue with H.264, H.265, AV1, ProRes and DNxHR, up to 8K at 120 fps.
+- **Deliver**: a render queue with H.264, H.265, AV1, ProRes, DNxHR and image sequences, up to 8K at 120 fps. It's still there when you open RustCut again.
 - **AI control**: Claude, ChatGPT, Gemini and other AI apps can edit for you in the open window ([how](#connect-an-ai-app)).
 
 ![The Color page](docs/color.png)

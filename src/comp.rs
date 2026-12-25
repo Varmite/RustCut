@@ -70,6 +70,15 @@ impl Img {
         out.into_flattened()
     }
 
+    /// RGBA bytes with what's clear in it, as `from_rgba` takes them.
+    pub fn to_clear_rgba(&self) -> Vec<u8> {
+        let mut out = vec![[0u8; 4]; self.px.len()];
+        par_chunks(&mut out, self.w, |y, row| {
+            row.iter_mut().zip(&self.px[y * self.w..]).for_each(|(o, p)| *o = p.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
+        });
+        out.into_flattened()
+    }
+
     /// The colours by themselves as RGBA bytes, not darkened where they're half transparent, as a grade receives them.
     pub fn bare_rgba(&self) -> Vec<u8> {
         self.px.iter().flat_map(|p| {
@@ -109,9 +118,14 @@ impl Img {
 
     /// With a grade applied, transparency kept, and what the grade cuts out gone.
     pub fn graded(self, g: &Grade, t: i64) -> Img {
+        // Midtone detail looks at what's around each pixel. Beside a clear part that's not black: go on as the picture ends.
+        let r = self.h * 24 / 1080 + 1;
+        let around = (g.nodes().any(|n| n.detail != 0.0 && !n.off) && !self.solid()).then(|| blur(&self, r, r));
+        let row_of = |y: usize| around.as_ref().map(|a| &a.px[y * a.w..]);
         let mut rgba = vec![0u8; self.px.len() * 4];
         par_chunks(&mut rgba, self.w * 4, |y, row| {
-            for (o, p) in row.chunks_exact_mut(4).zip(&self.px[y * self.w..]) {
+            for (x, (o, p)) in row.chunks_exact_mut(4).zip(&self.px[y * self.w..]).enumerate() {
+                let p = if p[3] > 0.0 { p } else { row_of(y).map_or(p, |r| &r[x]) };
                 let a = if p[3] > 0.0 { p[3] } else { f32::INFINITY };
                 (0..3).for_each(|c| o[c] = ((p[c] / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
                 o[3] = 255;
@@ -584,6 +598,9 @@ pub struct Polygon {
     pub open: bool,
     /// Curves through the points instead of straight lines.
     pub smooth: bool,
+    /// With `smooth`: rounder curves that are drawn towards the points instead of going through them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spline: bool,
     pub xform: Xform,
     pub softness: f32,
     pub invert: bool,
@@ -591,7 +608,7 @@ pub struct Polygon {
 
 impl Default for Polygon {
     fn default() -> Self {
-        Self { points: Vec::new(), keys: BTreeMap::new(), open: true, smooth: false, xform: Xform::default(), softness: 0.0, invert: false }
+        Self { points: Vec::new(), keys: BTreeMap::new(), open: true, smooth: false, spline: false, xform: Xform::default(), softness: 0.0, invert: false }
     }
 }
 
@@ -648,6 +665,12 @@ impl Polygon {
             .map(|(i, t)| {
                 // Catmull-Rom: through every point, heading from the one before to the one after.
                 let (a, b, c, d) = (p(i + n - 1), p(i), p(i + 1), p(i + 2));
+                if self.spline {
+                    // A uniform cubic B-spline.
+                    let u = 1.0 - t;
+                    let k = [u * u * u, 3.0 * t * t * t - 6.0 * t * t + 4.0, -3.0 * t * t * t + 3.0 * t * t + 3.0 * t + 1.0, t * t * t];
+                    return place(std::array::from_fn(|j| (k[0] * a[j] + k[1] * b[j] + k[2] * c[j] + k[3] * d[j]) / 6.0));
+                }
                 place(std::array::from_fn(|j| 0.5 * (2.0 * b[j] + (c[j] - a[j]) * t + (2.0 * a[j] - 5.0 * b[j] + 4.0 * c[j] - d[j]) * t * t + (3.0 * b[j] - a[j] - 3.0 * c[j] + d[j]) * t * t * t)))
             })
             .collect()
@@ -868,6 +891,37 @@ pub enum Op {
         #[serde(default)]
         count: Option<Count>,
     },
+    /// The last frames of its input together, older ones weaker.
+    Trails {
+        /// How many older frames, how many frames lie between two of them, and each one's strength against the one after it.
+        echoes: f32,
+        spacing: f32,
+        strength: f32,
+        #[serde(default)]
+        mix: Mix,
+        /// Frames a second of the clip, below zero when it plays backwards. Only set while playing and rendering
+        /// (`Comp::paced`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fps: Option<(i64, i64)>,
+    },
+}
+
+/// How `Op::Trails` puts its frames together.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Mix {
+    #[default]
+    Average,
+    Lighten,
+    Behind,
+}
+
+/// The moments `Op::Trails` shows at `t`, the newest first.
+fn past(op: &Op, t: i64) -> impl Iterator<Item = i64> + use<> {
+    let (n, by, fps) = match op {
+        Op::Trails { echoes, spacing, fps, .. } => (echoes.round().clamp(0.0, 10.0) as i64, spacing.round().clamp(1.0, 4.0) as i64, fps.unwrap_or((30, 1))),
+        _ => (0, 1, (30, 1)),
+    };
+    (0..=n).map(move |k| t - k * by * SEC * fps.1 / fps.0)
 }
 
 /// What a Time Stretcher's frame numbers mean: frame 0 starts at `from`, and there are this many a second (as a fraction, below
@@ -958,6 +1012,11 @@ pub fn noise(x: u32, y: u32, seed: u32) -> f32 {
 }
 
 impl Op {
+    /// It shows its input at other moments than the one it's asked for.
+    fn other_times(&self) -> bool {
+        matches!(self, Op::Stretch { .. } | Op::Trails { .. })
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Op::MediaIn | Op::Clip { .. } => "Media In",
@@ -989,6 +1048,7 @@ impl Op {
             Op::Text(_) => "Text",
             Op::Smart(_) => "Smart Mask",
             Op::Stretch { .. } => "Time Stretcher",
+            Op::Trails { .. } => "Trails",
         }
     }
 
@@ -1001,7 +1061,7 @@ impl Op {
             Op::ChromaKey { .. } | Op::LumaKey { .. } | Op::Smart(_) => &["Input"],
             Op::ColorSpace(_) => &["Input", "Mask"],
             Op::Dissolve { .. } => &["Background", "Foreground"],
-            Op::MediaOut | Op::Transform(_) | Op::PlanarTransform { .. } | Op::Inspector(_) | Op::Fade(_) | Op::Stretch { .. } => &["Input"],
+            Op::MediaOut | Op::Transform(_) | Op::PlanarTransform { .. } | Op::Inspector(_) | Op::Fade(_) | Op::Stretch { .. } | Op::Trails { .. } => &["Input"],
             Op::Merge { .. } => &["Background", "Foreground", "Mask"],
             Op::Blur { .. } | Op::ColorCorrect { .. } => &["Input", "Mask"],
             Op::Tracker(_) | Op::PlanarTracker(_) => &["Background", "Foreground"],
@@ -1056,6 +1116,7 @@ impl Op {
             Op::Grain { amount, size } => vec![p("Amount", amount, 0.0, 0.5), p("Size", size, 1.0, 8.0)],
             Op::Dissolve { mix } => vec![p("Mix", mix, 0.0, 1.0)],
             Op::Stretch { frame, .. } => vec![p(FRAME, frame, -1e6, 1e6)],
+            Op::Trails { echoes, spacing, strength, .. } => vec![p("Echoes", echoes, 0.0, 10.0), p("Spacing", spacing, 1.0, 4.0), p("Strength", strength, 0.0, 1.0)],
             Op::Fx(f) => {
                 let Some(s) = f.spec() else { return vec![] };
                 // A file edited by hand, or from a version whose effect had fewer settings, gets the defaults.
@@ -1126,6 +1187,7 @@ impl Op {
             ("Generate", Op::Text(crate::text::Text::default())),
             ("Matte", Op::Smart(crate::smart::SmartMask::default())),
             ("Time", Op::Stretch { frame: 0.0, fill: Fill::Flow, count: None }),
+            ("Time", Op::Trails { echoes: 5.0, spacing: 1.0, strength: 0.6, mix: Mix::Average, fps: None }),
         ];
         let effects = fx::SPECS.iter().filter(|s| matches!(s.group, Group::Filter | Group::Generator));
         all.extend(effects.map(|s| (if s.group == Group::Generator { "Generate" } else { s.cat }, Op::Fx(Fx::new(s)))));
@@ -1759,7 +1821,7 @@ impl Comp {
             }
             match &n.op {
                 Op::MediaIn => true,
-                Op::MediaOut | Op::Merge { .. } | Op::Blur { .. } | Op::ColorCorrect { .. } | Op::Invert | Op::Sharpen { .. } | Op::Glow { .. } | Op::Vignette { .. } | Op::Grain { .. } | Op::ColorSpace(_) | Op::Stretch { .. } => input(0),
+                Op::MediaOut | Op::Merge { .. } | Op::Blur { .. } | Op::ColorCorrect { .. } | Op::Invert | Op::Sharpen { .. } | Op::Glow { .. } | Op::Vignette { .. } | Op::Grain { .. } | Op::ColorSpace(_) | Op::Stretch { .. } | Op::Trails { .. } => input(0),
                 Op::Dissolve { .. } => input(0) && input(1),
                 Op::Inspector(f) => *f == ClipFx::default() && n.anim.is_empty() && input(0),
                 Op::Fx(f) => f.spec().is_none_or(|s| s.group == Group::Filter && s.opaque) && input(0),
@@ -1822,7 +1884,22 @@ impl Comp {
     }
 
     fn leads_to_stretch(&self, id: u32) -> bool {
-        self.nodes.iter().any(|n| matches!(n.op, Op::Stretch { .. }) && !n.off && self.depends(id, n.id))
+        self.nodes.iter().any(|n| n.op.other_times() && !n.off && self.depends(id, n.id))
+    }
+
+    pub fn has_trails(&self) -> bool {
+        self.nodes.iter().any(|n| matches!(n.op, Op::Trails { .. }))
+    }
+
+    /// With the clip's frame rate (below zero: it plays backwards) told to every Trails node.
+    pub fn paced(&self, rate: (i64, i64)) -> Comp {
+        let mut c = self.clone();
+        for n in &mut c.nodes {
+            if let Op::Trails { fps, .. } = &mut n.op {
+                *fps = Some(rate);
+            }
+        }
+        c
     }
 
     fn shown_by(&self, target: Option<u32>) -> Option<u32> {
@@ -1863,10 +1940,10 @@ impl Comp {
         id
     }
 
-    /// Without Time Stretchers, for a clip that's frozen anyway.
+    /// Without Time Stretchers and trails, for a clip that's frozen anyway.
     pub fn unstretched(&self) -> Comp {
         let mut c = self.clone();
-        c.nodes.iter_mut().filter(|n| matches!(n.op, Op::Stretch { .. })).for_each(|n| n.off = true);
+        c.nodes.iter_mut().filter(|n| n.op.other_times()).for_each(|n| n.off = true);
         c
     }
 
@@ -1911,6 +1988,12 @@ impl Comp {
             Op::Stretch { .. } if !n.off => {
                 if let Some(i) = n.inputs[0] {
                     self.ask(i, self.moment(n, at), self.fills(n, i), out, seen, depth + 1);
+                }
+                return;
+            }
+            Op::Trails { .. } if !n.off => {
+                if let Some(i) = n.inputs[0] {
+                    past(&n.op_at(at), at).for_each(|m| self.ask(i, m, false, out, seen, depth + 1));
                 }
                 return;
             }
@@ -1966,8 +2049,7 @@ impl Comp {
         let (at, pair) = (self.moment(node, t), self.fills(node, i));
         let get = |t: i64, second: bool| self.eval(i, given, t, &mut self.pictures(given, i, at, pair, second), depth + 1);
         // shortcut: files with other frame rates than the clip's own go by its frames; pair them one by one if that's seen.
-        let from = |p: &&Pic| self.nodes.iter().any(|n| (if p.node.is_none() { n.op == Op::MediaIn } else { p.node == Some(n.id) }) && self.depends(i, n.id));
-        let pic = given.pics.iter().filter(|p| (p.at, p.pair) == (at, pair) && !self.leads_to_stretch(i)).filter(from).min_by_key(|p| p.node);
+        let pic = self.fed(given, i, at, pair);
         // Straight from the file: no need to turn both frames into numbers first.
         if let Some(Pic { img: Source::Raw(a), next: Some((Source::Raw(b), _, k)), .. }) = pic
             && self.node(i).is_some_and(|n| matches!(n.op, Op::MediaIn | Op::Clip { .. }))
@@ -1980,6 +2062,40 @@ impl Comp {
             Some((start, None)) => Rc::unwrap_or_clone(get(start, false)),
             Some((start, Some((_, next, k)))) => flow::between(&*get(start, false), &*get(*next, true), *k, *fill),
         }
+    }
+
+    /// The picture at `at` that node `i` is made from. None behind a node that needs the exact moment.
+    fn fed<'a, 'b>(&self, given: &'a Given<'b>, i: u32, at: i64, pair: bool) -> Option<&'a Pic<'b>> {
+        let from = |p: &&Pic| self.nodes.iter().any(|n| (if p.node.is_none() { n.op == Op::MediaIn } else { p.node == Some(n.id) }) && self.depends(i, n.id));
+        given.pics.iter().filter(|p| (p.at, p.pair) == (at, pair) && !self.leads_to_stretch(i)).filter(from).min_by_key(|p| p.node)
+    }
+
+    /// What Trails gives at `t`.
+    fn trails(&self, node: &Node, op: &Op, given: &Given, t: i64, depth: usize) -> Img {
+        let mut out = Img::new(given.w, given.h);
+        let (Some(i), Op::Trails { strength, mix, .. }) = (node.inputs[0].filter(|&i| self.gives(i, 0)), op) else { return out };
+        let (w, mut sum) = (given.w, 0.0);
+        for (k, m) in past(op, t).enumerate() {
+            // Its look goes by that frame's own start, as it did when it was the newest.
+            let start = self.fed(given, i, m, false).map_or(m, |p| p.start);
+            let img = self.eval(i, given, start, &mut self.pictures(given, i, m, false, false), depth + 1);
+            let (s, px) = (strength.clamp(0.0, 1.0).powi(k as i32), &img.px);
+            par_rows(&mut out.px, w, |y, row| {
+                for (o, p) in row.iter_mut().zip(&px[y * w..]) {
+                    let left = 1.0 - o[3];
+                    *o = std::array::from_fn(|c| match mix {
+                        Mix::Average => o[c] + p[c] * s,
+                        Mix::Lighten => o[c].max(p[c] * s),
+                        Mix::Behind => o[c] + p[c] * s * left,
+                    });
+                }
+            });
+            sum += s;
+        }
+        if *mix == Mix::Average {
+            par_rows(&mut out.px, given.w, |_, row| row.iter_mut().for_each(|p| *p = p.map(|v| v / sum)));
+        }
+        out
     }
 
     /// What arrives at input `k` of node `id`: what a tracker sees.
@@ -2050,8 +2166,8 @@ impl Comp {
         let blank = || Img::new(w, h);
         let Some(node) = self.node(id).filter(|_| depth < 64) else { return Rc::new(blank()) };
         let plugged = |i: &u32| self.gives(*i, 0);
-        // What comes into a Time Stretcher is from other moments.
-        let taken = if matches!(node.op, Op::Stretch { .. }) && !node.off { &[] } else { &node.inputs[..] };
+        // What comes into these is from other moments.
+        let taken = if node.op.other_times() && !node.off { &[] } else { &node.inputs[..] };
         let mut inputs: Vec<Option<Rc<Img>>> = taken.iter().map(|i| i.filter(plugged).map(|i| self.eval(i, given, t, done, depth + 1))).collect();
         let mut input = |k: usize| inputs.get_mut(k).and_then(Option::take);
         // Input 0 is always connected or blank.
@@ -2064,6 +2180,7 @@ impl Comp {
             Op::MediaIn | Op::Clip { .. } => blank(), // `render_with` put it in `done`
             Op::MediaOut => take(),
             Op::Stretch { .. } => self.stretched(node, given, t, depth),
+            Op::Trails { .. } => self.trails(node, &op, given, t, depth),
             Op::Fx(f) if node.inputs.is_empty() => fx::render(f, &blank(), t),
             Op::Fx(f) => {
                 filtered(take(), input(1), |src| if node.shutter > 0 && op.moves() { self.moved(node, Rc::new(src), t) } else { fx::render(f, &src, t) })
@@ -2632,6 +2749,8 @@ mod tests {
         assert!((area(&Polygon { softness: 0.2, ..square.clone() }, 0, &[]).0 - 0.25).abs() < 0.01, "a soft edge keeps the size");
         assert!((area(&Polygon { xform: Xform { size: 0.5, ..Default::default() }, ..square.clone() }, 0, &[]).0 - 0.0625).abs() < 1e-3);
         let round = area(&Polygon { smooth: true, ..square.clone() }, 0, &[]).0;
+        let soft = area(&Polygon { smooth: true, spline: true, ..square.clone() }, 0, &[]).0;
+        assert!(soft > 0.0 && soft < area(&square, 0, &[]).0 && soft < round, "{soft} {round}");
         assert!(round > 0.26 && round < 0.4, "curves bulge past the straight sides: {round}");
         assert_eq!(area(&Polygon { open: true, ..square.clone() }, 0, &[]).0, 1.0, "nothing is hidden while it's drawn");
         // Moving, its edges smear and its size stays.

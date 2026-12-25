@@ -11,7 +11,7 @@ use crate::player::{Frame, Player, Program};
 use crate::timeline::SEC;
 
 /// Frame rate as a fraction, with the frame/time conversions the UI needs.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Fps(pub i64, pub i64);
 
 impl Fps {

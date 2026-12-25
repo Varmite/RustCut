@@ -15,6 +15,7 @@ mod effects;
 mod eq;
 mod gallery;
 mod icons;
+mod index;
 mod grading;
 mod keymap;
 mod listen;
@@ -45,7 +46,7 @@ use crate::audio::Audio;
 use crate::cache::{self, CACHE};
 use crate::comp::{Comp, Node};
 use crate::grade::Grade;
-use crate::decode::{AUDIO_EXTS, Decoder, IMAGE_EXTS, VIDEO, VIDEO_EXTS, VideoOut, is_generator, is_media};
+use crate::decode::{AUDIO_EXTS, Decoder, IMAGE_EXTS, VIDEO, VIDEO_EXTS, VideoOut, is_generator, is_made, is_media};
 use crate::mf::{self, Gpu, Info};
 use crate::monitor::{Fps, Monitor};
 use crate::player::{Frame, Layer, Program, Seg, Stack};
@@ -152,6 +153,8 @@ pub struct Panels {
     sound_pool: bool,
     sound_meters: bool,
     sound_inspector: bool,
+    /// Edit page: the list of clips and markers.
+    index: bool,
     render: bool,
     queue: bool,
     /// Deliver page: video, audio or file settings.
@@ -179,6 +182,7 @@ impl Default for Panels {
             sound_pool: false,
             sound_meters: true,
             sound_inspector: false,
+            index: false,
             render: true,
             queue: true,
             render_tab: 0,
@@ -272,6 +276,8 @@ pub enum Dialog {
     RenameProject { id: String, name: String },
     DeleteProject { id: String, name: String },
     RenameBin { index: usize, name: String },
+    /// A smart bin's name and rules. None: a new one.
+    SmartBin { index: Option<usize>, bin: project::SmartBin },
     /// A timeline marker's name, note and colour.
     EditMarker { index: usize, m: crate::timeline::Marker },
     /// Name a new timeline (`index` None), which starts with the pool items `media`, or rename one.
@@ -330,6 +336,9 @@ pub struct Manager {
     pub details: bool,
 }
 
+/// No other RustCut was open when this one started. Only then it keeps the render queue: two would overwrite each other's.
+pub static ONLY_WINDOW: AtomicBool = AtomicBool::new(true);
+
 pub struct App {
     library: Library,
     manager: Manager,
@@ -345,6 +354,9 @@ pub struct App {
 
     bins: Vec<String>,
     bin_parent: Vec<usize>,
+    smart_bins: Vec<project::SmartBin>,
+    /// The smart bin the pool shows. `bin` stays the one new files and timelines go to.
+    smart_bin: Option<usize>,
     /// Every timeline in the project; `self.timeline` is the open one (`timelines[current_tl]`, whose
     /// own content is kept empty while it's open). Undo history is kept per timeline in `tl_undo`.
     timelines: Vec<project::NamedTimeline>,
@@ -408,6 +420,9 @@ pub struct App {
     dest: [Option<usize>; 2],
     /// The empty stretch of a track last clicked (`App::gap`).
     gap_sel: Option<(Kind, usize, i64, i64)>,
+    /// The edit picked to be trimmed with keys, read through `App::edit_point`.
+    edit_point: Option<(effects::CutRef, cutting::Side)>,
+    index_search: String,
     /// The zoom that Zoom to Fit goes back to when it's used again.
     zoom_back: Option<f64>,
     /// Where the playhead was when the selection last followed it (`Prefs::follow_selection`).
@@ -559,6 +574,8 @@ pub struct App {
     /// The render running now: progress, its length, and the flag that stops it.
     render: Option<(Arc<AtomicI64>, i64, std::time::Instant, Arc<AtomicBool>)>,
     jobs: Vec<deliver::Job>,
+    /// What the queue was when it was last written (`keep_queue`).
+    queue_seen: u64,
     /// Start the next waiting job when one finishes.
     queue_running: bool,
     /// Being typed on the Deliver page.
@@ -571,6 +588,8 @@ pub struct App {
     render_clips: bool,
 
     tx: Sender<Msg>,
+    /// A timeline to open once nothing is being drawn any more, and where to go in it.
+    go_to: Option<(usize, Option<i64>)>,
     /// Audio peaks per file for timeline waveforms (`WAVE_RATE` a second, 0..255); empty while reading.
     waves: HashMap<PathBuf, Arc<Vec<u8>>>,
     rx: Receiver<Msg>,
@@ -652,6 +671,7 @@ impl App {
             renderer: cache::Renderer::new(ctx.clone()),
             keymap: keymap::Keymap::load(&library.root),
             keymap_ed: keymap::Editor::default(),
+            go_to: None,
             waves: HashMap::new(),
             manager: Manager { entries: Vec::new(), thumbs: HashMap::new(), selected: None, search: String::new(), list_view: false, tile: 230.0, by_name: false, details: false },
             library,
@@ -662,6 +682,8 @@ impl App {
             saving: None,
             bins: vec!["Master".into()],
             bin_parent: vec![0],
+            smart_bins: Vec::new(),
+            smart_bin: None,
             timelines: vec![project::NamedTimeline::new("Timeline 1", 0)],
             current_tl: 0,
             tl_undo: vec![Default::default()],
@@ -755,6 +777,8 @@ impl App {
             cut_sel: None,
             dest: [Some(0); 2],
             gap_sel: None,
+            edit_point: None,
+            index_search: String::new(),
             zoom_back: None,
             followed: 0,
             vol_key: None,
@@ -782,7 +806,8 @@ impl App {
             node_mon: Monitor::new(&ctx, "node-viewer"),
             render_name: String::new(),
             render: None,
-            jobs: Vec::new(),
+            jobs: deliver::saved_jobs(&Library::default_root()),
+            queue_seen: 0,
             queue_running: false,
             preset_name: String::new(),
             render_range: false,
@@ -887,7 +912,8 @@ impl App {
     /// The first picture on the timeline, else the first pool item: sets the timeline's rate and thumbnail.
     fn first_media(&self) -> Option<usize> {
         // Titles and generators have no size or rate of their own: they take the timeline's.
-        let real = |m: usize| !is_generator(&self.media[m].path);
+        // Nor has a compound clip without a picture.
+        let real = |m: usize| !is_generator(&self.media[m].path) && (crate::nest::id(&self.media[m].path).is_none() || self.media[m].info.has_video());
         let firsts = self.timeline.video.iter().filter_map(|t| t.clips.iter().find(|c| real(c.media)));
         firsts.min_by_key(|c| c.start).map(|c| c.media).or_else(|| (0..self.media.len()).find(|&m| real(m)))
     }
@@ -930,7 +956,7 @@ impl App {
             bins: self.bins.clone(),
             bin_parent: self.bin_parent.clone(),
             media: (self.media.iter())
-                .map(|m| MediaRef { path: m.path.clone(), name: m.name.clone(), bin: m.bin, info: m.info.clone(), meta: m.meta.clone() })
+                .map(|m| MediaRef { path: crate::nest::saved(&m.path), name: m.name.clone(), bin: m.bin, info: m.info.clone(), meta: m.meta.clone() })
                 .collect(),
             timeline: self.timeline.clone(),
             timelines: {
@@ -940,6 +966,7 @@ impl App {
             },
             current: self.current_tl,
             stills: self.stills.clone(),
+            smart_bins: self.smart_bins.clone(),
         }
     }
 
@@ -1038,6 +1065,7 @@ impl App {
         }
         self.bins = p.bins.clone();
         self.bin_parent = p.bin_parent.clone();
+        self.smart_bins = p.smart_bins.clone();
         self.timelines = p.timelines.clone();
         self.current_tl = p.current;
         self.stills = p.stills.clone();
@@ -1054,7 +1082,7 @@ impl App {
                 meta: m.meta.clone(),
                 thumb: None,
                 thumb_px: None,
-                offline: !is_generator(&m.path) && !m.path.exists(),
+                offline: !is_made(&m.path) && !m.path.exists(),
             })
             .collect();
         let count = self.media.len();
@@ -1072,7 +1100,7 @@ impl App {
             }
         }
         self.restore_view();
-        for path in self.media.iter().map(|m| m.path.clone()).filter(|p| !is_generator(p)).collect::<Vec<_>>() {
+        for path in self.media.iter().map(|m| m.path.clone()).filter(|p| !is_made(p)).collect::<Vec<_>>() {
             self.probes.remove(&path); // refresh thumbnails from disk
             self.request_probe(&path);
         }
@@ -1081,6 +1109,7 @@ impl App {
         self.created = p.created;
         self.open = Some(id.to_owned());
         self.page = if self.media.is_empty() { Page::Media } else { Page::Edit };
+        self.refresh_nests();
         // Baseline for "Edited": what's loaded now (minus anything dropped as invalid above).
         self.saved = Some(Project { modified: p.modified, ..self.to_project() });
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} - RustCut", self.project_name)));
@@ -1111,6 +1140,8 @@ impl App {
         self.source_marks = (None, None);
         self.bins = vec!["Master".into()];
         self.bin_parent = vec![0];
+        (self.smart_bins, self.smart_bin) = Default::default();
+        self.index_search.clear();
         self.timelines = vec![project::NamedTimeline::new("Timeline 1", 0)];
         self.current_tl = 0;
         self.tl_undo = vec![Default::default()];
@@ -1243,13 +1274,13 @@ impl App {
 
     /// The clips picked in the media pool, as far as it shows them.
     fn pool_selected(&self) -> Vec<usize> {
-        let needle = self.pool_search.to_lowercase();
+        let shown = self.pool_test();
         match self.selected_media.filter(|&i| i < self.media.len()) {
             Some(i) if self.pool_sel.contains(&i) => self.pool_sel.clone(),
             i => i.into_iter().collect(),
         }
         .into_iter()
-        .filter(|&i| self.in_pool(i, &needle))
+        .filter(|&i| shown(i))
         .collect()
     }
 
@@ -1281,6 +1312,7 @@ impl App {
         }
         self.selected_media = None;
         self.selection.clear();
+        self.refresh_nests();
     }
 
     /// What the timeline viewer of this page shows.
@@ -1343,6 +1375,11 @@ impl App {
             // shortcut: a fresh Arc per call makes cache::key re-hash the comp; memo by content if it shows in profiles.
             // A held frame stays the one it is.
             let look = look.map(|l| if c.rate.speed == 0.0 && l.stretches(view) { Arc::new(l.unstretched()) } else { l });
+            let look = look.map(|l| if l.has_trails() {
+                let m = &self.media[c.media];
+                let f = if is_generator(&m.path) { fps } else { Fps::of(&m.info) };
+                Arc::new(l.paced((if c.rate.speed < 0.0 { -f.0 } else { f.0 }, f.1)))
+            } else { l });
             let comp = match c.look_fade() {
                 [0, 0, 0, 0] => look.clone(),
                 f => Some(Arc::new(look.as_deref().cloned().unwrap_or_default().with_fade(f))),
@@ -1362,14 +1399,14 @@ impl App {
             let m = &self.media[c.media];
             let same_shape = (m.info.width as f32 / m.info.height.max(1) as f32 / shape - 1.0).abs() < 0.01;
             // One node on its own (Compose page) hides the tracks below, so it can be judged by itself.
-            viewing(&c.comp).is_some() || c.blend == crate::comp::Blend::Normal && !c.adjust && !is_generator(&m.path) && same_shape && c.comp.as_ref().is_none_or(|c| c.is_opaque()) && c.grade.as_ref().is_none_or(|g| !g.cuts())
+            viewing(&c.comp).is_some() || c.blend == crate::comp::Blend::Normal && !c.adjust && !is_made(&m.path) && same_shape && c.comp.as_ref().is_none_or(|c| c.is_opaque()) && c.grade.as_ref().is_none_or(|g| !g.cuts())
         };
         let picture = |s: &Span| {
             let nothing = Layer::default;
             match &s.layers[..] {
                 [] => return Seg { src_out: s.len, ..Seg::default() },
                 // One clip with nothing under it plays straight from its file.
-                [Shown { clip: Some(c), cut: None }] if !c.adjust && c.comp.as_ref().is_none_or(|c| c.clips().next().is_none() && !c.stretches(None) && !c.stretches(node)) && c.rate.is_normal() && !is_generator(&self.media[c.media].path) => return seg(c, s.start, s.len),
+                [Shown { clip: Some(c), cut: None }] if !c.adjust && c.comp.as_ref().is_none_or(|c| c.clips().next().is_none() && !c.stretches(None) && !c.stretches(node)) && c.rate.is_normal() && !is_made(&self.media[c.media].path) => return seg(c, s.start, s.len),
                 _ => {}
             }
             let layer = |c: &Clip| Layer { seg: seg(c, s.start, s.len), adjust: c.adjust, blend: c.blend, from: None };
@@ -1509,6 +1546,9 @@ impl App {
         if is_generator(&path) {
             return self.status = "A title or generator has no source to open".into();
         }
+        if is_made(&path) {
+            return self.status = "Open the compound clip (double-click it) to see what's in it".into();
+        }
         if self.source.as_ref() != Some(&path) {
             self.request_probe(&path);
             self.source = Some(path);
@@ -1544,7 +1584,12 @@ impl App {
 
     pub fn undo(&mut self) {
         if let Some(t) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.timeline, t));
+            let now = std::mem::replace(&mut self.timeline, t);
+            if self.loops() {
+                self.undo.push(std::mem::replace(&mut self.timeline, now));
+                return self.status = "Undo would put this timeline inside itself; take it out of the compound clip first".into();
+            }
+            self.redo.push(now);
             self.timeline.solo.0 = false;
             self.status = "Undo".into();
         }
@@ -1552,7 +1597,12 @@ impl App {
 
     pub fn redo(&mut self) {
         if let Some(t) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.timeline, t));
+            let now = std::mem::replace(&mut self.timeline, t);
+            if self.loops() {
+                self.redo.push(std::mem::replace(&mut self.timeline, now));
+                return self.status = "Redo would put this timeline inside itself; take it out of the compound clip first".into();
+            }
+            self.undo.push(now);
             self.timeline.solo.0 = false;
             self.status = "Redo".into();
         }
@@ -1606,6 +1656,9 @@ impl App {
 
     /// Move the selected clips by whole frames.
     pub fn nudge(&mut self, frames: i64) {
+        if let Some(e) = self.edit_point() {
+            return self.nudge_edit(e, frames);
+        }
         let Some(&first) = self.selection.first() else { return };
         let fps = self.fps();
         let before = self.timeline.clone();
@@ -1643,6 +1696,9 @@ impl App {
         if self.clip_board.is_empty() {
             return self.status = format!("Copy clips first ({})", self.keymap.label("copy"));
         }
+        if self.clip_board.iter().any(|c| self.holds_this(c.2.media)) {
+            return self.status = "A compound clip can't be put inside itself".into();
+        }
         let before = self.timeline.clone();
         let at = self.fps().snap(self.timeline_mon.playhead);
         self.timeline.solo.0 = false;
@@ -1673,7 +1729,7 @@ impl App {
     pub fn match_frame(&mut self) {
         let t = self.timeline_mon.playhead;
         // Subtitles, titles and generators have no source: the picture under them does.
-        let filmed = |r: &ClipRef| self.timeline.get(*r).is_some_and(|c| !c.disabled && !is_generator(&self.media[c.media].path));
+        let filmed = |r: &ClipRef| self.timeline.get(*r).is_some_and(|c| !c.disabled && !is_made(&self.media[c.media].path));
         let shown = self.timeline.video.iter().enumerate().rev().filter(|(_, t)| !t.off && !t.no_auto);
         let picture = shown.filter_map(|(i, _)| self.timeline.at(Kind::Video, i, t)).find(filmed);
         let r = self.selection.iter().copied().find(|&r| self.timeline.get(r).is_some_and(|c| c.start <= t && t < c.end())).or(picture).or_else(|| self.timeline.clip_at(t));
@@ -1681,7 +1737,7 @@ impl App {
             return self.status = "No clip at the playhead".into();
         };
         let path = self.media[c.media].path.clone();
-        let none = is_generator(&path);
+        let none = is_made(&path);
         self.load_source(path);
         if none {
             return; // the source viewer keeps its clip and marks
@@ -1782,7 +1838,12 @@ impl App {
 
     /// In to Out on the timeline, which Delete, Cut and Copy work on while nothing is selected.
     pub fn marked_range(&self) -> Option<(i64, i64)> {
-        self.timeline.mark_in.zip(self.timeline.mark_out).filter(|&(a, b)| a < b && self.selection.is_empty() && self.cut_sel.is_none() && self.gap().is_none())
+        self.timeline.mark_in.zip(self.timeline.mark_out).filter(|&(a, b)| a < b && self.selection.is_empty() && self.cut_sel.is_none() && self.gap().is_none() && self.edit_point().is_none())
+    }
+
+    /// Nothing but clips is picked any more.
+    fn let_go(&mut self) {
+        (self.cut_sel, self.vol_key, self.gap_sel, self.edit_point) = (None, None, None, None);
     }
 
     /// The selected gap, while it's still there and nothing else is selected.
@@ -2005,7 +2066,7 @@ impl App {
         let on = self.selection.first().copied().or_else(|| self.timeline.clip_at(t)).map(|r| (r.kind, r.track));
         let Some(on) = on.or_else(|| self.timeline.auto_tracks().first().copied()) else { return };
         self.timeline.solo.0 = false;
-        (self.cut_sel, self.vol_key, self.gap_sel) = (None, None, None);
+        self.let_go();
         self.selection = self.timeline.tracks(on.0)[on.1].clips.iter().filter(|c| c.start >= t).map(|c| ClipRef { kind: on.0, track: on.1, start: c.start }).collect();
         self.selection.retain(|r| !self.timeline.tracks(r.kind)[r.track].locked);
     }
@@ -2095,6 +2156,10 @@ impl App {
                         self.relinked(&path, &info);
                     }
                     self.probes.insert(path, Probe::Ok { info, thumb, px });
+                }
+                // A compound clip isn't a file that comes back: forget it, so it's tried again later.
+                Msg::Probed(path, Err(_)) if crate::nest::id(&path).is_some() => {
+                    self.probes.remove(&path);
                 }
                 Msg::Probed(path, Err(e)) => {
                     for m in self.media.iter_mut().filter(|m| m.path == path) {
@@ -2273,7 +2338,7 @@ impl App {
             "select_all" | "select_forward" | "select_backward" | "select_at" | "deselect" => {
                 self.timeline.solo.0 = false;
                 self.pool_focus = None; // what's picked next is on the timeline
-                (self.cut_sel, self.vol_key, self.gap_sel) = (None, None, None);
+                self.let_go();
                 let t = self.timeline_mon.playhead;
                 self.selection = match id {
                     "select_all" => (self.timeline.auto_tracks().into_iter())
@@ -2323,6 +2388,7 @@ impl App {
                 }
             }
             "extend_edit" => self.extend_edit(),
+            "select_edit" | "edit_side" => self.pick_edit(id == "edit_side"),
             "goto_time" => self.time_entry = Some((self.source_active(), String::new())),
             "trim_start" | "trim_end" => self.trim_to_playhead(id == "trim_start"),
             "nudge_left" => self.nudge(-1),
@@ -2330,6 +2396,9 @@ impl App {
             "nudge_left_5" => self.nudge(-5),
             "nudge_right_5" => self.nudge(5),
             "transcribe" => self.open_transcribe(),
+            "new_compound" => self.new_compound(),
+            "open_compound" => self.open_compound(),
+            "decompose" => self.decompose(),
             "join" => {
                 let (before, t) = (self.timeline.clone(), self.timeline_mon.playhead);
                 // With nothing selected: the cuts at the playhead.
@@ -2566,7 +2635,8 @@ impl App {
                 if ui.add(egui::Button::new("Join Clips").shortcut_text(self.keymap.label("join"))).on_hover_text("Take back cuts that change nothing (shown dashed): between the selected clips, or at the playhead").clicked() {
                     self.run_action("join", &ctx);
                 }
-                for (id, text, tip) in [("trim_start", "Trim Start to Playhead", "Clips after it close up"), ("trim_end", "Trim End to Playhead", "Clips after it close up"), ("extend_edit", "Extend Edit to Playhead", "The nearest cut or clip end moves to the playhead; nothing else moves"), ("clip_duration", "Change Clip Duration…", "Type how long the selected clips should last")] {
+                self.compound_menu(ui);
+                for (id, text, tip) in [("trim_start", "Trim Start to Playhead", "Clips after it close up"), ("trim_end", "Trim End to Playhead", "Clips after it close up"), ("extend_edit", "Extend Edit to Playhead", "The nearest cut or clip end moves to the playhead; nothing else moves"), ("select_edit", "Select Nearest Edit Point", "Then the nudge keys and Extend Edit trim it. With the Trim tool one side alone moves what follows along"), ("edit_side", "Change Edit Point's Side", "Both sides, only the clip before it, only the clip after it"), ("clip_duration", "Change Clip Duration…", "Type how long the selected clips should last")] {
                     if ui.add(egui::Button::new(text).shortcut_text(self.keymap.label(id))).on_hover_text(tip).clicked() {
                         self.run_action(id, &ctx);
                     }
@@ -2751,6 +2821,9 @@ impl App {
                 Page::Edit | Page::Sound => {
                     flip(ui, "pool", "Media Pool", if self.page == Page::Edit { &mut self.show_pool } else { &mut p.sound_pool });
                     flip(ui, "fx", "Effects", &mut self.effects.on);
+                    if self.page == Page::Edit {
+                        flip(ui, "queue", "Index", &mut p.index);
+                    }
                 }
                 Page::Compose => {
                     flip(ui, "pool", "Media Pool", &mut p.comp_pool);
@@ -2856,7 +2929,9 @@ impl App {
         let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(egui::Frame::new().inner_margin(margin)).show(ctx, |ui| {
             let back = ui.painter().add(egui::Shape::Noop); // the window itself, once its size is known
             ui.set_width(340.0);
-            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            // On a button that was reached with Tab, Enter presses that one.
+            let on_button = ui.memory(|m| m.focused().is_some()) && !ui.ctx().text_edit_focused();
+            let enter = !on_button && ui.input(|i| i.key_pressed(Key::Enter));
             let buttons = |ui: &mut egui::Ui, ok: &str| -> (bool, bool) {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -2954,6 +3029,22 @@ impl App {
                     }
                     done |= cancel;
                 }
+                Dialog::SmartBin { index, bin } => {
+                    ui.set_width(480.0);
+                    ui.heading("Smart Bin");
+                    widgets::smart_bin_ui(ui, bin);
+                    let (ok, cancel) = buttons(ui, "OK");
+                    if (ok || enter) && !bin.name.trim().is_empty() {
+                        let i = index.filter(|&i| i < self.smart_bins.len()).unwrap_or_else(|| {
+                            self.smart_bins.push(Default::default());
+                            self.smart_bins.len() - 1
+                        });
+                        self.smart_bins[i] = bin.clone();
+                        self.smart_bin = Some(i);
+                        done = true;
+                    }
+                    done |= cancel;
+                }
                 Dialog::EditMarker { index, m: new } => {
                     let fps = self.fps();
                     ui.heading("Marker");
@@ -2992,6 +3083,7 @@ impl App {
                             Some(i) if i < self.timelines.len() => {
                                 let free = !self.timelines.iter().enumerate().any(|(j, t)| j != i && t.name.eq_ignore_ascii_case(&n));
                                 self.timelines[i].name = if free { n } else { self.unique_timeline_name(&n) };
+                                self.refresh_nests(); // its clips go by that name
                             }
                             Some(_) => {}
                             None => {
@@ -3017,7 +3109,7 @@ impl App {
                     }
                     ui.weak("Files on disk are not touched. This can't be undone.");
                     let (ok, cancel) = buttons(ui, "Remove");
-                    if ok || ui.input(|i| i.key_pressed(Key::Enter)) {
+                    if ok || enter {
                         // From the last one back, so the rest keep their places.
                         which.sort_unstable();
                         which.retain(|&i| i < self.media.len());
@@ -3145,6 +3237,7 @@ impl eframe::App for App {
     /// Also runs while the window is minimized, when `ui` doesn't: an AI app may be working in it.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_messages(ctx);
+        self.keep_queue(); // a minimized window gets no `ui`
         if self.prefs.live_save {
             self.live_save(ctx);
         }
@@ -3153,6 +3246,13 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_messages(&ctx);
+        self.keep_queue();
+        if let Some((i, at)) = self.go_to.take() {
+            self.switch_timeline(i);
+            if let Some(t) = at {
+                self.timeline_mon.jump(t);
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.edited() && !self.leave && !self.save_project() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.dialog = Some(Dialog::Unsaved);
@@ -3252,7 +3352,10 @@ impl eframe::App for App {
             self.timeline_mon.tick(&ctx, &audio, p);
         }
         let at = self.timeline_mon.playhead;
-        if self.prefs.follow_selection && matches!(self.page, Page::Edit | Page::Sound) && self.followed != at && matches!(self.drag, None | Some(edit::Drag::Scrub)) {
+        if self.edit_point().is_none() {
+            self.edit_point = None;
+        }
+        if self.prefs.follow_selection && self.edit_point.is_none() && matches!(self.page, Page::Edit | Page::Sound) && self.followed != at && matches!(self.drag, None | Some(edit::Drag::Scrub)) {
             self.followed = at;
             let under = self.timeline.clip_at(at);
             if !under.is_some_and(|r| self.selection.contains(&r)) {
@@ -3284,7 +3387,7 @@ impl eframe::App for App {
             if let Some(e) = mon.error.take() {
                 self.status = e;
                 // Perhaps a file went away.
-                for m in self.media.iter_mut().filter(|m| !is_generator(&m.path)) {
+                for m in self.media.iter_mut().filter(|m| !is_made(&m.path)) {
                     m.offline = !m.path.exists();
                 }
             }
@@ -3349,6 +3452,7 @@ impl eframe::App for App {
                 }
             }
         }
+        self.keep_queue();
         if self.open.is_some() {
             self.save_project(); // never lose work on close
         }

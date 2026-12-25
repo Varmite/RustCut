@@ -141,6 +141,7 @@ impl App {
         if self.source.as_ref() == Some(&old) {
             self.source = Some(new);
         }
+        self.refresh_nests();
     }
 
     /// A pool item's new file has been read.
@@ -159,6 +160,7 @@ impl App {
         if short > 0 {
             self.status = format!("{} is shorter than {short} clip(s) on the timelines need, or lacks their picture or sound", name_of(path));
         }
+        self.refresh_nests();
     }
 
     /// The clip whose picture is at the playhead has no file.

@@ -286,6 +286,11 @@ pub fn wants(tracks: &[Vec<crate::player::Seg>], playhead: i64) -> Vec<Want> {
         for s in t {
             let (at, len) = (start, s.src_out - s.src_in);
             start += len;
+            let away = if (at..start).contains(&playhead) { 0 } else { (at - playhead).abs() };
+            // Inside a compound clip there may be some too.
+            if let Some(n) = s.path.as_deref().and_then(crate::nest::get) {
+                v.extend(wants(&n.program.audio, 0).into_iter().map(|w| (away, w)));
+            }
             let (Some(path), Some(clean)) = (&s.path, &s.clean) else { continue };
             if s.rate.speed == 0.0 || !clean.how.works() {
                 continue;
@@ -297,7 +302,6 @@ pub fn wants(tracks: &[Vec<crate::player::Seg>], playhead: i64) -> Vec<Want> {
             };
             // From the playhead on, in steps, so it isn't another list every frame.
             let into = (playhead - at).clamp(0, len) / (5 * SEC) * (5 * SEC);
-            let away = if (at..start).contains(&playhead) { 0 } else { (at - playhead).abs() };
             if away == 0 && into > 0 {
                 v.push((-1, part(into, len)));
             }
@@ -483,6 +487,16 @@ unsafe impl Send for Maker {}
 
 /// Make piece `i` unless it's there.
 fn make(path: &Path, how: How, i: usize) -> Result<(), String> {
+    // A compound clip is cleaned as it sounds, so what's cleaned inside comes first. Before the lock: it takes that too.
+    if let Some(n) = crate::nest::get(path) {
+        if let Err(e) = finish(&wants(&n.program.audio, 0), &std::sync::atomic::AtomicBool::new(false)) {
+            with(|s| {
+                let key = s.key(path, how);
+                s.failed.insert(key, e.clone()); // or it would be tried over and over
+            });
+            return Err(e);
+        }
+    }
     let mut m = MAKER.lock().unwrap_or_else(|p| p.into_inner());
     let key = with(|s| s.key(path, how));
     if with(|s| s.done(&key).contains(&i)) {

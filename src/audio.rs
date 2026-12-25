@@ -491,6 +491,10 @@ impl Source {
             self.cur = Some(i);
             return silence(room.min(CHUNK)); // a gap
         };
+        // A compound clip that was edited: its older versions won't be heard again.
+        if let Some(id) = crate::nest::id(path).filter(|_| !decoders.contains_key(path)) {
+            decoders.retain(|p, _| crate::nest::id(p) != Some(id));
+        }
         let dec = decoders
             .entry(path.clone())
             .or_insert_with(|| Decoder::open(path, None, VideoOut::Off, true).ok().filter(|d| d.audio));

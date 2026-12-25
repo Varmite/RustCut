@@ -3,9 +3,14 @@
 
 use eframe::egui;
 
-use super::{App, Dialog, Then};
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
+use super::{App, Dialog, Media, Then};
+use crate::mf::Info;
+use crate::nest::{self, Nest};
 use crate::project::{NamedTimeline, View};
-use crate::timeline::Timeline;
+use crate::timeline::{Clip, ClipRef, Format, Kind, Timeline, Track};
 
 impl App {
     /// Open timeline `i`, putting the current one (and its undo history) back in its slot.
@@ -34,6 +39,7 @@ impl App {
         // Files dropped on the one being left only join the pool.
         self.imports.iter_mut().for_each(|i| i.2 = Then::Pool);
         self.restore_view();
+        self.refresh_nests();
         self.status = format!("Opened {}", self.timelines[i].name);
     }
 
@@ -50,6 +56,7 @@ impl App {
         self.tl_glide = None;
         // What was picked or being named by its place could be something else here.
         self.key_sel.clear();
+        self.edit_point = None;
         (self.comp_right, self.renaming, self.node_rename, self.time_entry) = (None, None, None, None);
         if v.pps > 0.0 {
             (self.pps, self.scroll) = (v.pps, v.scroll.max(0.0));
@@ -78,7 +85,7 @@ impl App {
     pub(super) fn duplicate_timeline(&mut self, i: usize) {
         let content = if i == self.current_tl { self.timeline.clone() } else { self.timelines[i].timeline.clone() };
         let name = self.unique_timeline_name(&format!("{} Copy", self.timelines[i].name));
-        self.timelines.push(NamedTimeline { name, bin: self.timelines[i].bin, timeline: content, view: View::default() });
+        self.timelines.push(NamedTimeline { name, bin: self.timelines[i].bin, timeline: content, view: View::default(), id: 0 });
         self.tl_undo.push(Default::default());
         self.switch_timeline(self.timelines.len() - 1);
     }
@@ -88,6 +95,11 @@ impl App {
         if self.timelines.len() < 2 || i >= self.timelines.len() {
             return;
         }
+        let id = self.timelines[i].id;
+        let item = self.media.iter().position(|m| id != 0 && nest::id(&m.path) == Some(id));
+        if let Some(n) = item.map(|m| self.uses(m)).filter(|n| *n > 0) {
+            return self.status = format!("{} is shown by {n} compound clip(s): delete or decompose those first", self.timelines[i].name);
+        }
         if i == self.current_tl {
             self.switch_timeline(if i == 0 { 1 } else { i - 1 });
         }
@@ -96,7 +108,267 @@ impl App {
         if self.current_tl > i {
             self.current_tl -= 1;
         }
+        if let Some(m) = item {
+            self.remove_media(m); // with undo steps that could bring back a clip of it
+        }
         self.status = format!("Deleted {name}");
+    }
+
+    /// Which timeline a compound clip shows.
+    pub(super) fn nest_of(&self, r: ClipRef) -> Option<u64> {
+        nest::id(&self.media[self.timeline.get(r)?.media].path)
+    }
+
+    fn content(&self, i: usize) -> &Timeline {
+        if i == self.current_tl { &self.timeline } else { &self.timelines[i].timeline }
+    }
+
+    /// The timelines that timeline `i`'s compound clips show.
+    fn nests_in(&self, i: usize) -> Vec<u64> {
+        let t = self.content(i);
+        let mut ids: Vec<u64> = t.video.iter().chain(&t.audio).flat_map(|t| &t.clips).filter_map(|c| nest::id(&self.media[c.media].path)).collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// A step of undo or redo put a clip back that now shows the open timeline itself.
+    pub(super) fn loops(&self) -> bool {
+        let clips = self.timeline.video.iter().chain(&self.timeline.audio).flat_map(|t| &t.clips);
+        clips.map(|c| c.media).filter(|&m| nest::id(&self.media[m].path).is_some()).collect::<std::collections::BTreeSet<_>>().into_iter().any(|m| self.holds_this(m))
+    }
+
+    /// Pool item `media` shows the open timeline, itself or somewhere inside.
+    pub(super) fn holds_this(&self, media: usize) -> bool {
+        let (own, mut seen) = (self.timelines[self.current_tl].id, Vec::new());
+        let mut next: Vec<u64> = nest::id(&self.media[media].path).into_iter().collect();
+        while let Some(id) = next.pop() {
+            if id == own {
+                return true;
+            }
+            if !seen.contains(&id) {
+                seen.push(id);
+                next.extend(self.timelines.iter().position(|t| t.id == id).map(|i| self.nests_in(i)).unwrap_or_default());
+            }
+        }
+        false
+    }
+
+    /// Let every compound clip show its timeline as it is now.
+    pub(super) fn refresh_nests(&mut self) {
+        let mut done = Vec::new();
+        for id in self.media.iter().filter_map(|m| nest::id(&m.path)).collect::<Vec<_>>() {
+            self.refresh_nest(id, &mut done);
+        }
+    }
+
+    fn refresh_nest(&mut self, id: u64, done: &mut Vec<u64>) {
+        if done.contains(&id) {
+            return;
+        }
+        done.push(id); // before going in: a damaged project's loop ends here
+        let Some(i) = self.timelines.iter().position(|t| t.id == id) else { return };
+        // Those inside first: their new versions make a new one of this.
+        for x in self.nests_in(i) {
+            self.refresh_nest(x, done);
+        }
+        let open = i == self.current_tl;
+        if !open {
+            std::mem::swap(&mut self.timeline, &mut self.timelines[i].timeline);
+        }
+        let (program, fps) = (self.output_program(), self.fps());
+        let picture = self.timeline.video.iter().any(|t| !t.clips.is_empty());
+        let [width, height] = if picture { self.canvas().unwrap_or([1920, 1080]) } else { [0, 0] };
+        if !open {
+            std::mem::swap(&mut self.timeline, &mut self.timelines[i].timeline);
+        }
+        let info = Info { width, height, fps: (fps.0 as u32, fps.1 as u32), duration: program.duration().max(fps.time_of(1)), has_audio: !program.audio.is_empty(), still: false };
+        let (path, name) = (nest::publish(id, Nest { program, fps, info: info.clone() }), self.timelines[i].name.clone());
+        for m in self.media.iter_mut().filter(|m| nest::id(&m.path) == Some(id)) {
+            m.name = name.clone();
+            if m.path != path {
+                self.waves.remove(&m.path);
+                self.probes.remove(&m.path);
+                self.probes.remove(&path); // its picture may be known from before, but this item doesn't have it
+                (m.path, m.info, m.offline) = (path.clone(), info.clone(), false);
+            }
+        }
+        self.request_probe(&path); // for its small picture
+    }
+
+    /// The selected clips, with those linked to them.
+    fn picked(&self) -> Vec<ClipRef> {
+        let mut refs: Vec<ClipRef> = self.selection.iter().flat_map(|&r| self.timeline.with_links(r)).collect();
+        refs.sort_by_key(|r| (r.kind == Kind::Audio, r.track, r.start));
+        refs.dedup();
+        refs
+    }
+
+    /// Put the selected clips on a timeline of their own, and a clip showing that in their place.
+    pub(super) fn new_compound(&mut self) {
+        let refs = self.picked();
+        let clips = self.timeline.copy(&self.selection);
+        let (Some(a), Some(len)) = (refs.iter().map(|r| r.start).min(), clips.iter().map(|c| c.2.end()).max()) else {
+            return self.status = "Select the clips to put in a compound clip".into();
+        };
+        let (mut tl, format) = (self.timeline.clone(), self.canvas());
+        let fps = self.fps();
+        tl.remove(&refs);
+        let mut inner = Timeline { video: Vec::new(), audio: Vec::new(), next_link: tl.next_link, format: format.map(|[width, height]| Format { width, height, fps: (fps.0 as u32, fps.1 as u32) }), ..Timeline::default() };
+        let mut spots = Vec::new();
+        for kind in [Kind::Video, Kind::Audio] {
+            let mut used: Vec<usize> = clips.iter().filter(|c| c.0 == kind).map(|c| c.1).collect();
+            used.dedup();
+            if used.is_empty() {
+                inner.tracks_mut(kind).push(Track::default());
+                continue;
+            }
+            // Where they were, if nothing between them is in the way; but clips of several tracks don't all go through one's fader.
+            let solo = used.iter().any(|&t| tl.tracks(kind)[t].solo);
+            let plain = Track { solo, ..Track::default() };
+            let free = |t: &usize| !tl.is_subtitles(kind, *t) && !tl.tracks(kind)[*t].clips.iter().any(|c| c.start < a + len && c.end() > a);
+            let fits = |t: &usize| tl.tracks(kind)[*t].setup() == plain;
+            let above = tl.free_track(kind, a, a + len);
+            let mut spot = used.iter().copied().find(|t| free(t) && (used.len() == 1 || fits(t)));
+            spot = spot.or_else(|| (above?..tl.under_subtitles(kind)).find(|t| !tl.tracks(kind)[*t].locked && fits(t)));
+            if spot.is_none() && tl.tracks(kind).len() < 16 {
+                let t = tl.add_track(kind);
+                tl.tracks_mut(kind)[t].solo = solo;
+                spot = Some(t);
+            }
+            let Some(spot) = spot else {
+                return self.status = "There's no free track for a compound clip here".into();
+            };
+            for &t in &used {
+                let (from, mine) = (&self.timeline.tracks(kind)[t], clips.iter().filter(|c| c.0 == kind && c.1 == t).map(|c| c.2.clone()).collect());
+                inner.tracks_mut(kind).push(if t == spot && from.subtitle.is_none() {
+                    // The new clip still goes through this one's fader and effects.
+                    Track { clips: mine, name: from.name.clone(), color: from.color, height: from.height, ..Track::default() }
+                } else {
+                    Track { clips: mine, solo: false, locked: false, no_auto: false, ..from.clone() }
+                });
+            }
+            spots.push((kind, spot));
+        }
+        let id = 1 + self.timelines.iter().map(|t| t.id).chain(self.media.iter().filter_map(|m| nest::id(&m.path))).max().unwrap_or(0);
+        let name = self.unique_timeline_name("Compound Clip");
+        let info = Info { width: 0, height: 0, fps: (fps.0 as u32, fps.1 as u32), duration: len, has_audio: false, still: false };
+        self.media.push(Media { path: nest::path(id), name: name.clone(), bin: 0, info, meta: Default::default(), thumb: None, thumb_px: None, offline: false });
+        self.timelines.push(NamedTimeline { timeline: inner, id, ..NamedTimeline::new(&name, self.bin.min(self.bins.len() - 1)) });
+        self.tl_undo.push(Default::default());
+        let link = if spots.len() > 1 { tl.new_link() } else { 0 };
+        let new = Clip { media: self.media.len() - 1, start: a, src_in: 0, src_out: len, link, ..Clip::default() };
+        let selection = spots.into_iter().map(|(kind, t)| tl.place(kind, t, new.clone())).collect();
+        let before = std::mem::replace(&mut self.timeline, tl);
+        self.refresh_nests();
+        self.commit(before);
+        self.selection = selection;
+        self.timeline.solo.0 = false;
+        self.status = format!("Made {name}; double-click it to open it");
+    }
+
+    /// Open the timeline of the selected compound clip, at what the playhead shows of it.
+    pub(super) fn open_compound(&mut self) {
+        let Some((r, id)) = self.selection.iter().find_map(|&r| Some((r, self.nest_of(r)?))) else {
+            return self.status = "Select a compound clip first".into();
+        };
+        let (Some(c), t) = (self.timeline.get(r), self.timeline_mon.playhead) else { return };
+        let at = (c.start <= t && t < c.end()).then(|| c.look_at(t).max(0));
+        self.go_to = self.timelines.iter().position(|x| x.id == id).map(|i| (i, at));
+    }
+
+    /// Put what the selected compound clips show back in their place.
+    pub(super) fn decompose(&mut self) {
+        let mut refs = self.picked();
+        refs.retain(|&r| self.nest_of(r).is_some());
+        // From the top: tracks put in above one don't move those still to come.
+        refs.sort_by_key(|r| Reverse(r.track));
+        if refs.is_empty() {
+            return self.status = "Select a compound clip first".into();
+        }
+        if refs.iter().any(|&r| self.timeline.get(r).is_some_and(|c| !c.rate.is_normal())) {
+            return self.status = "Set its speed back to 100 % first".into();
+        }
+        let (before, fps, mut lost) = (self.timeline.clone(), self.fps(), false);
+        let mut links: HashMap<(u64, usize, u64), u64> = HashMap::new();
+        for (n, r) in refs.into_iter().enumerate() {
+            let Some(i) = self.nest_of(r).and_then(|id| self.timelines.iter().position(|t| t.id == id)).filter(|&i| i != self.current_tl) else { continue };
+            let Some(c) = self.timeline.take(r) else { continue };
+            let outer = self.timeline.tracks(r.kind)[r.track].setup();
+            let bare = Clip { media: c.media, start: c.start, src_in: c.src_in, src_out: c.src_out, link: c.link, color: c.color, cache: c.cache, disabled: c.disabled, ..Clip::default() };
+            lost |= bare != c;
+            let mut inner = self.timelines[i].timeline.clone();
+            inner.all_tracks_mut().for_each(|t| (t.locked, t.no_auto) = (false, false)); // or they'd be left out
+            let same_rate = inner.format.is_some_and(|f| (f.fps.0 as i64, f.fps.1 as i64) == (fps.0, fps.1));
+            let clips = inner.copy_range(c.src_in, c.src_out);
+            let mut at = r.track;
+            for (track, from) in inner.tracks(r.kind).iter().enumerate() {
+                let mut mine: Vec<Clip> = clips.iter().filter(|k| (k.0, k.1) == (r.kind, track)).map(|k| k.2.clone()).collect();
+                if mine.is_empty() {
+                    continue;
+                }
+                // They went through their own track, then through the one the compound clip is on.
+                let mut like = from.setup();
+                (like.solo, like.off) = (outer.solo, like.off || outer.off);
+                if r.kind == Kind::Audio {
+                    like.volume += inner.main_db + outer.volume;
+                    like.pan = (like.pan + outer.pan).clamp(-1.0, 1.0);
+                    like.off |= inner.main_off || !from.solo && inner.audio.iter().any(|t| t.solo);
+                    like.fx.extend(outer.fx.iter().cloned());
+                    lost |= like.eq.is_some() && outer.eq.is_some(); // a track has only one
+                    like.eq = like.eq.or(outer.eq.clone());
+                }
+                let tl = &mut self.timeline;
+                let free = |t: &Track| !t.locked && t.subtitle.is_none() && !t.clips.iter().any(|k| k.start < c.end() && k.end() > c.start);
+                if !tl.tracks(r.kind).get(at).is_some_and(|t| free(t) && t.setup() == like) {
+                    // Above it, or clips of its own track still to come would move.
+                    at = if like.subtitle.is_some() || r.kind == Kind::Audio { tl.tracks(r.kind).len() } else { at.max(r.track + 1).min(tl.under_subtitles(r.kind)) };
+                    tl.tracks_mut(r.kind).insert(at, Track { name: from.name.clone(), color: from.color, ..like });
+                }
+                for k in &mut mine {
+                    k.start += c.start;
+                    if !same_rate {
+                        let end = fps.snap(k.end());
+                        k.start = fps.snap(k.start);
+                        k.src_out = k.src_in + end - k.start;
+                    }
+                    k.disabled |= c.disabled;
+                    if k.link != 0 {
+                        // Its picture and sound are one clip's halves again, however often it's shown.
+                        k.link = *links.entry((c.link, if c.link == 0 { n } else { 0 }, k.link)).or_insert_with(|| tl.new_link());
+                    }
+                }
+                mine.retain(|k| k.src_out > k.src_in);
+                let clips = &mut tl.tracks_mut(r.kind)[at].clips;
+                clips.extend(mine);
+                clips.sort_by_key(|k| k.start);
+                at += 1;
+            }
+        }
+        // A half that came back without its other one isn't linked to anything.
+        let all: Vec<u64> = self.timeline.video.iter().chain(&self.timeline.audio).flat_map(|t| &t.clips).map(|c| c.link).collect();
+        let alone = |l: u64| links.values().any(|x| *x == l) && all.iter().filter(|x| **x == l).count() < 2;
+        self.timeline.all_tracks_mut().flat_map(|t| &mut t.clips).filter(|c| c.link != 0 && alone(c.link)).for_each(|c| c.link = 0);
+        self.commit(before);
+        self.selection.clear();
+        self.let_go();
+        self.dest = [Some(0); 2];
+        self.status = if lost { "Decomposed. The compound clip's own effects, colours and levels are gone; Undo brings them back" } else { "Decomposed" }.into();
+    }
+
+    /// New, Open and Decompose, for the Timeline menu and the clips' own.
+    pub(super) fn compound_menu(&mut self, ui: &mut egui::Ui) {
+        let made = self.selection.iter().any(|&r| self.nest_of(r).is_some());
+        for (id, text, on, tip) in [
+            ("new_compound", "New Compound Clip", !self.selection.is_empty(), "The selected clips become one clip, with a timeline of its own that can still be edited"),
+            ("open_compound", "Open Compound Clip", made, "Edit what's in it. Every copy of it changes along"),
+            ("decompose", "Decompose in Place", made, "The clips in it come back here"),
+        ] {
+            if (on || id == "new_compound") && ui.add_enabled(on, egui::Button::new(text).shortcut_text(self.keymap.label(id))).on_hover_text(tip).clicked() {
+                self.run_action(id, &ui.ctx().clone());
+                ui.close();
+            }
+        }
     }
 
     /// The timeline list with New/Duplicate/Rename/Delete, for the Timeline menu and the timeline header.

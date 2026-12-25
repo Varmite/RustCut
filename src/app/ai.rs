@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::effects::{What, library};
 use super::keymap::{ACTIONS, pages};
-use super::{App, Msg, Page, Probe, Then, is_generator, settings};
+use super::{App, Msg, Page, Probe, Then, is_generator, is_made, settings};
 use crate::anim::{Curve, Interp};
 use crate::comp::{Blend, Op};
 use crate::grade::Grade;
@@ -413,7 +413,7 @@ impl App {
         }
         let [w, h] = self.canvas().unwrap_or([1920, 1080]);
         let fps = self.fps();
-        let media: Vec<Value> = self.media.iter().filter(|m| !is_generator(&m.path)).map(|m| ai_media(m)).collect();
+        let media: Vec<Value> = self.media.iter().filter(|m| !is_made(&m.path)).map(|m| ai_media(m)).collect();
         let mut v = json!({
             "project": self.project_name,
             "timeline": self.timelines[self.current_tl].name,
@@ -527,8 +527,8 @@ impl App {
     fn ai_add_clip(&mut self, a: &Value) -> Did {
         let name = word(a, "media")?.ok_or("media is missing")?;
         let path = Path::new(name);
-        let at_path = self.media.iter().position(|m| m.path == path);
-        let named: Vec<usize> = (0..self.media.len()).filter(|&i| !is_generator(&self.media[i].path) && self.media[i].name.eq_ignore_ascii_case(name)).collect();
+        let at_path = self.media.iter().position(|m| m.path == path && !is_made(path));
+        let named: Vec<usize> = (0..self.media.len()).filter(|&i| !is_made(&self.media[i].path) && self.media[i].name.eq_ignore_ascii_case(name)).collect();
         let media = match (at_path, &named[..]) {
             (Some(i), _) => i,
             (_, [i]) => *i,
@@ -963,8 +963,8 @@ impl App {
         if refs.is_empty() {
             return Err("There's no picture among these clips".into());
         }
-        const RANGES: [(&str, f64, f64); 9] = [("contrast", 0.0, 2.0), ("pivot", 0.0, 1.0), ("saturation", 0.0, 2.0), ("hue", -180.0, 180.0), ("temperature", -1.0, 1.0), ("tint", -1.0, 1.0), ("shadows", -1.0, 1.0), ("highlights", -1.0, 1.0), ("boost", -1.0, 1.0)];
-        const WHEELS: [&str; 4] = ["lift", "gamma", "gain", "offset"];
+        const RANGES: [(&str, f64, f64); 10] = [("contrast", 0.0, 2.0), ("pivot", 0.0, 1.0), ("saturation", 0.0, 2.0), ("hue", -180.0, 180.0), ("temperature", -1.0, 1.0), ("tint", -1.0, 1.0), ("shadows", -1.0, 1.0), ("highlights", -1.0, 1.0), ("boost", -1.0, 1.0), ("detail", -1.0, 1.0)];
+        const WHEELS: [&str; 7] = ["lift", "gamma", "gain", "offset", "log_shadow", "log_mid", "log_high"];
         let mut new = Map::new();
         for (n, lo, hi) in RANGES {
             if within(a, n, lo, hi)?.is_some() {
@@ -1062,7 +1062,7 @@ impl App {
         self.page = want.unwrap_or(self.page);
         if !a["select"].is_null() {
             self.selection = words(a, "select")?.iter().map(|n| self.ai_ref(n)).collect::<Result<_, _>>()?;
-            (self.cut_sel, self.vol_key, self.gap_sel) = (None, None, None);
+            self.let_go();
         }
         let before = self.timeline.clone();
         // For people this one opens a window first.

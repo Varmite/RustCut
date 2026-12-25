@@ -90,11 +90,16 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("trim_start", "Trim Start to Playhead", &["Q"]),
     ("trim_end", "Trim End to Playhead", &["W"]),
     ("extend_edit", "Extend Edit to Playhead", &["E"]),
+    ("select_edit", "Select Nearest Edit Point", &["V"]),
+    ("edit_side", "Edit Point: Both Sides, Before, After", &["U"]),
     ("nudge_left", "Nudge One Frame Left", &["Comma"]),
     ("nudge_right", "Nudge One Frame Right", &["Period"]),
     ("nudge_left_5", "Nudge Five Frames Left", &["Shift+Comma"]),
     ("nudge_right_5", "Nudge Five Frames Right", &["Shift+Period"]),
     ("transcribe", "Transcribe Speech", &[]),
+    ("new_compound", "New Compound Clip", &[]),
+    ("open_compound", "Open Compound Clip", &[]),
+    ("decompose", "Decompose Compound Clip in Place", &[]),
     ("join", "Join Clips", &["Alt+Backslash"]),
     ("swap_left", "Swap Clips Towards Left", &["Ctrl+Shift+Comma"]),
     ("swap_right", "Swap Clips Towards Right", &["Ctrl+Shift+Period"]),
@@ -164,9 +169,9 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
 /// The pages an action works on; None is all of them. Two actions that never share a page may share a key.
 pub fn pages(id: &str) -> Option<&'static [Page]> {
     Some(match id {
-        "split" | "goto_time" | "extend_edit" | "marker" | "marker_new" | "marker_edit" | "marker_delete" | "insert" | "overwrite" | "append" | "replace" | "on_top" | "ripple_overwrite" | "fit_to_fill" | "toggle_clip" | "select_forward" | "select_backward" | "select_tool" | "blade_tool" | "snapping"
+        "split" | "goto_time" | "extend_edit" | "select_edit" | "edit_side" | "marker" | "marker_new" | "marker_edit" | "marker_delete" | "insert" | "overwrite" | "append" | "replace" | "on_top" | "ripple_overwrite" | "fit_to_fill" | "toggle_clip" | "select_forward" | "select_backward" | "select_tool" | "blade_tool" | "snapping"
         | "add_transition" | "add_transition_video" | "add_transition_audio" | "transform_box" | "ripple_cut" | "paste_insert" | "paste_attributes" | "clip_duration" | "trim_start" | "trim_end" | "trim_tool" | "nudge_left" | "nudge_right" | "match_frame" | "freeze" | "prev_marker" | "next_marker"
-        | "prev_gap" | "next_gap" | "close_gaps" | "clip_first" | "clip_last" | "mark_selection" | "nudge_left_5" | "nudge_right_5" | "join" | "transcribe" | "swap_left" | "swap_right" | "dest_up" | "dest_down" | "move_up" | "move_down" | "select_at" | "select_forward_track" => &[Page::Edit, Page::Sound],
+        | "prev_gap" | "next_gap" | "close_gaps" | "clip_first" | "clip_last" | "mark_selection" | "nudge_left_5" | "nudge_right_5" | "join" | "transcribe" | "new_compound" | "open_compound" | "decompose" | "swap_left" | "swap_right" | "dest_up" | "dest_down" | "move_up" | "move_down" | "select_at" | "select_forward_track" => &[Page::Edit, Page::Sound],
         "zoom_in" | "zoom_out" => &[Page::Edit, Page::Sound, Page::Deliver],
         "mark_clip" => &[Page::Edit, Page::Sound, Page::Media],
         // The timeline, or on the pages without one that zooms the viewer.
@@ -209,6 +214,7 @@ pub fn builtin(name: &str) -> Option<Binds> {
         "Classic NLE" => {
             for (id, keys) in [
                 ("select_tool", &["V"][..]),
+                ("select_edit", &[]),
                 ("blade_tool", &["C"]),
                 ("split", &["Ctrl+K"]),
                 ("insert", &["Comma"]),

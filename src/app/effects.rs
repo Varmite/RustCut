@@ -653,7 +653,7 @@ impl App {
         if item.is_clip() {
             self.place_generated(i, at, self.generated_len(), None);
         } else if item.is_transition() {
-            match self.nearest_edge(kind, at) {
+            match self.picked_edge(kind).or_else(|| self.nearest_edge(kind, at)) {
                 Some(cut) => self.set_cut(cut, item.name),
                 None => self.status = "Put a clip on the timeline first".into(),
             }
@@ -697,6 +697,12 @@ impl App {
     pub fn edge(&self, r: ClipRef, end: bool) -> CutRef {
         let next = self.timeline.get(r).filter(|_| end).map(|c| ClipRef { start: c.end(), ..r }).filter(|n| self.timeline.get(*n).is_some());
         next.map_or((r, end), |n| (n, false))
+    }
+
+    /// The picked edit (`App::edit_point`), or the same edge of the clip of this kind that's linked to its clip.
+    fn picked_edge(&self, kind: Kind) -> Option<CutRef> {
+        let ((r, end), _) = self.edit_point()?;
+        self.timeline.with_links(r).into_iter().find(|x| x.kind == kind).map(|x| self.edge(x, end))
     }
 
     /// The clip edge nearest `t` on unlocked tracks, subtitles aside; with clips selected, one of theirs.
@@ -746,7 +752,7 @@ impl App {
         let picked = !self.selection.is_empty();
         if !picked {
             let at = self.fps().snap(self.timeline_mon.playhead);
-            let Some(v) = kinds.iter().find_map(|&k| self.nearest_edge(k, at)) else {
+            let Some(v) = kinds.iter().find_map(|&k| self.picked_edge(k)).or_else(|| kinds.iter().find_map(|&k| self.nearest_edge(k, at))) else {
                 return self.status = "Put a clip on the timeline first".into();
             };
             let refs = self.timeline.with_links(v.0).into_iter().filter(|r| kinds.contains(&r.kind));

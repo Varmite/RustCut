@@ -329,6 +329,10 @@ pub fn tidy(root: &Path) -> std::io::Result<usize> {
         used.extend(text.split('#').skip(1).filter_map(|s| s.get(..24)).filter(|s| is_name(s)).map(str::to_string));
         Ok(())
     };
+    let queue = root.join("queue.json");
+    if queue.exists() {
+        look(&queue)?; // renders still waiting
+    }
     for project in std::fs::read_dir(root)? {
         let dir = project?.path();
         if !dir.is_dir() || dir == folder() {

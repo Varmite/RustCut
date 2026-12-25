@@ -1,5 +1,7 @@
 //! Deliver page: render settings, the render queue, viewer and timeline.
 
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -12,6 +14,7 @@ use super::{App, Msg};
 use serde::{Deserialize, Serialize};
 
 use crate::export::{self, Codec, Container, Effort, Rate, Settings, Sound};
+use crate::player::looks::{self, Looks};
 use crate::player::Program;
 use crate::timeline::{Format, SEC};
 
@@ -59,6 +62,7 @@ fn presets() -> Vec<(&'static str, Options)> {
 }
 
 /// One render. It holds its own copy of the timeline, so editing goes on while it waits.
+#[derive(Serialize, Deserialize)]
 pub struct Job {
     out: PathBuf,
     program: Program,
@@ -68,16 +72,82 @@ pub struct Job {
     state: State,
     /// The page's settings it was made with, to go back to.
     options: Options,
+    #[serde(skip)]
     selected: bool,
     /// Its turn comes in the present run.
+    #[serde(skip)]
     run: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 enum State {
     Waiting,
     Rendering,
     Done(String),
     Failed(String),
+}
+
+/// The queue as it's kept from one start to the next, with the compound clips its jobs show.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Queue {
+    jobs: Vec<serde_json::Value>,
+    nests: HashMap<PathBuf, serde_json::Value>,
+    /// What segments name by number (`player::looks`).
+    comps: Vec<serde_json::Value>,
+    grades: Vec<serde_json::Value>,
+}
+
+fn read<T: serde::de::DeserializeOwned>(v: Vec<serde_json::Value>) -> looks::List<T> {
+    v.into_iter().map(|v| serde_json::from_value(v).ok().map(Arc::new)).collect()
+}
+
+fn queue_file(library: &Path) -> PathBuf {
+    library.join("queue.json")
+}
+
+/// The jobs of last time. What was being rendered waits again, under another name if there's a file by its own now.
+pub(super) fn saved_jobs(library: &Path) -> Vec<Job> {
+    let file = queue_file(library);
+    if !super::ONLY_WINDOW.load(Ordering::Relaxed) || !file.exists() {
+        return Vec::new();
+    }
+    let q: Option<Queue> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let mut whole = q.is_some();
+    let q = q.unwrap_or_default();
+    looks::LOOKS.set(Looks { comps: read(q.comps), grades: read(q.grades) });
+    for (path, n) in q.nests {
+        match serde_json::from_value(n) {
+            Ok(n) => crate::nest::restore(path, n),
+            Err(_) => whole = false,
+        }
+    }
+    // One that another version made differently is left out.
+    let all = q.jobs.len();
+    let mut jobs: Vec<Job> = q.jobs.into_iter().filter_map(|j| serde_json::from_value(j).ok()).collect();
+    looks::LOOKS.take();
+    whole &= jobs.len() == all;
+    if !whole {
+        let _ = std::fs::copy(&file, library.join("queue.old.json")); // the queue is written anew soon
+    }
+    for i in 0..jobs.len() {
+        if matches!(jobs[i].state, State::Rendering) {
+            jobs[i].state = State::Waiting;
+        }
+        if matches!(jobs[i].state, State::Waiting) && jobs[i].out.exists() {
+            jobs[i].out = again(&jobs, i);
+        }
+    }
+    jobs
+}
+
+/// A free name for rendering job `i` once more.
+fn again(jobs: &[Job], i: usize) -> PathBuf {
+    let (out, folder) = (&jobs[i].out, jobs[i].settings.images());
+    let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
+    let (name, ext) = if folder { (part(out.file_name()), String::new()) } else { (part(out.file_stem()), part(out.extension())) };
+    let taken = |p: &Path| jobs.iter().enumerate().any(|(k, j)| k != i && j.out == p && matches!(j.state, State::Waiting | State::Rendering));
+    free_name(out.parent().unwrap_or(Path::new("")), &name, &ext, taken)
 }
 
 fn clock(secs: f64) -> String {
@@ -92,10 +162,11 @@ pub(super) fn clean_name(s: &str) -> String {
     if s.is_empty() { "Untitled".into() } else { s.into() }
 }
 
-/// `dir\name.ext`, or "name (2).ext" and so on when that file is there already or `taken`.
+/// `dir\name.ext` (`dir\name` without an `ext`), or "name (2).ext" and so on when that file is there already or `taken`.
 fn free_name(dir: &Path, name: &str, ext: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
-    let first = dir.join(format!("{name}.{ext}"));
-    let more = (2..).map(|n| dir.join(format!("{name} ({n}).{ext}")));
+    let dot = if ext.is_empty() { "" } else { "." };
+    let first = dir.join(format!("{name}{dot}{ext}"));
+    let more = (2..).map(|n| dir.join(format!("{name} ({n}){dot}{ext}")));
     std::iter::once(first).chain(more).find(|p| !p.exists() && !taken(p)).unwrap()
 }
 
@@ -196,11 +267,11 @@ impl App {
             let picture = set.codec != Codec::SoundOnly;
             if tab == 0 {
             row(ui, "Codec", "H.264 plays everywhere. H.265 and AV1 make smaller files for the same quality. ProRes and DNxHR are big files made for more editing.", |ui| {
-                choice(ui, "codec", &mut set.codec, &[(Codec::H264, "H.264".into()), (Codec::H265, "H.265".into()), (Codec::Av1, "AV1".into()), (Codec::ProRes, "ProRes 422".into()), (Codec::DnxHr, "DNxHR".into()), (Codec::SoundOnly, "Sound only".into())]);
+                choice(ui, "codec", &mut set.codec, &[(Codec::H264, "H.264".into()), (Codec::H265, "H.265".into()), (Codec::Av1, "AV1".into()), (Codec::ProRes, "ProRes 422".into()), (Codec::DnxHr, "DNxHR".into()), (Codec::Images, "Image sequence".into()), (Codec::SoundOnly, "Sound only".into())]);
             });
             }
             if tab == 2 {
-            if picture {
+            if picture && !set.images() {
                 row(ui, "File type", "MP4 plays everywhere, MOV suits editing programs, MKV holds anything", |ui| {
                     let all = [(Container::Mp4, "MP4"), (Container::Mov, "MOV"), (Container::Mkv, "MKV")];
                     let opts: Vec<_> = all.into_iter().filter(|c| !(set.master() && c.0 == Container::Mp4)).map(|(c, n)| (c, n.to_string())).collect();
@@ -212,10 +283,11 @@ impl App {
                 Codec::H264 => &[(0, "Automatic"), (66, "Baseline (oldest players)"), (77, "Main"), (100, "High")],
                 Codec::ProRes => &[(0, "Proxy (smallest)"), (1, "LT"), (2, "Standard"), (3, "HQ (best)")],
                 Codec::DnxHr => &[(0, "LB (smallest)"), (1, "SQ"), (2, "HQ (best)")],
+                Codec::Images => &[(0, "PNG"), (1, "TIFF"), (2, "JPEG (smaller)")],
                 _ => &[],
             };
             if tab == 0 && !levels.is_empty() {
-                row(ui, "Profile", "", |ui| choice(ui, "profile", &mut set.profile, &levels.iter().map(|l| (l.0, l.1.to_string())).collect::<Vec<_>>()));
+                row(ui, if set.images() { "Format" } else { "Profile" }, if set.images() { "One numbered picture for each frame, in a folder of their own. Without sound" } else { "" }, |ui| choice(ui, "profile", &mut set.profile, &levels.iter().map(|l| (l.0, l.1.to_string())).collect::<Vec<_>>()));
             }
             if tab == 0 && picture && !set.master() {
                 section(ui, "Quality");
@@ -292,7 +364,10 @@ impl App {
                     }
                 });
             }
-            if tab == 1 {
+            if tab == 1 && set.images() {
+                ui.weak("Image sequences have no sound.");
+            }
+            if tab == 1 && !set.images() {
             let all = [(Sound::None, "None"), (Sound::Aac, "AAC"), (Sound::Mp3, "MP3"), (Sound::Flac, "FLAC (lossless)"), (Sound::Pcm, "PCM / WAV (uncompressed)")];
             row(ui, "Sound", "48 kHz stereo", |ui| {
                 // Only what the file type can hold.
@@ -618,7 +693,7 @@ impl App {
         }
         if let Some(i) = edit {
             let j = self.jobs.remove(i);
-            self.render_name = j.out.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            self.render_name = if j.settings.images() { j.out.file_name() } else { j.out.file_stem() }.unwrap_or_default().to_string_lossy().into_owned();
             self.prefs.render_dir = j.out.parent().map(Path::to_path_buf);
             self.prefs.render = j.options;
             self.panels.render = true;
@@ -629,12 +704,41 @@ impl App {
     }
 
     pub(super) fn render_again(&mut self, i: usize) {
-        let out = &self.jobs[i].out;
-        let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
-        let taken = |p: &Path| self.jobs.iter().enumerate().any(|(k, j)| k != i && j.out == p && matches!(j.state, State::Waiting | State::Rendering));
-        let out = free_name(out.parent().unwrap_or(Path::new("")), &part(out.file_stem()), &part(out.extension()), taken);
+        let out = again(&self.jobs, i);
         let j = &mut self.jobs[i];
         (j.out, j.state, j.run) = (out, State::Waiting, false);
+    }
+
+    /// Write the queue to disk when it changed, so it's there at the next start.
+    // shortcut: written whole on this thread at each change; use another one if long smart masks make that slow.
+    pub(super) fn keep_queue(&mut self) {
+        let mut h = std::hash::DefaultHasher::new();
+        self.jobs.iter().for_each(|j| (&j.out, std::mem::discriminant(&j.state)).hash(&mut h));
+        let (now, file) = (h.finish(), queue_file(&self.library.root));
+        if !super::ONLY_WINDOW.load(Ordering::Relaxed) || std::mem::replace(&mut self.queue_seen, now) == now || self.jobs.is_empty() && !file.exists() {
+            return;
+        }
+        let mut nests = HashMap::new();
+        self.jobs.iter().for_each(|j| crate::nest::inside(&j.program, &mut nests));
+        let nests: HashMap<_, _> = nests.iter().map(|(p, n)| (p, &**n)).collect();
+        let write = || -> std::io::Result<()> {
+            looks::LOOKS.take();
+            let mut b = b"{\"jobs\":".to_vec();
+            serde_json::to_writer(&mut b, &self.jobs)?;
+            b.extend(b",\"nests\":");
+            serde_json::to_writer(&mut b, &nests)?;
+            let looks = looks::LOOKS.take(); // those the jobs and compound clips named
+            b.extend(b",\"comps\":");
+            serde_json::to_writer(&mut b, &looks.comps)?;
+            b.extend(b",\"grades\":");
+            serde_json::to_writer(&mut b, &looks.grades)?;
+            b.push(b'}');
+            crate::project::write_atomic(&file, &b)
+        };
+        let done = write();
+        if let Err(e) = done {
+            self.status = format!("Couldn't save the render queue: {e}");
+        }
     }
 
     /// Render what's selected in the queue, or all that waits.
@@ -658,7 +762,7 @@ impl App {
     /// Add this timeline, with the current settings, to the queue. False if it can't go to `out`.
     pub(super) fn add_job(&mut self, out: PathBuf, (a, b): (i64, i64)) -> bool {
         let ext = self.prefs.render.set.ext();
-        if !out.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+        if !ext.is_empty() && !out.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
             self.status = format!("These settings make a .{ext} file; give it that ending");
             return false;
         }
@@ -724,7 +828,7 @@ impl App {
                 Err(e) => e.clone(),
             };
             let speed = j.program.duration() as f64 / SEC as f64 / spent.max(0.01);
-            let beside = j.srt.as_ref().filter(|_| result.is_ok()).map(|s| super::subtitles::write_beside(&j.out, s));
+            let beside = j.srt.as_ref().filter(|_| result.is_ok()).map(|s| super::subtitles::write_beside(&j.out, j.settings.images(), s));
             let result = result.map(|how| beside.map_or(how.clone(), |s| format!("{how}\n{s}")));
             j.state = result.map_or_else(State::Failed, |how| State::Done(format!("Done in {}  ·  {speed:.1}× real time\n{how}", clock(spent))));
         }
@@ -752,6 +856,50 @@ mod tests {
         assert_eq!(r.app.jobs[1].settings.format, None);
     }
 
+    /// The queue is there again at the next start, compound clips included.
+    #[test]
+    fn the_queue_outlives_the_app() {
+        use crate::timeline::{Format, SEC};
+        let dir = std::env::temp_dir().join("rustcut-test").join("kept-queue");
+        let mut r = crate::app::tests::Rig::new(&dir);
+        let info = crate::mf::Info { width: 1920, height: 1080, fps: (30, 1), duration: 5 * SEC, has_audio: true, still: false };
+        r.app.media.push(crate::app::Media { path: "no-such".into(), name: "a".into(), bin: 0, info, meta: Default::default(), thumb: None, thumb_px: None, offline: true });
+        r.app.append_clip(0);
+        let c = &mut r.app.timeline.audio[0].clips[0];
+        (c.volume, c.fade_in) = (-7.3, SEC / 3);
+        r.app.timeline.video[0].clips[0].grade = Some(std::sync::Arc::new(crate::grade::Grade { saturation: 0.3, ..Default::default() }));
+        r.app.prefs.render.size = Some((1280, 720));
+        assert!(r.app.add_job(dir.join("a.mp4"), (SEC, 4 * SEC)));
+        let i = crate::app::effects::library().iter().position(|i| i.name == "Lower Third").unwrap();
+        r.app.place_generated(i, SEC, 2 * SEC, None);
+        r.app.selection = vec![crate::timeline::ClipRef { kind: crate::timeline::Kind::Video, track: 0, start: 0 }];
+        r.app.new_compound();
+        r.app.prefs.render.set.codec = super::Codec::Images;
+        assert!(r.app.add_job(dir.join("b v1.2"), (0, 5 * SEC)), "{}", r.app.status);
+        r.app.jobs[1].state = super::State::Rendering;
+        r.step(vec![]);
+        let file = super::queue_file(&dir);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("timeline:1#"));
+        // The title cuts the clip in three; its grade is written once all the same.
+        assert_eq!(text.matches("\"saturation\":0.3").count(), 1);
+        let jobs = super::saved_jobs(&dir);
+        assert_eq!(jobs.len(), 2);
+        for (a, b) in jobs.iter().zip(&r.app.jobs) {
+            assert!(a.program == b.program && a.settings == b.settings && a.options == b.options && (&a.out, &a.srt) == (&b.out, &b.srt) && matches!(a.state, super::State::Waiting));
+        }
+        assert_eq!(jobs[0].settings.format, Some(Format { width: 1280, height: 720, fps: (30, 1) }));
+        // With another file by that name now it takes a new one; an entry that can't be read leaves the others alone.
+        std::fs::create_dir(dir.join("b v1.2")).unwrap();
+        std::fs::write(&file, text.replacen("\"jobs\":[", "\"jobs\":[{\"odd\":1},", 1)).unwrap();
+        assert!(!dir.join("queue.old.json").exists());
+        assert_eq!(super::saved_jobs(&dir).iter().map(|j| j.out.clone()).collect::<Vec<_>>(), [dir.join("a.mp4"), dir.join("b v1.2 (2)")]);
+        assert!(dir.join("queue.old.json").exists());
+        r.app.jobs.clear();
+        r.step(vec![]);
+        assert!(super::saved_jobs(&dir).is_empty());
+    }
+
     #[test]
     fn renders_never_reuse_a_name() {
         let dir = std::env::temp_dir().join("rustcut-test").join("names");
@@ -760,6 +908,7 @@ mod tests {
         assert_eq!(super::free_name(&dir, "a", "mp4", |_| false), dir.join("a (2).mp4"));
         assert_eq!(super::free_name(&dir, "a", "mp4", |p| p == dir.join("a (2).mp4")), dir.join("a (3).mp4"));
         assert_eq!(super::free_name(&dir, "b", "mp4", |_| false), dir.join("b.mp4"));
+        assert_eq!(super::free_name(&dir, "a.mp4", "", |_| false), dir.join("a.mp4 (2)"));
         assert_eq!(["My: cut?", " ..", "a/b."].map(super::clean_name), ["My_ cut_", "Untitled", "a_b"]);
     }
 

@@ -48,6 +48,13 @@ pub struct NamedTimeline {
     pub timeline: Timeline,
     #[serde(default)]
     pub view: View,
+    /// What compound clips showing this timeline find it by. 0: none ever did.
+    #[serde(default, skip_serializing_if = "none")]
+    pub id: u64,
+}
+
+fn none(id: &u64) -> bool {
+    *id == 0
 }
 
 /// Where the playhead was and what the Edit timeline showed (`pps` 0: not looked at yet). Saved along, but no edit
@@ -67,7 +74,7 @@ impl PartialEq for View {
 
 impl NamedTimeline {
     pub fn new(name: &str, bin: usize) -> Self {
-        Self { name: name.into(), bin, timeline: Timeline::default(), view: View::default() }
+        Self { name: name.into(), bin, timeline: Timeline::default(), view: View::default(), id: 0 }
     }
 }
 
@@ -93,6 +100,62 @@ pub struct Project {
     /// The Color page's gallery.
     #[serde(default)]
     pub stills: Vec<Still>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub smart_bins: Vec<SmartBin>,
+}
+
+/// A bin that fills itself with the pool's clips that fit its rules.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct SmartBin {
+    pub name: String,
+    /// One fitting rule is enough.
+    pub any: bool,
+    pub rules: Vec<Rule>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Rule {
+    #[serde(default)]
+    pub not: bool,
+    pub test: Test,
+}
+
+/// Builds that don't know one of these can't open the project: never rename them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum Test {
+    /// A moving picture; sound without a picture; a still.
+    Video,
+    Sound,
+    Photo,
+    Name(String),
+    Keywords(String),
+    /// The longer side is at least this.
+    Size(u32),
+    Rate((u32, u32)),
+    /// It's on a timeline.
+    Used,
+}
+
+impl SmartBin {
+    pub fn holds(&self, m: &Info, name: &str, keywords: &str, used: bool) -> bool {
+        let has = |s: &str, q: &str| s.to_lowercase().contains(&q.trim().to_lowercase());
+        let fps = |r: (u32, u32)| r.0 as f64 / r.1.max(1) as f64;
+        let mut fits = self.rules.iter().map(|r| {
+            r.not
+                != match &r.test {
+                    Test::Video => m.has_video() && !m.still,
+                    Test::Sound => !m.has_video() && m.has_audio,
+                    Test::Photo => m.still,
+                    Test::Name(q) => has(name, q),
+                    Test::Keywords(q) => has(keywords, q),
+                    Test::Size(n) => m.width.max(m.height) >= *n,
+                    Test::Rate(r) => m.has_video() && !m.still && (fps(m.fps) - fps(*r)).abs() < 0.01,
+                    Test::Used => used,
+                }
+        });
+        if self.any && !self.rules.is_empty() { fits.any(|x| x) } else { fits.all(|x| x) }
+    }
 }
 
 /// A grade kept with the picture it was made on.
@@ -111,7 +174,7 @@ pub struct Still {
 impl Project {
     pub fn new(name: &str) -> Self {
         let now = now();
-        let mut p = Self { name: name.into(), created: now, modified: now, bins: Vec::new(), bin_parent: Vec::new(), media: Vec::new(), timeline: Timeline::default(), timelines: Vec::new(), current: 0, stills: Vec::new() };
+        let mut p = Self { name: name.into(), created: now, modified: now, bins: Vec::new(), bin_parent: Vec::new(), media: Vec::new(), timeline: Timeline::default(), timelines: Vec::new(), current: 0, stills: Vec::new(), smart_bins: Vec::new() };
         p.normalize();
         p
     }
@@ -463,6 +526,9 @@ mod tests {
         let grade = Grade {
             lift: [0.1, -0.2, 0.05, 0.01],
             luma: [0.1, 0.2, -0.3],
+            log_mid: [0.1, 0.0, -0.1, 0.05],
+            log_range: [0.3, 0.6],
+            detail: -0.4,
             s_curve: Some(false),
             key_gain: 0.5,
             mixer: Some(crate::grade::Mixer { mono: true, ..Default::default() }),
@@ -476,6 +542,8 @@ mod tests {
         };
         let mut p = Project::new("Everything");
         let clip = Clip { media: 0, start: 10, src_in: 3, src_out: 900, link: 7, comp: Some(Arc::new(comp)), grade: Some(Arc::new(grade)), cache: true, volume: -6.5, volume_keys: crate::anim::Curve { keys: vec![crate::anim::Key { t: 40, v: -3.0, interp: crate::anim::Interp::Linear }] }, pan: 0.25, disabled: true, fade_in: 12, fade_out: 34, color: Some(3), name: "Name".into(), adjust: true, sound_fx: Some(Arc::new(vec![crate::fx::Fx::named("Echo")])), trans_in: Some(crate::timeline::Trans { fx: crate::fx::Fx::named("Dip to Color"), len: 9, align: 1 }), trans_out: None, zoom: Some(crate::timeline::Zoom { ease: false, ..Default::default() }), rate: crate::timeline::Rate { speed: -0.5, from: 900, blend: true, points: vec![(5, 0.5), (90, 2.0)], ease: true }, blend: crate::comp::Blend::SoftLight, clean: Some(crate::clean::Clean { strength: 0.4, ..Default::default() }), eq: Some(crate::afx::Eq { on: false, ..Default::default() }), versions: vec![crate::timeline::Version { name: "Warm".into(), grade: Some(Arc::new(crate::grade::Grade { saturation: 0.3, ..Default::default() })) }, crate::timeline::Version { name: "Cold".into(), grade: None }], version: 1, caption: true, words: vec![5, 90] };
+        let tests = [Test::Video, Test::Sound, Test::Photo, Test::Name("a".into()), Test::Keywords("b".into()), Test::Size(1920), Test::Rate((25, 1)), Test::Used];
+        p.smart_bins = vec![SmartBin { name: "Mine".into(), any: true, rules: tests.into_iter().map(|test| Rule { not: true, test }).collect() }];
         p.timeline.place(Kind::Video, 2, clip.clone());
         p.timeline.place(Kind::Audio, 1, Clip { comp: None, grade: None, ..clip });
         p.timeline.mark_in = Some(5);
@@ -504,6 +572,31 @@ mod tests {
         assert_eq!(parent, vec![0, 0, 0, 1], "D moved up into A");
         assert_eq!(map, vec![0, 1, 1, 2, 3], "what was in B is now in A");
         assert_eq!(bin_tree(&parent), vec![(0, 0), (1, 1), (3, 2), (2, 1)]);
+    }
+
+    #[test]
+    fn smart_bins_go_by_their_rules() {
+        let film = Info { width: 1080, height: 1920, fps: (30000, 1001), duration: 9, has_audio: true, still: false };
+        let (sound, photo) = (Info { width: 0, height: 0, ..film.clone() }, Info { still: true, has_audio: false, ..film.clone() });
+        let holds = |any: bool, rules: &[Test], m: &Info| SmartBin { any, rules: rules.iter().map(|t| Rule { not: false, test: t.clone() }).collect(), ..Default::default() }.holds(m, "Beach.mp4", "Sun, sea", true);
+        for (test, want) in [
+            (Test::Video, [true, false, false]),
+            (Test::Sound, [false, true, false]),
+            (Test::Photo, [false, false, true]),
+            (Test::Name(" beach".into()), [true; 3]),
+            (Test::Keywords("sand".into()), [false; 3]),
+            (Test::Size(1920), [true, false, true]),
+            (Test::Rate((30, 1)), [false; 3]),
+            (Test::Rate((30000, 1001)), [true, false, false]),
+            (Test::Used, [true; 3]),
+        ] {
+            for (m, want) in [&film, &sound, &photo].into_iter().zip(want) {
+                assert_eq!(holds(false, &[test.clone()], m), want, "{test:?}");
+                assert_eq!(SmartBin { rules: vec![Rule { not: true, test: test.clone() }], ..Default::default() }.holds(m, "Beach.mp4", "Sun, sea", true), !want);
+            }
+        }
+        let two = [Test::Sound, Test::Used];
+        assert!(!holds(false, &two, &film) && holds(true, &two, &film) && holds(false, &[], &film) && holds(true, &[], &film));
     }
 
     #[test]

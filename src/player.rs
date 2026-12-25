@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 
 use crate::cache::{self, CACHE};
 use crate::comp::{self, Blend, Comp, Img, Need, Pic, Source};
@@ -16,6 +17,7 @@ use crate::grade::Grade;
 use crate::decode::{Decoder, Sample, VIDEO, VideoOut, is_generator};
 use crate::mf::{self, Gpu};
 use crate::monitor::Fps;
+use crate::nest;
 use crate::timeline::{Rate, SEC};
 
 #[derive(Clone)]
@@ -26,15 +28,68 @@ pub struct Frame {
     pub on_gpu: bool,
 }
 
+/// Compositions and grades while a render queue is written or read: each is there once, and segments name it by number.
+/// Captions over a clip cut it into hundreds of segments that show the same, perhaps with a smart mask of many megabytes.
+pub mod looks {
+    use super::{Arc, Comp, Grade};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub type List<T> = Vec<Option<Arc<T>>>;
+
+    #[derive(Default)]
+    pub struct Looks {
+        pub comps: List<Comp>,
+        pub grades: List<Grade>,
+    }
+
+    thread_local!(pub static LOOKS: std::cell::RefCell<Looks> = Default::default());
+
+    pub trait Kept: PartialEq + Sized {
+        fn list(l: &mut Looks) -> &mut List<Self>;
+    }
+
+    impl Kept for Comp {
+        fn list(l: &mut Looks) -> &mut List<Self> {
+            &mut l.comps
+        }
+    }
+
+    impl Kept for Grade {
+        fn list(l: &mut Looks) -> &mut List<Self> {
+            &mut l.grades
+        }
+    }
+
+    pub fn serialize<T: Kept, S: Serializer>(v: &Option<Arc<T>>, s: S) -> Result<S::Ok, S::Error> {
+        let number = |v: &Arc<T>| LOOKS.with_borrow_mut(|l| {
+            let l = T::list(l);
+            let same = l.iter().flatten().position(|x| Arc::ptr_eq(x, v)).or_else(|| l.iter().flatten().position(|x| x == v));
+            same.unwrap_or_else(|| {
+                l.push(Some(v.clone()));
+                l.len() - 1
+            })
+        });
+        v.as_ref().map(number).serialize(s)
+    }
+
+    pub fn deserialize<'de, T: Kept, D: Deserializer<'de>>(d: D) -> Result<Option<Arc<T>>, D::Error> {
+        let Some(n) = Option::<usize>::deserialize(d)? else { return Ok(None) };
+        LOOKS.with_borrow_mut(|l| T::list(l).get(n).cloned().flatten()).map(Some).ok_or_else(|| serde::de::Error::custom("its look is missing"))
+    }
+}
+
 /// A stretch of a source file; `path: None` is a gap (black, silent).
 /// Video segments may carry the clip's composition (shown at node `view`, else its output) and grade.
-#[derive(Clone, PartialEq, Debug, Default)]
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Seg {
     pub path: Option<PathBuf>,
     pub src_in: i64,
     pub src_out: i64,
+    #[serde(with = "looks")]
     pub comp: Option<Arc<Comp>>,
     pub view: Option<u32>,
+    #[serde(with = "looks")]
     pub grade: Option<Arc<Grade>>,
     /// Keep its finished frames in the render cache.
     pub cache: bool,
@@ -59,7 +114,7 @@ pub struct Seg {
 }
 
 /// A picture made of several: tracks showing through each other, transitions, titles.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Stack {
     /// The timeline's picture size and frame rate.
     pub size: (u32, u32),
@@ -70,7 +125,8 @@ pub struct Stack {
     pub layers: Vec<Layer>,
 }
 
-#[derive(Clone, PartialEq, Debug, Default)]
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Layer {
     /// What it shows; its source time at the stack's start is `seg.src_in`. No path: nothing.
     pub seg: Seg,
@@ -112,10 +168,28 @@ impl Stack {
     /// The source frames `compose` needs for `t`.
     pub fn fetch(&self, reels: &mut Reels, t: i64) -> Result<Vec<Shot>, String> {
         reels.rest();
-        self.needs(t).map(|(l, need)| {
+        let needs: Vec<(&Layer, Need)> = self.needs(t).collect();
+        // Playheads are rounded to ticks: look a hair later, so a frame's own start always finds that frame.
+        let time = |l: &Layer, need: &Need| need.at + need.shift + if l.seg.rate.speed < 0.0 { 0 } else { SEC / 1000 };
+        let mut past: Vec<Option<Shot>> = needs.iter().map(|_| None).collect();
+        needs.iter().enumerate().map(|(i, (l, need))| {
+            if let Some(s) = past[i].take() {
+                return Ok(s);
+            }
             let Some(path) = need.path.or(l.seg.path.as_ref()) else { return Err("Nothing to decode".into()) };
-            // Playheads are rounded to ticks: look a hair later, so a frame's own start always finds that frame.
-            let (rate, at) = (&l.seg.rate, need.at + need.shift + if l.seg.rate.speed < 0.0 { 0 } else { SEC / 1000 });
+            // Several moments of one file near each other (Trails) come from one decoder.
+            let same: Vec<usize> = (i..needs.len()).filter(|&k| std::ptr::eq(needs[k].0, *l) && (needs[k].1.node, needs[k].1.pair) == (need.node, false)).collect();
+            let at: Vec<i64> = same.iter().map(|&k| time(l, &needs[k].1)).collect();
+            if same.len() > 1 && !need.pair && at.iter().max().unwrap() - at.iter().min().unwrap() <= SEC / 2 {
+                let rate = &l.seg.rate;
+                let blend = rate.speed > 0.0 && rate.is_slow() && rate.blend && rate.at(l.seg.src_in + t) < 1.0;
+                let all = reels.present_past(path, &at, rate.speed < 0.0, blend).map_err(|e| format!("{}: {e}", path.display()))?;
+                for (k, (f, start)) in same.into_iter().zip(all) {
+                    past[k] = Some(Shot { frame: f.unwrap_or_else(|| black().into()), start, next: None });
+                }
+                return Ok(past[i].take().unwrap());
+            }
+            let (rate, at) = (&l.seg.rate, time(l, need));
             let shown = match rate.speed {
                 s if need.pair => reels.present_pair(path, need.at + need.shift, s < 0.0),
                 s if s < 0.0 => reels.present_back(path, at.max(0)).map(|(f, a, _)| (f, a, None)),
@@ -240,13 +314,23 @@ pub fn still(p: &Program, t: i64, size: (u32, u32), fps: Fps) -> Result<Frame, S
 /// `still`, with what's transparent in it.
 pub fn still_img(p: &Program, t: i64, size: (u32, u32), fps: Fps) -> Result<Img, String> {
     crate::mf::init_thread().map_err(|e| e.message())?;
-    let st = State { segs: p.video.clone(), t, ..State::default() };
-    let (seg, at) = want(&st).ok_or("There's no picture here")?;
-    let start = st.t.min((total(&st.segs) - 2).max(0)) - (at - seg.src_in);
+    if p.video.is_empty() {
+        return Err("There's no picture here".into());
+    }
+    picture(p, &mut Reels::new(Gpu::new().ok(), size.0.max(8192)), t, size, fps, size)
+}
+
+/// The program's picture at `t`, `w`×`h` big, clear where there's nothing. `size` is the timeline's.
+pub(crate) fn picture(p: &Program, reels: &mut Reels, t: i64, size: (u32, u32), fps: Fps, (w, h): (u32, u32)) -> Result<Img, String> {
+    let (w, h) = (w as usize, h as usize);
+    let Some((seg, at)) = want(&p.video, t) else { return Ok(Img::new(w, h)) };
+    if seg.path.is_none() && seg.stack.is_none() {
+        return Ok(Img::new(w, h)); // a gap
+    }
+    let start = t.min((total(&p.video) - 2).max(0)) - (at - seg.src_in);
     let own = || Arc::new(Stack { size, fps, phase: start - fps.snap(start), layers: vec![Layer { seg: seg.clone(), ..Layer::default() }] });
     let stack = seg.stack.clone().unwrap_or_else(own);
-    let (w, h) = (size.0 as usize, size.1 as usize);
-    stack.render(&mut Reels::new(Gpu::new().ok(), size.0.max(8192)), stack.moment(at - seg.src_in), w, h)
+    stack.render(reels, stack.moment(at - seg.src_in), w, h)
 }
 
 /// Viewers decode at most this wide (the render cache holds frames at this size too).
@@ -257,7 +341,7 @@ pub fn total(segs: &[Seg]) -> i64 {
 }
 
 /// What a viewer plays: one flattened picture track and every audio track to mix.
-#[derive(Clone, PartialEq, Default, Debug)]
+#[derive(Clone, PartialEq, Default, Debug, Serialize, Deserialize)]
 pub struct Program {
     pub video: Vec<Seg>,
     pub audio: Vec<Vec<Seg>>,
@@ -338,10 +422,10 @@ impl Player {
 }
 
 /// The segment under the timeline time, and the time in its source.
-fn want(st: &State) -> Option<(&Seg, i64)> {
+fn want(segs: &[Seg], t: i64) -> Option<(&Seg, i64)> {
     let mut start = 0;
-    let t = st.t.clamp(0, (total(&st.segs) - 2).max(0)); // at the very end, keep showing the last frame (see `Stack::frame`)
-    for s in &st.segs {
+    let t = t.clamp(0, (total(segs) - 2).max(0)); // at the very end, keep showing the last frame (see `Stack::frame`)
+    for s in segs {
         let len = s.src_out - s.src_in;
         if t < start + len {
             return Some((s, s.src_in + t - start));
@@ -431,14 +515,9 @@ impl Reels {
                 return Ok((Some(f), a, b));
             }
             let (Some(next), a2, b2) = get(o, b)? else { return Ok((Some(f), a, b)) };
-            let k = ((t - a) as f32 / (b - a).max(1) as f32 * 256.0) as u32;
-            let mut mix = Frame::clone(&f);
-            comp::par_chunks(&mut mix.rgba, next.width * 4, |y, row| {
-                let at = y * next.width * 4;
-                row.iter_mut().zip(&next.rgba[at..]).for_each(|(p, q)| *p = ((*p as u32 * (256 - k) + *q as u32 * k + 128) >> 8) as u8);
-            });
+            let mix = between(&f, &next, (t - a) as f32 / (b - a).max(1) as f32);
             o.back.push((next, a2, b2));
-            Ok((Some(mix.into()), a, b))
+            Ok((Some(mix), a, b))
         })
     }
 
@@ -481,7 +560,51 @@ impl Reels {
         })
     }
 
+    #[cfg(test)]
+    pub fn decoders(&self) -> usize {
+        self.open.values().map(Vec::len).sum()
+    }
+
+    /// The frames at several moments near each other, from one decoder. Those the next picture wants again are kept.
+    /// `blend`: mixed with the frame after each, as `present_slow` does.
+    pub fn present_past(&mut self, path: &Path, at: &[i64], back: bool, blend: bool) -> windows::core::Result<Vec<(Option<Arc<Frame>>, i64)>> {
+        let at: Vec<i64> = at.iter().map(|t| (*t).max(0)).collect();
+        let (first, last) = (at.iter().copied().min().unwrap_or(0), at.iter().copied().max().unwrap_or(0));
+        self.with(path, if back { last } else { first }, |o| {
+            let find = |l: &[(Arc<Frame>, i64, i64)], t: i64| l.iter().position(|f| f.1 <= t && t < f.2);
+            o.back.retain(|f| if back { f.1 <= last && f.2 > first - SEC } else { f.2 > first && f.1 <= last + if blend { SEC } else { 0 } });
+            // Files only decode forwards: backwards a stretch before it comes along, as in `present_back`.
+            let mut more = blend;
+            let mut t = if back && find(&o.back, first).is_none() { (first - SEC / 4).max(0) } else { first };
+            loop {
+                let end = match find(&o.back, t) {
+                    Some(i) => o.back[i].2,
+                    None => {
+                        let (f, a, b) = present(o, t)?;
+                        let Some(f) = f else { break };
+                        o.back.push((f.into(), a.min(t), b)); // the first one also stands for what's before it
+                        b
+                    }
+                };
+                if end == i64::MAX || end > last && !std::mem::take(&mut more) {
+                    break;
+                }
+                t = end;
+            }
+            let get = |&t: &i64| {
+                let Some((f, a, b)) = find(&o.back, t).map(|i| &o.back[i]) else { return (None, 0) };
+                let next = find(&o.back, *b).filter(|_| blend).map(|i| &o.back[i].0);
+                (Some(next.map_or_else(|| f.clone(), |n| between(f, n, (t - a) as f32 / (b - a).max(1) as f32))), *a)
+            };
+            Ok(at.iter().map(get).collect())
+        })
+    }
+
     fn with<T>(&mut self, path: &Path, t: i64, f: impl FnOnce(&mut Open) -> windows::core::Result<T>) -> windows::core::Result<T> {
+        // A compound clip that was edited: its older versions won't be shown again.
+        if let Some(id) = nest::id(path).filter(|_| !self.open.contains_key(path)) {
+            self.open.retain(|p, _| nest::id(p) != Some(id));
+        }
         let list = self.open.entry(path.to_path_buf()).or_default();
         let near = |o: &Open| if o.back.iter().any(|f| f.1 <= t && t < f.2) { -1 } else { o.last.filter(|l| t >= *l && t <= l + 2 * SEC).map_or(i64::MAX, |l| t - l) };
         let i = match (0..list.len()).filter(|&i| !list[i].busy).min_by_key(|&i| near(&list[i])) {
@@ -503,6 +626,16 @@ impl Reels {
         }
         r
     }
+}
+
+/// `k` (0..1) of the way from one frame to the next.
+fn between(f: &Frame, next: &Frame, k: f32) -> Arc<Frame> {
+    let (k, mut mix) = ((k * 256.0) as u32, f.clone());
+    comp::par_chunks(&mut mix.rgba, next.width * 4, |y, row| {
+        let at = y * next.width * 4;
+        row.iter_mut().zip(&next.rgba[at..]).for_each(|(p, q)| *p = ((*p as u32 * (256 - k) + *q as u32 * k + 128) >> 8) as u8);
+    });
+    mix.into()
 }
 
 impl Open {
@@ -585,15 +718,15 @@ pub fn shrink(f: &Frame, n: usize) -> Frame {
     if w == 0 || h == 0 {
         return f.clone();
     }
-    let mut rgba = vec![255u8; w * h * 4];
+    let mut rgba = vec![0u8; w * h * 4];
     comp::par_chunks(&mut rgba, w * 4, |y, row| {
         for (x, o) in row.chunks_exact_mut(4).enumerate() {
-            let mut sum = [0u32; 3];
+            let mut sum = [0u32; 4];
             for j in 0..n {
                 let i = ((y * n + j) * f.width + x * n) * 4;
-                f.rgba[i..i + n * 4].chunks_exact(4).for_each(|p| (0..3).for_each(|c| sum[c] += p[c] as u32));
+                f.rgba[i..i + n * 4].chunks_exact(4).for_each(|p| (0..4).for_each(|c| sum[c] += p[c] as u32));
             }
-            (0..3).for_each(|c| o[c] = ((sum[c] as usize + n * n / 2) / (n * n)) as u8);
+            (0..4).for_each(|c| o[c] = ((sum[c] as usize + n * n / 2) / (n * n)) as u8);
         }
     });
     Frame { width: w, height: h, rgba, on_gpu: f.on_gpu }
@@ -614,7 +747,7 @@ fn run(shared: &(Mutex<State>, Condvar), ctx: &egui::Context) {
         let (seg, t, quick) = {
             let mut st = shared.0.lock().unwrap();
             loop {
-                match want(&st) {
+                match want(&st.segs, st.t) {
                     Some((s, t)) => {
                         let same = |o: &Seg| o.path == s.path && o.stack == s.stack && (&o.comp, o.view, &o.grade) == (&s.comp, s.view, &s.grade);
                         if !matches!(&shown, Some((o, a, b, n)) if same(o) && *a <= t && t < *b && (*n == 1 || st.quick)) {
@@ -786,7 +919,7 @@ mod tests {
             assert!(late.moment(0) == 0 && (1..60).all(|n| late.moment(fps.time_of(n) - late.phase + one / 2) == fps.time_of(n) - late.phase));
             // At the very end the last frame stays.
             let seg = Seg { src_out: fps.time_of(50), stack: Some(Arc::new(stack.clone())), ..Seg::default() };
-            let end = want(&State { t: seg.src_out, segs: vec![seg.clone()], ..State::default() }).unwrap().1;
+            let end = want(std::slice::from_ref(&seg), seg.src_out).unwrap().1;
             assert_eq!(stack.moment(end), fps.time_of(49));
             for start in 0..40 {
                 for n in 0..90 {
