@@ -11,7 +11,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{self, CACHE};
-use crate::comp::{self, Blend, Comp, Img, Need, Pic, Source};
+use crate::comp::{self, Blend, Comp, Img, Need, Pic, Source, Spot};
 use crate::fx::{self, Fx};
 use crate::grade::Grade;
 use crate::decode::{Decoder, Sample, VIDEO, VideoOut, is_generator};
@@ -289,7 +289,10 @@ impl Layer {
             pics.push(Pic { node: None, at: now, pair: false, img: Source::Made(Rc::new(if self.adjust { below.clone() } else { Img::new(w, h) })), start: now, next: None });
         }
         pics.extend(shots.iter().map(|(n, s)| Pic { node: n.node, at: n.at, pair: n.pair, img: Source::Raw(&s.frame), start: s.start - n.shift, next: s.next.as_ref().map(|(f, b, k)| (Source::Raw(f), b - n.shift, *k)) }));
+        // Another shape than the timeline's: scaled as a whole, not cut off at its own edges.
+        let placed = self.comp().is_some_and(|c| self.seg.view.is_none() && !comp::same_shape(size, (w, h)) && c.is_placed());
         let img = match self.comp() {
+            Some(c) if placed => c.render_placed(size, pics, now, at, (w, h)).unwrap_or_else(|| Img::new(w, h)),
             Some(c) => c.render_with(size, pics, now, at, self.seg.view),
             _ => match pics.pop().map(|p| p.img) {
                 Some(Source::Raw(f)) => Img::from_rgba(&f.rgba, f.width, f.height),
@@ -298,7 +301,10 @@ impl Layer {
             },
         };
         let img = match &self.seg.grade {
-            Some(g) if !g.is_identity() => img.graded(g, at),
+            Some(g) if !g.is_identity() => {
+                let spot = if placed { Spot::fit(size, (w, h)) } else { Spot::all(img.w, img.h) };
+                img.graded(g, spot, at)
+            }
             _ => img,
         };
         img.fit(w, h)

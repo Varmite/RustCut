@@ -820,6 +820,37 @@ fn the_edit_menu_acts_on_the_open_page() {
 }
 
 /// The menu on a transition is the transition's, and the one on a marker that marker's.
+/// A tall picture on a wide timeline: zooming makes all of it bigger, into the bars beside it.
+#[test]
+fn zooming_a_tall_clip_fills_the_bars() {
+    let mut r = rig("zoom-tall");
+    let file = std::env::temp_dir().join("rustcut-test").join("edit-zoom-tall").join("tall.png");
+    let px: Vec<u8> = (0..90 * 160).flat_map(|i| if i % 90 < 45 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).collect();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    crate::decode::save_picture(&file, 90, 160, &px).unwrap();
+    let info = Info { width: 90, height: 160, fps: (30, 1), duration: 3600 * SEC, has_audio: false, still: true };
+    r.app.media.push(Media { path: file, name: "tall".into(), bin: 0, info, meta: Default::default(), thumb: None, thumb_px: None, offline: false });
+    r.app.timeline.format = Some(crate::timeline::Format { width: 320, height: 180, fps: (30, 1) });
+    put(&mut r, 4, 0, (0, 5), 0, 0);
+    let clip = r.app.timeline.at(Kind::Video, 0, 0).unwrap();
+    let colours = |r: &Rig| {
+        let (p, fps) = (r.app.timeline_program(), r.app.fps());
+        assert!(p == r.app.output_program());
+        let f = std::thread::spawn(move || crate::player::still(&p, SEC, (320, 180), fps).unwrap()).join().unwrap();
+        [30, 80, 130, 190, 240, 290].map(|x| match f.rgba[(90 * 320 + x) * 4..][..3] { [r, _, b] if r > 200 && b < 50 => 'r', [r, _, b] if b > 200 && r < 50 => 'b', _ => '-' }).iter().collect::<String>()
+    };
+    assert_eq!(colours(&r), "--rb--");
+    let mut comp = r.app.comp_of(clip);
+    let id = comp.inspector();
+    let crate::comp::Op::Inspector(f) = &mut comp.node_mut(id).unwrap().op else { panic!() };
+    f.xform.size = 2.0;
+    r.app.set_comp(clip, comp);
+    assert_eq!(colours(&r), "-rrbb-");
+    // With a fade as well.
+    r.app.timeline.get_mut(clip).unwrap().fade_in = SEC / 2;
+    assert_eq!(colours(&r), "-rrbb-");
+}
+
 #[test]
 fn timelines_are_made_and_set_up_from_the_pool() {
     let mut r = rig("pool-timelines");

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::comp::{Blend, Comp, Img, Op, Shape};
+use crate::comp::{Blend, Comp, Img, Op, Shape, Spot};
 use crate::track::{IDENTITY, Mat3, apply, invert};
 
 /// Which colours a node works on: a band each of hue, saturation and luma, with soft edges.
@@ -171,12 +171,13 @@ impl Qualifier {
     }
 
     /// The matte of a whole picture with its finishing touches, by pixel. None: it has none.
-    fn finished(&self, rgba: &[u8], w: usize, h: usize) -> Option<impl Fn(usize, usize) -> f32 + Sync + use<>> {
+    /// `tall`: the height of the clip's frame, which the blur goes by.
+    fn finished(&self, rgba: &[u8], w: usize, h: usize, tall: usize) -> Option<impl Fn(usize, usize) -> f32 + Sync + use<>> {
         if self.clean == [0.0; 2] && self.blur <= 0.0 && self.ratio == 0.0 || w == 0 || h == 0 {
             return None;
         }
         let (lo, hi) = (self.clean[0], 1.0 - self.clean[1]);
-        let soft = Soft::of(rgba, w, h, self.blur * h as f32 / 1080.0, |c| ((self.matte(c) - lo) / (hi - lo).max(0.001)).clamp(0.0, 1.0));
+        let soft = Soft::of(rgba, w, h, self.blur * tall as f32 / 1080.0, |c| ((self.matte(c) - lo) / (hi - lo).max(0.001)).clamp(0.0, 1.0));
         let shift = self.ratio.clamp(-1.0, 1.0);
         Some(move |x: usize, y: usize| (soft.at(x, y) * (1.0 + shift.abs()) + shift.min(0.0)).clamp(0.0, 1.0))
     }
@@ -965,7 +966,7 @@ impl Grade {
     /// Grade the RGBA bytes of a picture `w` pixels wide, shown at source time `t`, in place: every node in order.
     /// Black where it's cut out.
     pub fn apply_rgba(&self, rgba: &mut [u8], w: usize, t: i64) {
-        self.apply_cut(rgba, w, t);
+        self.apply_cut(rgba, w, Spot::all(w, rgba.len() / 4 / w.max(1)), t);
         if self.cuts() {
             crate::comp::par_chunks(rgba, w.max(1) * 4, |_, row| {
                 for p in row.chunks_exact_mut(4) {
@@ -978,22 +979,23 @@ impl Grade {
     }
 
     /// The same for an opaque picture, with how much of it is left in its alpha; the colours aren't multiplied by that.
-    pub fn apply_cut(&self, rgba: &mut [u8], w: usize, t: i64) {
+    /// `spot`: the clip's own frame in the picture, which is bigger when the clip was scaled past it.
+    pub fn apply_cut(&self, rgba: &mut [u8], w: usize, spot: Spot, t: i64) {
         let all: Vec<&Grade> = self.nodes().collect();
         for group in all.chunk_by(|_, n| n.join != Join::Serial) {
             if let Some(n) = group.iter().find(|n| n.highlight) {
-                n.limit(&rgba.to_vec(), None, rgba, w, t);
+                n.limit(&rgba.to_vec(), None, rgba, w, spot, t);
                 return; // the nodes after it would only hide what's selected
             }
             let [n] = group else {
-                join(group, rgba, w, t);
+                join(group, rgba, w, spot, t);
                 continue;
             };
             if !n.own_identity() {
                 let before = n.limited().then(|| rgba.to_vec());
-                n.run(rgba, w, t);
+                n.run(rgba, w, spot, t);
                 if let Some(before) = before {
-                    n.limit(&before, None, rgba, w, t);
+                    n.limit(&before, None, rgba, w, spot, t);
                 }
             }
         }
@@ -1005,7 +1007,7 @@ impl Grade {
     }
 
     /// This node on the whole picture, whatever it's limited to.
-    fn run(&self, rgba: &mut [u8], w: usize, t: i64) {
+    fn run(&self, rgba: &mut [u8], w: usize, spot: Spot, t: i64) {
         if let Some(c) = &self.cst {
             let c = c.prepare();
             per_pixel(rgba, |rgb| c.apply(rgb));
@@ -1014,7 +1016,7 @@ impl Grade {
             self.apply_own(rgba);
         }
         if self.detail != 0.0 {
-            self.midtone_detail(rgba, w);
+            self.midtone_detail(rgba, w, spot.h);
         }
         if let Some(l) = self.lut.as_deref().and_then(crate::lut::get) {
             per_pixel(rgba, |rgb| l.apply(rgb));
@@ -1022,6 +1024,7 @@ impl Grade {
         if self.fx.iter().any(|f| !f.off) && w > 0 {
             let mut c = Comp::new();
             self.fx.iter().filter(|f| !f.off).for_each(|f| _ = c.add_effect(f.op.clone()));
+            // shortcut: on a clip scaled past its own frame their sizes and centres go by the timeline's; give `fx` a Spot if that's seen.
             // They work on the whole picture, also where a node before this one cut some of it out.
             let mut img = Img::from_rgba(rgba, w, rgba.len() / 4 / w);
             crate::comp::par_chunks(&mut img.px, w, |_, row| row.iter_mut().for_each(|p| p[3] = 1.0));
@@ -1031,12 +1034,13 @@ impl Grade {
     }
 
     /// Bring out or soften the detail of the middle tones. The colours keep their distance from grey.
-    fn midtone_detail(&self, rgba: &mut [u8], w: usize) {
+    /// `tall`: the height of the clip's frame, which its reach goes by.
+    fn midtone_detail(&self, rgba: &mut [u8], w: usize, tall: usize) {
         let h = rgba.len() / 4 / w.max(1);
         if w == 0 || h == 0 {
             return;
         }
-        let soft = Soft::of(rgba, w, h, 24.0 * h as f32 / 1080.0, luma);
+        let soft = Soft::of(rgba, w, h, 24.0 * tall as f32 / 1080.0, luma);
         let k = self.detail.clamp(-1.0, 1.0) * if self.detail > 0.0 { 2.0 } else { 1.0 };
         crate::comp::par_chunks(rgba, w * 4, |y, row| {
             for (x, p) in row.chunks_exact_mut(4).enumerate() {
@@ -1051,24 +1055,31 @@ impl Grade {
 
     /// Keep the node's result only where its qualifier, window and smart mask say so (highlighting: grey elsewhere).
     /// `under`: what shows there, and how the result mixes with it; else `before`, which the node worked on.
-    fn limit(&self, before: &[u8], under: Option<(&[u8], Blend)>, rgba: &mut [u8], w: usize, t: i64) {
+    fn limit(&self, before: &[u8], under: Option<(&[u8], Blend)>, rgba: &mut [u8], w: usize, spot: Spot, t: i64) {
         let h = before.len() / 4 / w.max(1);
+        let (left, top) = (spot.x as f32, spot.y as f32);
         let window = self.window.as_ref().map(|k| {
-            let cover = k.shape.cover(w, h, k.ellipse);
+            let cover = k.shape.cover(spot.w, spot.h, k.ellipse);
             // A tracked window: look up where each pixel was before the picture moved.
-            let back = (!k.track.is_empty()).then(|| invert(&crate::track::norm_to_px(&k.at(t), w, h))).flatten();
+            let back = (!k.track.is_empty()).then(|| invert(&crate::track::norm_to_px(&k.at(t), spot.w, spot.h))).flatten();
             move |x: usize, y: usize| match &back {
-                None => cover(x as f32 + 0.5, y as f32 + 0.5),
+                None => cover(x as f32 - left + 0.5, y as f32 - top + 0.5),
                 Some(m) => {
-                    let q = apply(m, [x as f64, y as f64]);
+                    let q = apply(m, [(x as f32 - left) as f64, (y as f32 - top) as f64]);
                     cover(q[0] as f32 + 0.5, q[1] as f32 + 0.5)
                 }
             }
         });
         let smart = self.smart.as_ref().and_then(|m| {
-            m.coverage(t, w, h, |i| (0.2126 * before[i * 4] as f32 + 0.7152 * before[i * 4 + 1] as f32 + 0.0722 * before[i * 4 + 2] as f32) / 255.0)
+            let k = m.coverage(t, spot.w, spot.h, |i| {
+                let i = (i / spot.w + spot.y) * w + i % spot.w + spot.x;
+                (0.2126 * before[i * 4] as f32 + 0.7152 * before[i * 4 + 1] as f32 + 0.0722 * before[i * 4 + 2] as f32) / 255.0
+            })?;
+            // Past the clip's frame it goes on as it ends there.
+            let inside = |v: usize, from: usize, len: usize| v.saturating_sub(from).min(len - 1);
+            Some(move |x: usize, y: usize| k[inside(y, spot.y, spot.h) * spot.w + inside(x, spot.x, spot.w)])
         });
-        let matte = self.qualifier.as_ref().and_then(|q| q.finished(before, w, h));
+        let matte = self.qualifier.as_ref().and_then(|q| q.finished(before, w, h, spot.h));
         let rows = h.div_ceil(threads()).max(1) * w.max(1) * 4;
         std::thread::scope(|s| {
             let (cut, (below, blend)) = (self.alpha && !self.highlight, under.unwrap_or((before, Blend::Normal)));
@@ -1079,7 +1090,7 @@ impl Grade {
                         let i = part * rows / 4 + i;
                         let rgb = [b[0], b[1], b[2]].map(|v| v as f32 / 255.0);
                         let mut k = window.as_ref().map_or(1.0, |c| c(i % w, i / w));
-                        k *= smart.as_ref().map_or(1.0, |m| m[i]);
+                        k *= smart.as_ref().map_or(1.0, |m| m(i % w, i / w));
                         if let Some(q) = self.qualifier.as_ref().filter(|_| k > 0.0) {
                             k *= matte.as_ref().map_or_else(|| q.matte(rgb), |m| m(i % w, i / w));
                         }
@@ -1139,21 +1150,21 @@ impl Grade {
 }
 
 /// The nodes of a group, each on the same picture, put together again.
-fn join(group: &[&Grade], rgba: &mut [u8], w: usize, t: i64) {
+fn join(group: &[&Grade], rgba: &mut [u8], w: usize, spot: Spot, t: i64) {
     let (input, row) = (rgba.to_vec(), w.max(1) * 4);
     // What the parallel ones change, added up before it's cut off at black and white: their order doesn't matter.
     let mut sum: Vec<i16> = Vec::new();
     for (i, n) in group.iter().enumerate().filter(|(i, n)| !n.off && (!n.own_identity() || *i > 0 && n.join != Join::Parallel)) {
         let mut out = input.clone();
-        n.run(&mut out, w, t);
+        n.run(&mut out, w, spot, t);
         match n.join {
             Join::Layer(blend) if i > 0 => {
-                n.limit(&input, Some((rgba, blend)), &mut out, w, t);
+                n.limit(&input, Some((rgba, blend)), &mut out, w, spot, t);
                 rgba.copy_from_slice(&out);
             }
             _ => {
                 if n.limited() {
-                    n.limit(&input, None, &mut out, w, t);
+                    n.limit(&input, None, &mut out, w, spot, t);
                 }
                 if group[1].join != Join::Parallel {
                     rgba.copy_from_slice(&out);
@@ -1240,7 +1251,7 @@ mod tests {
             (100..300).for_each(|x| img.px[y * 400 + x] = [0.5, 0.5, 0.5, 1.0]);
         }
         for detail in [1.0, -1.0] {
-            let out = img.clone().graded(&Grade { detail, ..Grade::default() }, 0);
+            let out = img.clone().graded(&Grade { detail, ..Grade::default() }, Spot::all(img.w, img.h), 0);
             assert!(out.px.iter().zip(&img.px).all(|(a, b)| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.02)));
         }
     }
@@ -1307,7 +1318,8 @@ mod tests {
         g.cut_by(Some(0));
         let cut = |g: &Grade| {
             let mut p = px;
-            g.apply_cut(&mut p, 2, 0);
+            let h = p.len() / 8;
+            g.apply_cut(&mut p, 2, Spot::all(2, h), 0);
             [p[0], p[3], p[4], p[7]]
         };
         assert!(g.cuts());

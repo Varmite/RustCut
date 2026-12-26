@@ -1405,19 +1405,23 @@ impl App {
             let src_in = c.src_in + at - c.start;
             Seg { path: Some(self.media[c.media].path.clone()), src_in, src_out: src_in + len, comp, view, grade, cache, rate: c.rate.clone(), ..Seg::default() }
         };
-        let shape = canvas[0] as f32 / canvas[1].max(1) as f32;
+        let fills = |c: &Clip| {
+            let i = &self.media[c.media].info;
+            crate::comp::same_shape((i.width as usize, i.height as usize), (canvas[0] as usize, canvas[1] as usize))
+        };
+        // Moved or scaled on a timeline of another shape: it's put together in the timeline's frame.
+        let wide = |c: &Clip| !fills(c) && c.comp.as_ref().is_some_and(|c| c.is_placed());
         let opaque = |c: &Clip| {
             let m = &self.media[c.media];
-            let same_shape = (m.info.width as f32 / m.info.height.max(1) as f32 / shape - 1.0).abs() < 0.01;
             // One node on its own (Compose page) hides the tracks below, so it can be judged by itself.
-            viewing(&c.comp).is_some() || c.blend == crate::comp::Blend::Normal && !c.adjust && !is_made(&m.path) && same_shape && c.comp.as_ref().is_none_or(|c| c.is_opaque()) && c.grade.as_ref().is_none_or(|g| !g.cuts())
+            viewing(&c.comp).is_some() || c.blend == crate::comp::Blend::Normal && !c.adjust && !is_made(&m.path) && fills(c) && c.comp.as_ref().is_none_or(|c| c.is_opaque()) && c.grade.as_ref().is_none_or(|g| !g.cuts())
         };
         let picture = |s: &Span| {
             let nothing = Layer::default;
             match &s.layers[..] {
                 [] => return Seg { src_out: s.len, ..Seg::default() },
                 // One clip with nothing under it plays straight from its file.
-                [Shown { clip: Some(c), cut: None }] if !c.adjust && c.comp.as_ref().is_none_or(|c| c.clips().next().is_none() && !c.stretches(None) && !c.stretches(node)) && c.rate.is_normal() && !is_made(&self.media[c.media].path) => return seg(c, s.start, s.len),
+                [Shown { clip: Some(c), cut: None }] if !c.adjust && !wide(c) && c.comp.as_ref().is_none_or(|c| c.clips().next().is_none() && !c.stretches(None) && !c.stretches(node)) && c.rate.is_normal() && !is_made(&self.media[c.media].path) => return seg(c, s.start, s.len),
                 _ => {}
             }
             let layer = |c: &Clip| Layer { seg: seg(c, s.start, s.len), adjust: c.adjust, blend: c.blend, from: None };

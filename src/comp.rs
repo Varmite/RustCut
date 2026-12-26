@@ -93,8 +93,8 @@ impl Img {
             return self;
         }
         let k = (w as f32 / self.w as f32).min(h as f32 / self.h as f32);
-        let (fw, fh) = ((self.w as f32 * k).round(), (self.h as f32 * k).round());
-        let (ox, oy) = (((w as f32 - fw) / 2.0).floor(), ((h as f32 - fh) / 2.0).floor());
+        let Spot { x, y, w: fw, h: fh } = Spot::fit((self.w, self.h), (w, h));
+        let [ox, oy, fw, fh] = [x, y, fw, fh].map(|v| v as f32);
         // Shrinking averages several samples per pixel, so fine detail doesn't shimmer.
         let n = (1.0 / k).ceil().clamp(1.0, 8.0) as usize;
         let mut out = Img::new(w, h);
@@ -117,9 +117,10 @@ impl Img {
     }
 
     /// With a grade applied, transparency kept, and what the grade cuts out gone.
-    pub fn graded(self, g: &Grade, t: i64) -> Img {
+    /// `spot`: where the clip's own frame is in it, which windows and masks go by.
+    pub fn graded(self, g: &Grade, spot: Spot, t: i64) -> Img {
         // Midtone detail looks at what's around each pixel. Beside a clear part that's not black: go on as the picture ends.
-        let r = self.h * 24 / 1080 + 1;
+        let r = spot.h * 24 / 1080 + 1;
         let around = (g.nodes().any(|n| n.detail != 0.0 && !n.off) && !self.solid()).then(|| blur(&self, r, r));
         let row_of = |y: usize| around.as_ref().map(|a| &a.px[y * a.w..]);
         let mut rgba = vec![0u8; self.px.len() * 4];
@@ -131,7 +132,7 @@ impl Img {
                 o[3] = 255;
             }
         });
-        g.apply_cut(&mut rgba, self.w, t);
+        g.apply_cut(&mut rgba, self.w, spot, t);
         let mut out = self;
         let w = out.w;
         par_rows(&mut out.px, w, |y, row| {
@@ -494,6 +495,33 @@ impl Default for ClipFx {
     fn default() -> Self {
         Self { xform: Xform::default(), crop: [0.0; 4], opacity: 1.0 }
     }
+}
+
+/// Where a picture sits in a bigger one, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl Spot {
+    pub fn all(w: usize, h: usize) -> Self {
+        Self { x: 0, y: 0, w, h }
+    }
+
+    /// `size` fitted inside `into` and centred.
+    pub fn fit(size: (usize, usize), into: (usize, usize)) -> Self {
+        let k = (into.0 as f32 / size.0.max(1) as f32).min(into.1 as f32 / size.1.max(1) as f32);
+        let (w, h) = (((size.0 as f32 * k).round() as usize).max(1), ((size.1 as f32 * k).round() as usize).max(1));
+        Self { x: into.0.saturating_sub(w) / 2, y: into.1.saturating_sub(h) / 2, w, h }
+    }
+}
+
+/// Close enough in shape that one fills the other without bars worth seeing.
+pub fn same_shape(a: (usize, usize), b: (usize, usize)) -> bool {
+    ((a.0 * b.1.max(1)) as f32 / (a.1 * b.0).max(1) as f32 - 1.0).abs() < 0.01
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -938,6 +966,20 @@ impl Count {
     fn at(&self, frame: f32) -> i64 {
         self.from.saturating_add((frame as f64 * (SEC * self.fps.1) as f64 / self.fps.0 as f64).round() as i64)
     }
+}
+
+/// The Inspector's crop and opacity.
+fn cropped(mut src: Img, f: &ClipFx) -> Img {
+    let (w, h) = (src.w, src.h);
+    let (x0, x1) = ((f.crop[0] * w as f32) as usize, w - ((f.crop[1] * w as f32) as usize).min(w));
+    let (y0, y1) = ((f.crop[2] * h as f32) as usize, h - ((f.crop[3] * h as f32) as usize).min(h));
+    let k = f.opacity.clamp(0.0, 1.0);
+    par_rows(&mut src.px, w, |y, row| {
+        for (x, p) in row.iter_mut().enumerate() {
+            *p = if x < x0 || x >= x1 || y < y0 || y >= y1 { [0.0; 4] } else { p.map(|c| c * k) };
+        }
+    });
+    src
 }
 
 /// The value of a Time Stretcher that's keyed.
@@ -2025,6 +2067,62 @@ impl Comp {
         Rc::unwrap_or_clone(self.eval(id, &given, t, &mut done, 0))
     }
 
+    /// The Inspector and what comes after it, first to last, if the Inspector moves the picture and all the others only
+    /// move or fade it.
+    fn placed(&self) -> Option<Vec<&Node>> {
+        let (mut all, mut id) = (Vec::new(), self.node(self.output()?)?.inputs[0]);
+        while all.len() < 64 {
+            let n = self.node(id?)?;
+            id = n.inputs.first().copied().flatten();
+            match &n.op {
+                Op::Inspector(f) if !n.off => {
+                    all.push(n);
+                    all.reverse();
+                    return (f.xform != Xform::default() || ["Center X", "Center Y", "Size", "Angle"].iter().any(|k| n.anim.contains_key(*k))).then_some(all);
+                }
+                Op::Transform(_) | Op::Fade(_) if n.off => {}
+                Op::Transform(_) | Op::Fade(_) => all.push(n),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The Edit page's position, zoom or rotation is used: on a timeline of another shape the clip then needs the whole frame.
+    pub fn is_placed(&self) -> bool {
+        self.placed().is_some()
+    }
+
+    /// `render_with` for a timeline of another shape: the Inspector moves and scales the whole clip in the timeline's frame, `out`, instead
+    /// of inside the clip's own. None if it doesn't move it.
+    pub fn render_placed(&self, (w, h): (usize, usize), pics: Vec<Pic>, now: i64, t: i64, out: (usize, usize)) -> Option<Img> {
+        let nodes = self.placed()?;
+        let op = nodes[0].op_at(t);
+        let (Some(i), Op::Inspector(f)) = (nodes[0].inputs[0].filter(|&i| self.gives(i, 0)), &*op) else { return Some(Img::new(out.0, out.1)) };
+        let mut src = cropped(self.render_with((w, h), pics, now, t, Some(i)), f);
+        let spot = Spot::fit((w, h), out);
+        let moves: Vec<&Node> = nodes.iter().copied().filter(|n| !matches!(n.op, Op::Fade(_))).collect();
+        // `k`: how far through each one's exposure.
+        let at = |k: f64, (sw, sh): (usize, usize)| {
+            let all = moves.iter().fold(IDENTITY, |m, n| mul(&self.placement(n, if n.shutter > 0 { n.open(t, k) } else { t }, w, h).0, &m));
+            let frame = [spot.w as f64, 0., spot.x as f64 - 0.5, 0., spot.h as f64, spot.y as f64 - 0.5, 0., 0., 1.];
+            mul(&frame, &mul(&all, &invert(&track::to_pixels(sw, sh)).unwrap()))
+        };
+        // Shrunk first, averaging, or fine detail shimmers.
+        let m = at(0.5, (w, h));
+        let k = (m[0] * m[4] - m[1] * m[3]).abs().sqrt();
+        if k < 1.0 {
+            src = src.fit(((w as f64 * k).ceil() as usize).max(1), ((h as f64 * k).ceil() as usize).max(1));
+        }
+        let size = (src.w, src.h);
+        let mut img = if moves.iter().any(|n| n.shutter > 0) { motion::expose_onto(src, |k| at(k, size), out, Edge::Clear) } else { motion::onto(&src, &at(0.5, size), out, Edge::Clear) };
+        let fade: f32 = nodes.iter().map(|n| if let Op::Fade(f) = n.op { crate::timeline::fade_gain(t, f) } else { 1.0 }).product();
+        if fade < 1.0 {
+            par_rows(&mut img.px, out.0, |_, row| row.iter_mut().for_each(|p| *p = p.map(|c| c * fade)));
+        }
+        Some(img)
+    }
+
     /// The pictures of the Media Ins behind node `id` at `at`; `second`: the frames after those.
     fn pictures(&self, given: &Given, id: u32, at: i64, pair: bool, second: bool) -> Done {
         let of = |node: Option<u32>| {
@@ -2349,18 +2447,7 @@ impl Comp {
                 }
                 src
             }
-            Op::Inspector(f) => {
-                let mut src = take();
-                let (x0, x1) = ((f.crop[0] * w as f32) as usize, w - ((f.crop[1] * w as f32) as usize).min(w));
-                let (y0, y1) = ((f.crop[2] * h as f32) as usize, h - ((f.crop[3] * h as f32) as usize).min(h));
-                let k = f.opacity.clamp(0.0, 1.0);
-                par_rows(&mut src.px, w, |y, row| {
-                    for (x, p) in row.iter_mut().enumerate() {
-                        *p = if x < x0 || x >= x1 || y < y0 || y >= y1 { [0.0; 4] } else { p.map(|c| c * k) };
-                    }
-                });
-                self.moved(node, Rc::new(src), t)
-            }
+            Op::Inspector(f) => self.moved(node, Rc::new(cropped(take(), f)), t),
             Op::Blur { size, lock } => {
                 let r = |s: f32| (s.max(0.0) * h as f32 / 1080.0 / 2.0).round() as usize;
                 filtered(take(), input(1), |src| blur(&src, r(size[0]), r(if *lock { size[0] } else { size[1] })))
@@ -3148,6 +3235,54 @@ mod tests {
     impl Op {
         fn tracker(self) -> Option<PointTrack> {
             if let Op::Tracker(p) = self { Some(p) } else { None }
+        }
+    }
+
+    /// On a timeline of another shape a clip is scaled as a whole. Where its own frame is, nothing is different from before.
+    #[test]
+    fn scaling_goes_past_the_clips_own_frame() {
+        let (w, h, out) = (90, 160, (320, 180));
+        let wave = |v: usize, n: f32| 0.5 + 0.4 * (v as f32 / n).sin();
+        let img = Img { w, h, px: (0..w * h).map(|i| [wave(i % w, 20.0), wave(i / w, 30.0), 0.3, 1.0]).collect() };
+        let pics = |t| vec![Pic { node: None, at: t, pair: false, img: Source::Made(Rc::new(img.clone())), start: t, next: None }];
+        let spot = Spot::fit((w, h), out);
+        assert_eq!(spot, Spot { x: 109, y: 0, w: 101, h: 180 });
+        let window = Grade { gain: [0.0, 0.0, 0.0, -0.6], window: Some(crate::grade::Window::new(true)), ..Grade::default() };
+        for (size, center, angle, shutter) in [(2.0, [0.5, 0.5], 0.0, 0), (1.3, [0.7, 0.4], 20.0, 0), (0.6, [0.3, 0.5], 0.0, 0), (1.5, [0.5, 0.5], 0.0, 400_000)] {
+            let mut c = Comp::new();
+            assert!(!c.is_placed());
+            let id = c.inspector();
+            assert!(!c.is_placed(), "untouched");
+            let n = c.node_mut(id).unwrap();
+            let Op::Inspector(f) = &mut n.op else { panic!() };
+            f.xform = Xform { size, center, angle, ..Xform::default() };
+            n.shutter = shutter;
+            if shutter > 0 {
+                let keys = [(0, 0.5), (SEC, 1.5)].map(|(t, v)| Key { t, v, interp: Interp::Linear }).into();
+                n.anim.insert("Center X".into(), Curve { keys });
+            }
+            let c = c.with_fade([0, 0, 0, 0]);
+            let t = if shutter > 0 { SEC / 5 } else { 0 };
+            let new = c.render_placed((w, h), pics(t), t, t, out).unwrap();
+            let old = c.render(img.clone(), t, None);
+            let covered = |i: &Img| i.px.iter().filter(|p| p[3] > 0.5).count();
+            let same = |a: &Img, b: &Img, what: &str| {
+                // A few pixels in from the edges: those are where the old one ended.
+                for y in 4..out.1 - 4 {
+                    for x in spot.x + 4..spot.x + spot.w - 4 {
+                        let (a, b) = (a.px[y * out.0 + x], b.px[y * out.0 + x]);
+                        if (a[3] - b[3]).abs() < 0.01 && b[3] > 0.99 {
+                            assert!((0..3).all(|i| (a[i] - b[i]).abs() < 0.03), "{what} {size} at {x},{y}: {a:?} {b:?}");
+                        }
+                    }
+                }
+            };
+            let boxed = old.clone().fit(out.0, out.1);
+            same(&new, &boxed, "picture");
+            if size > 1.0 {
+                assert!(covered(&new) as f32 > covered(&boxed) as f32 * 1.1, "{size}: {} {}", covered(&new), covered(&boxed));
+            }
+            same(&new.graded(&window, spot, t), &old.graded(&window, Spot::all(w, h), t).fit(out.0, out.1), "window");
         }
     }
 }

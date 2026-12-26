@@ -101,18 +101,23 @@ pub fn warp(src: &Img, m: &Mat3, edge: Edge) -> Img {
     if *m == IDENTITY {
         return src.clone();
     }
-    let mut out = Img::new(src.w, src.h);
-    if let Some(inv) = invert(&track::norm_to_px(m, src.w, src.h)) {
-        par_rows(&mut out.px, src.w, |y, row| sweep(src, &inv, y, src.w, edge, |x, c| row[x] = c));
+    onto(src, &track::norm_to_px(m, src.w, src.h), (src.w, src.h), edge)
+}
+
+/// `src` put into a `w`×`h` picture by `px`, from its pixels to that one's.
+pub fn onto(src: &Img, px: &Mat3, (w, h): (usize, usize), edge: Edge) -> Img {
+    let mut out = Img::new(w, h);
+    if let Some(inv) = invert(px) {
+        par_rows(&mut out.px, w, |y, row| sweep(src, &inv, y, w, edge, |x, c| row[x] = c));
     }
     out
 }
 
-/// How far (pixels) anything in a `w`×`h` picture travels during the exposure.
+/// How far (pixels) anything in a `w`×`h` picture travels during the exposure. `at`: from its pixels to the result's.
 fn travel(at: &impl Fn(f64) -> Mat3, w: usize, h: usize) -> f64 {
     let spots = |k: f64| {
         let m = at(k);
-        [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.5, 0.5]].map(|p| apply(&m, p)).map(|p| [p[0] * w as f64, p[1] * h as f64])
+        [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.5, 0.5]].map(|p| apply(&m, [p[0] * w as f64 - 0.5, p[1] * h as f64 - 0.5]))
     };
     let mut far = [0.0f64; 5];
     let mut last = spots(0.0);
@@ -130,14 +135,20 @@ pub fn steps(far: f64) -> usize {
 }
 
 /// `src` as a camera sees it while it moves: `at(0..1)` is where it is during the exposure.
-pub fn expose(mut src: Img, at: impl Fn(f64) -> Mat3, edge: Edge) -> Img {
+pub fn expose(src: Img, at: impl Fn(f64) -> Mat3, edge: Edge) -> Img {
     let (w, h) = (src.w, src.h);
-    let far = travel(&at, w, h);
+    expose_onto(src, |k| track::norm_to_px(&at(k), w, h), (w, h), edge)
+}
+
+/// The same into a `w`×`h` picture; `px` goes from the pixels of `src` to that one's.
+pub fn expose_onto(mut src: Img, px: impl Fn(f64) -> Mat3, (w, h): (usize, usize), edge: Edge) -> Img {
+    let far = travel(&px, src.w, src.h);
     if far < 0.5 {
-        return warp(&src, &at(0.5), edge);
+        let m = px(0.5);
+        return if m == IDENTITY && (src.w, src.h) == (w, h) { src } else { onto(&src, &m, (w, h), edge) };
     }
-    par_rows(&mut src.px, w, |_, row| row.iter_mut().for_each(|p| *p = light(*p)));
-    let px = |k: f64| track::norm_to_px(&at(k), w, h);
+    let sw = src.w;
+    par_rows(&mut src.px, sw, |_, row| row.iter_mut().for_each(|p| *p = light(*p)));
     let back = |k: f64| invert(&px(k)).unwrap_or(NOWHERE);
     let n = steps(far);
     let spread = |parts: usize| (0..parts).map(move |i| (i as f64 + 0.5) / parts as f64);
