@@ -69,12 +69,6 @@ fn fail(msg: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, msg.to_string())
 }
 
-/// Output size for `Rgb { max_width }`: the source scaled down to fit, even dimensions.
-fn fit(sw: u32, sh: u32, max_width: u32) -> (u32, u32) {
-    let w = sw.min(max_width).max(2) & !1;
-    (w, ((sh as u64 * w as u64 / sw.max(1) as u64) as u32).max(2) & !1)
-}
-
 /// shortcut: transparency is dropped (pictures composite over black); keep alpha once nodes want it.
 fn opaque(mut rgba: Vec<u8>) -> Vec<u8> {
     rgba.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
@@ -141,12 +135,8 @@ impl Decoder {
         if is_generator(path) {
             let info = generator_info();
             let (w, h, frame) = match out {
-                VideoOut::Rgb { max_width } => {
-                    let (w, h) = fit(info.width, info.height, max_width);
-                    (w, h, vec![0; (w * h * 4) as usize])
-                }
                 VideoOut::Nv12 { width: w, height: h } => (w, h, Img::new(w as usize, h as usize).to_nv12(w as usize, h as usize)),
-                VideoOut::Off => (0, 0, Vec::new()),
+                _ => out.size(info.width, info.height).map_or((0, 0, Vec::new()), |(w, h)| (w, h, vec![0; (w * h * 4) as usize])),
             };
             return Ok(Self::still(info, w, h, frame, "generated"));
         }
@@ -154,9 +144,8 @@ impl Decoder {
             let nest = nest::get(path).ok_or_else(|| fail("the timeline of this compound clip is missing"))?;
             let info = nest.info.clone();
             let (width, height) = match out {
-                VideoOut::Rgb { max_width } if info.has_video() => fit(info.width, info.height, max_width),
                 VideoOut::Nv12 { .. } => return Err(fail("compound clips are made as RGB")),
-                _ => (0, 0),
+                _ => out.size(info.width, info.height).filter(|_| info.has_video()).unwrap_or_default(),
             };
             let reels = RefCell::new(Reels::new(gpu.cloned(), width.max(16)));
             let mut d = Self { audio: audio && info.has_audio, info, width, height, inner: Inner::Nest { nest, reels, next: 0, sound: Vec::new(), decoders: Vec::new(), pcm: 0 } };
@@ -185,12 +174,8 @@ impl Decoder {
         let p = ff::probe(path).map_err(|err| fail(if why.is_empty() { err.to_string() } else { format!("{err} (Windows: {why})") }))?;
         let (w, h, px) = match out {
             _ if p.info.width == 0 => (0, 0, Pixels::Rgba),
-            VideoOut::Rgb { max_width } => {
-                let (w, h) = fit(p.info.width, p.info.height, max_width);
-                (w, h, Pixels::Rgba)
-            }
             VideoOut::Nv12 { width, height } => (width, height, Pixels::Nv12),
-            VideoOut::Off => (0, 0, Pixels::Rgba),
+            _ => out.size(p.info.width, p.info.height).map_or((0, 0, Pixels::Rgba), |(w, h)| (w, h, Pixels::Rgba)),
         };
         if p.still {
             let frame = ff::still(path, w.max(2), h.max(2), px, p.matrix).map_err(fail)?;
@@ -361,12 +346,8 @@ fn wic_load(path: &Path, out: VideoOut) -> Result<(Info, u32, u32, Vec<u8>)> {
         let (mut sw, mut sh) = (0, 0);
         rot.GetSize(&mut sw, &mut sh)?;
         let (w, h, nv12) = match out {
-            VideoOut::Rgb { max_width } => {
-                let (w, h) = fit(sw, sh, max_width);
-                (w, h, false)
-            }
             VideoOut::Nv12 { width, height } => (width, height, true),
-            VideoOut::Off => (2, 2, false),
+            _ => out.size(sw, sh).map_or((2, 2, false), |(w, h)| (w, h, false)),
         };
         let scaler = f.CreateBitmapScaler()?;
         scaler.Initialize(&rot, w, h, WICBitmapInterpolationModeFant)?;

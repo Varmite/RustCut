@@ -27,6 +27,7 @@ mod nvafx;
 mod player;
 mod project;
 mod onnx;
+mod pack;
 mod caption;
 mod smart;
 mod speech;

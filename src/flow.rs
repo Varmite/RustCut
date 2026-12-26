@@ -558,7 +558,7 @@ mod tests {
             let seg = Seg { path: Some(path.clone()), src_out: 2 * SEC, comp: Some(Arc::new(c)), ..Seg::default() };
             let stack = Stack { size: (1920, 1080), fps: crate::monitor::Fps(30, 1), phase: 0, layers: vec![Layer { seg, ..Layer::default() }] };
             let mut reels = Reels::new(mf::Gpu::new().ok(), 1920);
-            (0..4).for_each(|n| drop(stack.show(&mut reels, n * frame).unwrap()));
+            (0..4).for_each(|n| drop(stack.show(&mut reels, n * frame, 1).unwrap()));
             let (mut fetch, mut make, mut worst) = (0.0f32, 0.0, 0.0f32);
             for n in 4..60i64 {
                 let t = std::time::Instant::now();

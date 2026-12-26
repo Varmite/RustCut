@@ -76,7 +76,7 @@ impl App {
     pub(super) fn new_timeline(&mut self, name: &str) {
         let name = self.unique_timeline_name(name.trim());
         let mut t = NamedTimeline::new(&name, self.bin.min(self.bins.len() - 1));
-        t.timeline = Timeline { format: self.timeline.format, ..Timeline::default() };
+        t.timeline = Timeline { format: self.timeline.format, fill: self.timeline.fill, ..Timeline::default() };
         self.timelines.push(t);
         self.tl_undo.push(Default::default());
         self.switch_timeline(self.timelines.len() - 1);
@@ -85,19 +85,19 @@ impl App {
     /// Ask for a new timeline's name and settings; it starts with the pool items `media`.
     pub(super) fn ask_new_timeline(&mut self, media: Vec<usize>) {
         self.custom_format = [false; 2];
-        self.dialog = Some(Dialog::NameTimeline { index: None, name: self.unique_timeline_name("Timeline"), media, format: Some(self.timeline.format) });
+        self.dialog = Some(Dialog::NameTimeline { index: None, name: self.unique_timeline_name("Timeline"), media, format: Some((self.timeline.format, self.timeline.fill)) });
     }
 
     /// Show timeline `i`'s name, with its size and frame rate if `settings`.
     pub(super) fn ask_timeline(&mut self, i: usize, settings: bool) {
         self.custom_format = [false; 2];
-        self.dialog = Some(Dialog::NameTimeline { index: Some(i), name: self.timelines[i].name.clone(), media: Vec::new(), format: settings.then(|| self.content(i).format) });
+        self.dialog = Some(Dialog::NameTimeline { index: Some(i), name: self.timelines[i].name.clone(), media: Vec::new(), format: settings.then(|| (self.content(i).format, self.content(i).fill)) });
     }
 
-    /// Give timeline `i` another size and frame rate: a step in its own undo history, also while it isn't open.
-    pub(super) fn set_format(&mut self, i: usize, format: Option<Format>) {
+    /// Give timeline `i` another size, frame rate and Zoom to Fit: a step in its own undo history, also while it isn't open.
+    pub(super) fn set_format(&mut self, i: usize, (format, fill): (Option<Format>, bool)) {
         let mut new = self.content(i).clone();
-        new.format = format;
+        (new.format, new.fill) = (format, fill);
         if i == self.current_tl {
             let before = std::mem::replace(&mut self.timeline, new);
             self.commit(before);
@@ -239,7 +239,7 @@ impl App {
         let (mut tl, format) = (self.timeline.clone(), self.canvas());
         let fps = self.fps();
         tl.remove(&refs);
-        let mut inner = Timeline { video: Vec::new(), audio: Vec::new(), next_link: tl.next_link, format: format.map(|[width, height]| Format { width, height, fps: (fps.0 as u32, fps.1 as u32) }), ..Timeline::default() };
+        let mut inner = Timeline { video: Vec::new(), audio: Vec::new(), next_link: tl.next_link, format: format.map(|[width, height]| Format { width, height, fps: (fps.0 as u32, fps.1 as u32) }), fill: tl.fill, ..Timeline::default() };
         let mut spots = Vec::new();
         for kind in [Kind::Video, Kind::Audio] {
             let mut used: Vec<usize> = clips.iter().filter(|c| c.0 == kind).map(|c| c.1).collect();

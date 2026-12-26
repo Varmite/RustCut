@@ -42,6 +42,8 @@ pub struct Prefs {
     pub waveforms: bool,
     /// Frames for action and titles over the viewers' pictures.
     pub safe_areas: bool,
+    /// Viewers play this many times smaller than usual (1 to 4).
+    pub playback: usize,
     /// Changing a clip's speed moves the clips after it along.
     pub ripple_speed: bool,
     /// Where the Deliver page puts files (None: the Videos folder).
@@ -106,7 +108,7 @@ pub const TRACK_RANGE: std::ops::RangeInclusive<f32> = 28.0..=260.0;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { cache: cache::Settings::default(), layout: None, ui_scale: 1.0, animations: true, live_save: true, backups: true, autosave_min: 5, snapping: true, linked: true, follow_selection: false, track_h: None, clip_pictures: true, waveforms: true, safe_areas: false, ripple_speed: true, render_dir: None, still_secs: 5.0, trans_secs: 1.0, std_video: "Cross Dissolve".into(), std_audio: "Equal Power Fade".into(), favorites: Default::default(), render: Default::default(), render_presets: Default::default(), normalize: Default::default(), panels: Default::default(), open: Default::default(), welcomed: false, offered: 0, fetch_ffmpeg: true, check_updates: true, silence: Default::default(), paste: Default::default(), ripple_duration: true, duck: Default::default(), captions: Default::default(), caption_styles: Default::default(), smart_best: false, ai: false }
+        Self { cache: cache::Settings::default(), layout: None, ui_scale: 1.0, animations: true, live_save: true, backups: true, autosave_min: 5, snapping: true, linked: true, follow_selection: false, track_h: None, clip_pictures: true, waveforms: true, safe_areas: false, playback: 1, ripple_speed: true, render_dir: None, still_secs: 5.0, trans_secs: 1.0, std_video: "Cross Dissolve".into(), std_audio: "Equal Power Fade".into(), favorites: Default::default(), render: Default::default(), render_presets: Default::default(), normalize: Default::default(), panels: Default::default(), open: Default::default(), welcomed: false, offered: 0, fetch_ffmpeg: true, check_updates: true, silence: Default::default(), paste: Default::default(), ripple_duration: true, duck: Default::default(), captions: Default::default(), caption_styles: Default::default(), smart_best: false, ai: false }
     }
 }
 
@@ -116,7 +118,9 @@ impl Prefs {
     }
 
     pub fn load(library: &Path) -> Self {
-        let p = std::fs::read(Self::path(library)).ok().and_then(|b| Self::read(&b)).unwrap_or_default();
+        let mut p = std::fs::read(Self::path(library)).ok().and_then(|b| Self::read(&b)).unwrap_or_default();
+        p.cache.update();
+        p.playback = p.playback.clamp(1, 4);
         p.apply();
         p
     }
@@ -304,15 +308,15 @@ pub fn rate_label((n, d): (u32, u32)) -> String {
     if d == 1 { format!("{v} fps") } else { format!("{v:.3} fps") }
 }
 
-/// A timeline's size and frame rate; None follows its first clip, whose picture is `first`. `custom_on`: which of the two are
+/// A timeline's size and frame rate, and whether pictures of another shape fill it; None follows its first clip, whose picture is `first`. `custom_on`: which of the two are
 /// shown as custom numbers even where they match a preset.
-pub fn format_rows(ui: &mut egui::Ui, f: &mut Option<Format>, first: Option<&crate::mf::Info>, custom_on: &mut [bool; 2]) {
+pub fn format_rows(ui: &mut egui::Ui, f: &mut Option<Format>, fill: &mut bool, first: Option<&crate::mf::Info>, custom_on: &mut [bool; 2]) {
     // Size: None follows the first clip; a preset; or custom numbers.
     let size = f.map(|f| (f.width, f.height));
     let matched = first.map_or("no picture yet".into(), |i| format!("{} × {}", i.width, i.height));
     let own = first.map_or((1920, 1080), |i| (i.width & !1, i.height & !1));
     let (mut pick, mut custom_size, mut custom_rate) = (size, false, false);
-    row(ui, "Timeline resolution", "The size of the picture you edit and render. Clips of another shape are fitted inside it with black bars.", |ui| {
+    row(ui, "Timeline resolution", "The size of the picture you edit and render. Clips of another shape are fitted inside it with black bars, unless Zoom to Fit is on.", |ui| {
         let mut opts: Vec<(Option<(u32, u32)>, String)> = vec![(None, format!("Match first clip ({matched})"))];
         opts.extend(SIZES.iter().map(|&(w, h, n)| (Some((w, h)), format!("{n}  {w} × {h}"))));
         opts.push((CUSTOM, "Custom".into()));
@@ -333,6 +337,7 @@ pub fn format_rows(ui: &mut egui::Ui, f: &mut Option<Format>, first: Option<&cra
         });
         pick = Some((w & !1, h & !1));
     }
+    row(ui, "Zoom to Fit", "Clips of another shape fill the whole picture, cut off at two sides, instead of having black bars: 16:9 clips on a 9:16 timeline, say. Zoom and Position in the inspector go on from there.", |ui| ui.checkbox(fill, ""));
     let fallback_fps = first.map_or((30, 1), |i| i.fps);
     let rate = f.map(|f| f.fps);
     let mut fps = rate;
@@ -459,12 +464,12 @@ impl App {
         }
         let first = self.first_picture(&self.timeline);
         let before = self.timeline.clone();
-        let mut f = self.timeline.format;
+        let (mut f, mut fill) = (self.timeline.format, self.timeline.fill);
         section(ui, "Timeline Format");
-        format_rows(ui, &mut f, first.as_ref(), &mut self.custom_format);
-        if f != self.timeline.format {
+        format_rows(ui, &mut f, &mut fill, first.as_ref(), &mut self.custom_format);
+        if (f, fill) != (self.timeline.format, self.timeline.fill) {
             self.look_before.get_or_insert(before); // one undo step per drag
-            self.timeline.format = f;
+            (self.timeline.format, self.timeline.fill) = (f, fill);
         }
         let (w, h) = self.canvas().map_or((0, 0), |[w, h]| (w, h));
         row(ui, "Render size", "What Deliver writes at most: H.264 stops at 4096 a side, H.265 at 8192", |ui| {
@@ -505,13 +510,17 @@ impl App {
 
     fn playback_settings(&mut self, ui: &mut egui::Ui) {
         let mut p = self.prefs.clone();
+        section(ui, "Playback");
+        row(ui, "Playback resolution", super::widgets::RESOLUTION_TIP, |ui| {
+            choice(ui, "playback-size", &mut p.playback, &super::widgets::RESOLUTIONS.map(|(n, name)| (n, name.to_string())));
+        });
         section(ui, "Render Cache");
         row(ui, "Cache mode", "None: never. Smart: clips with a composition or grade, plus flagged ones. User: only clips you flag (right-click ▸ Render Cache Clip).", |ui| {
             let opts: Vec<(cache::Mode, String)> = cache::Mode::ALL.iter().map(|&(m, n)| (m, n.to_string())).collect();
             choice(ui, "cache-mode", &mut p.cache.mode, &opts);
         });
         let max = (cache::ram_gb() * 0.75).floor().max(1.0);
-        row(ui, "Memory limit", "RAM the cache may use. Lowering it frees memory at once.", |ui| ui.add(egui::Slider::new(&mut p.cache.ram_gb, 0.5..=max).step_by(0.5).suffix(" GB")));
+        row(ui, "Memory limit", "RAM the cache may use at most. Lowering it frees memory at once. It stops growing by itself when the computer runs short of memory.", |ui| ui.add(egui::Slider::new(&mut p.cache.ram_gb, 0.5..=max).step_by(0.5).suffix(" GB")));
         let (used, limit) = CACHE.usage();
         let gb = |b: usize| b as f64 / (1u64 << 30) as f64;
         row(ui, "In use", "", |ui| {

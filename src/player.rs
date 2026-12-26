@@ -2,7 +2,7 @@
 //! this thread decodes the frame under that time and hands it back as RGBA.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -132,6 +132,8 @@ pub struct Layer {
     pub seg: Seg,
     /// Works on the picture under it (an adjustment clip).
     pub adjust: bool,
+    /// A picture of another shape fills the frame, cut off at two sides, instead of fitting inside it.
+    pub fill: bool,
     pub blend: Blend,
     /// In transition: from this, this way, over this range of the stack's time.
     pub from: Option<Box<(Layer, Fx, i64, i64)>>,
@@ -204,6 +206,11 @@ impl Stack {
 
     /// Put `fetch`'s frames together. Needs no decoder, so it can run on any thread.
     pub fn compose(&self, frames: &[Shot], t: i64, w: usize, h: usize) -> Img {
+        // A render of another shape gets bars around the timeline's frame: its pictures fill that, not the render.
+        let inner = Spot::fit((self.size.0 as usize, self.size.1 as usize), (w, h));
+        if (inner.w, inner.h) != (w, h) && !comp::same_shape((inner.w, inner.h), (w, h)) && self.layers.iter().any(|l| l.fill || l.from.as_ref().is_some_and(|f| f.0.fill)) {
+            return self.compose(frames, t, inner.w, inner.h).fit(w, h);
+        }
         let (mut frames, mut out) = (frames.iter(), Img::new(w, h));
         for l in &self.layers {
             let mut top = l.picture(&mut frames, t, &out);
@@ -228,16 +235,17 @@ impl Stack {
         (self.fps.snap(t + self.phase + 1) - self.phase).max(0)
     }
 
-    /// The size viewers show it at.
-    fn preview(&self) -> (usize, usize) {
+    /// The size viewers show it at, `n` times smaller than usual.
+    fn preview(&self, n: usize) -> (usize, usize) {
         let (w, h) = self.size;
         let k = (PREVIEW_WIDTH as f32 / w.max(1) as f32).min(1.0);
-        (((w as f32 * k) as usize).max(2) & !1, ((h as f32 * k) as usize).max(2) & !1)
+        let side = |v: u32| ((((v as f32 * k) as usize).max(2) & !1) / n).max(2);
+        (side(w), side(h))
     }
 
     /// One finished viewer frame at `t`.
-    pub fn show(&self, reels: &mut Reels, t: i64) -> Result<(Frame, i64, i64), String> {
-        let ((w, h), (a, b)) = (self.preview(), self.frame(t));
+    pub fn show(&self, reels: &mut Reels, t: i64, small: usize) -> Result<(Frame, i64, i64), String> {
+        let ((w, h), (a, b)) = (self.preview(small), self.frame(t));
         let img = self.render(reels, self.moment(t), w, h)?;
         Ok((Frame { width: w, height: h, rgba: img.to_rgba(), on_gpu: false }, a, b))
     }
@@ -291,8 +299,10 @@ impl Layer {
         pics.extend(shots.iter().map(|(n, s)| Pic { node: n.node, at: n.at, pair: n.pair, img: Source::Raw(&s.frame), start: s.start - n.shift, next: s.next.as_ref().map(|(f, b, k)| (Source::Raw(f), b - n.shift, *k)) }));
         // Another shape than the timeline's: scaled as a whole, not cut off at its own edges.
         let placed = self.comp().is_some_and(|c| self.seg.view.is_none() && !comp::same_shape(size, (w, h)) && c.is_placed());
+        // Filling the frame, the clip's own is the bigger one.
+        let room = if self.fill { comp::cover(size, (w, h)) } else { (w, h) };
         let img = match self.comp() {
-            Some(c) if placed => c.render_placed(size, pics, now, at, (w, h)).unwrap_or_else(|| Img::new(w, h)),
+            Some(c) if placed => c.render_placed(size, pics, now, at, room).unwrap_or_else(|| Img::new(w, h)),
             Some(c) => c.render_with(size, pics, now, at, self.seg.view),
             _ => match pics.pop().map(|p| p.img) {
                 Some(Source::Raw(f)) => Img::from_rgba(&f.rgba, f.width, f.height),
@@ -302,12 +312,12 @@ impl Layer {
         };
         let img = match &self.seg.grade {
             Some(g) if !g.is_identity() => {
-                let spot = if placed { Spot::fit(size, (w, h)) } else { Spot::all(img.w, img.h) };
+                let spot = if placed { Spot::fit(size, room) } else { Spot::all(img.w, img.h) };
                 img.graded(g, spot, at)
             }
             _ => img,
         };
-        img.fit(w, h)
+        if self.fill { img.fill(w, h) } else { img.fit(w, h) }
     }
 }
 
@@ -387,12 +397,24 @@ impl Program {
     }
 }
 
+/// How a viewer wants its pictures.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Way {
+    /// A control is being dragged: the next picture soon matters more than every last pixel of it.
+    pub quick: bool,
+    /// Time runs on at normal speed, so the next pictures can be made ahead.
+    pub playing: bool,
+    /// The playback resolution: this many times smaller than usual (0 is 1). Left alone, a picture gets its full size.
+    pub small: usize,
+}
+
 #[derive(Default)]
 struct State {
     segs: Vec<Seg>,
+    /// Goes up when `segs` change.
+    version: u64,
     t: i64,
-    /// A control is being dragged: the next picture soon matters more than every last pixel of it.
-    quick: bool,
+    way: Way,
     frame: Option<Frame>,
     error: Option<String>,
 }
@@ -409,11 +431,15 @@ impl Player {
         Self { shared }
     }
 
-    pub fn request(&self, segs: Vec<Seg>, t: i64, quick: bool) {
+    pub fn request(&self, segs: Vec<Seg>, t: i64, way: Way) {
         let mut st = self.shared.0.lock().unwrap();
-        if st.segs != segs || (st.t, st.quick) != (t, quick) {
-            st.segs = segs;
-            (st.t, st.quick) = (t, quick);
+        let other = st.segs != segs;
+        if other || (st.t, st.way) != (t, way) {
+            if other {
+                st.segs = segs;
+                st.version += 1;
+            }
+            (st.t, st.way) = (t, way);
             self.shared.1.notify_one();
         }
     }
@@ -455,24 +481,41 @@ pub struct Open {
     held: Option<(Frame, i64)>,
     /// The last stretch decoded for `present_back`: frames with their start and end.
     back: Vec<(Arc<Frame>, i64, i64)>,
+    used: std::time::Instant,
 }
+
+/// This many decoders stay open however long ago they were used, others close after `UNUSED`: a 4K file takes over 200 MB.
+const SPARE: usize = 6;
+const UNUSED: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Every open picture decoder. A file has more than one when several layers show different parts of it at once.
 pub struct Reels {
     gpu: Option<Gpu>,
     max_width: u32,
-    // shortcut: decoders stay open for every file ever shown; evict LRU if projects get large.
+    small: u32,
     open: HashMap<PathBuf, Vec<Open>>,
 }
 
 impl Reels {
     pub fn new(gpu: Option<Gpu>, max_width: u32) -> Self {
-        Self { gpu, max_width, open: HashMap::new() }
+        Self { gpu, max_width, small: 1, open: HashMap::new() }
     }
 
-    /// A new picture starts: every decoder is free again.
+    /// Decoding `n` times smaller than that.
+    pub fn smaller(self, n: usize) -> Self {
+        Self { small: n.max(1) as u32, ..self }
+    }
+
+    /// A new picture starts: every decoder is free again, and those not used for a while are closed.
     pub fn rest(&mut self) {
         self.open.values_mut().flatten().for_each(|o| o.busy = false);
+        let mut used: Vec<_> = self.open.values().flatten().map(|o| o.used).collect();
+        if used.len() > SPARE {
+            used.sort_unstable();
+            let oldest = used[used.len() - SPARE];
+            self.open.values_mut().for_each(|l| l.retain(|o| o.used >= oldest || o.used.elapsed() < UNUSED));
+            self.open.retain(|_, l| !l.is_empty());
+        }
     }
 
     /// `present` from the free decoder of `path` that gets to `t` quickest, opening another if none is free.
@@ -566,7 +609,6 @@ impl Reels {
         })
     }
 
-    #[cfg(test)]
     pub fn decoders(&self) -> usize {
         self.open.values().map(Vec::len).sum()
     }
@@ -617,15 +659,15 @@ impl Reels {
             Some(i) => i,
             None => {
                 let slow = list.first().is_some_and(|o| o.slow > SLOW_LIMIT);
-                list.push(Open::new(path, self.gpu.as_ref().filter(|_| !slow), self.max_width, if slow { SLOW_LIMIT + 1 } else { 0 })?);
+                list.push(Open::new(path, self.gpu.as_ref().filter(|_| !slow), (self.max_width, self.small), if slow { SLOW_LIMIT + 1 } else { 0 })?);
                 list.len() - 1
             }
         };
         if list[i].slow == SLOW_LIMIT {
             // Past the limit the count stays above it, so the CPU decoder is kept.
-            list[i] = Open::new(path, None, self.max_width, SLOW_LIMIT + 1)?;
+            list[i] = Open::new(path, None, (self.max_width, self.small), SLOW_LIMIT + 1)?;
         }
-        list[i].busy = true;
+        (list[i].busy, list[i].used) = (true, std::time::Instant::now());
         let r = f(&mut list[i]);
         if r.is_err() {
             self.open.remove(path);
@@ -645,8 +687,8 @@ fn between(f: &Frame, next: &Frame, k: f32) -> Arc<Frame> {
 }
 
 impl Open {
-    fn new(path: &Path, gpu: Option<&Gpu>, max_width: u32, slow: u32) -> windows::core::Result<Self> {
-        Ok(Self { dec: Decoder::open(path, gpu, VideoOut::Rgb { max_width }, false)?, last: None, ahead: None, slow, busy: false, held: None, back: Vec::new() })
+    fn new(path: &Path, gpu: Option<&Gpu>, (max_width, n): (u32, u32), slow: u32) -> windows::core::Result<Self> {
+        Ok(Self { dec: Decoder::open(path, gpu, VideoOut::Small { max_width, n }, false)?, last: None, ahead: None, slow, busy: false, held: None, back: Vec::new(), used: std::time::Instant::now() })
     }
 }
 
@@ -665,6 +707,8 @@ struct Raw {
     a: i64,
     b: i64,
     frames: Vec<Shot>,
+    /// How many times smaller than usual they were decoded.
+    level: usize,
     /// The same, this many times smaller.
     small: Option<(usize, Vec<Shot>)>,
 }
@@ -682,29 +726,28 @@ impl Raw {
         self.a <= t && t < self.b && self.of == Self::sources(seg, t) && seg.stack.as_ref().is_none_or(|k| k.frame(t).0 == self.a)
     }
 
-    fn load(reels: &mut Reels, seg: &Seg, t: i64) -> Result<Raw, String> {
+    fn load(reels: &mut Reels, level: usize, seg: &Seg, t: i64) -> Result<Raw, String> {
         let of = Self::sources(seg, t);
         if let Some(stack) = &seg.stack {
             // As a render shows it: the clock that plays runs on between frames.
             let (a, b) = stack.frame(t);
-            return Ok(Raw { of, a, b, frames: stack.fetch(reels, stack.moment(t))?, small: None });
+            return Ok(Raw { of, a, b, frames: stack.fetch(reels, stack.moment(t))?, level, small: None });
         }
         let Some(path) = &seg.path else { return Err("Nothing to decode".into()) };
         reels.rest();
         let (f, a, b) = reels.present(path, t).map_err(|e| format!("{}: {e}", path.display()))?;
         // Sound-only files have no picture: black.
-        Ok(Raw { of, a, b, frames: vec![Shot { frame: f.unwrap_or_else(black).into(), start: a, next: None }], small: None })
+        Ok(Raw { of, a, b, frames: vec![Shot { frame: f.unwrap_or_else(black).into(), start: a, next: None }], level, small: None })
     }
 
-    /// The finished picture, `n` times smaller than usual.
+    /// The finished picture, `n` times smaller than it was decoded.
     fn show(&mut self, seg: &Seg, t: i64, n: usize) -> Frame {
         if n > 1 && self.small.as_ref().is_none_or(|s| s.0 != n) {
             self.small = Some((n, self.frames.iter().map(|s| s.shrink(n)).collect()));
         }
         let frames = if n > 1 { self.small.as_ref().map_or(&self.frames, |s| &s.1) } else { &self.frames };
         if let Some(stack) = &seg.stack {
-            let (w, h) = stack.preview();
-            let (w, h) = ((w / n).max(2), (h / n).max(2));
+            let (w, h) = stack.preview(self.level * n);
             return Frame { width: w, height: h, rgba: stack.compose(frames, stack.moment(t), w, h).to_rgba(), on_gpu: false };
         }
         // Looks are keyed by the frame's own source time, as the trackers saw it.
@@ -738,82 +781,190 @@ pub fn shrink(f: &Frame, n: usize) -> Frame {
     Frame { width: w, height: h, rgba, on_gpu: f.on_gpu }
 }
 
+/// A finished picture: what it shows (its file, stack and look), the source range it covers, how many times smaller than
+/// usual it is, and what to add to its source time for the timeline's.
+struct Shown {
+    seg: Seg,
+    a: i64,
+    b: i64,
+    n: usize,
+    zero: i64,
+}
+
+impl Shown {
+    fn fits(&self, s: &Seg, t: i64) -> bool {
+        let o = &self.seg;
+        self.a <= t && t < self.b && o.path == s.path && o.stack == s.stack && (&o.comp, o.view, &o.grade) == (&s.comp, s.view, &s.grade)
+    }
+
+    /// Where it ends on the timeline.
+    fn end(&self) -> i64 {
+        self.b.min(self.seg.src_out) + self.zero
+    }
+}
+
+/// Pictures made ahead while playing: at most this many, and this many bytes.
+const AHEAD: (usize, usize) = (8, 70 << 20);
+
+enum Job {
+    Show,
+    /// While playing: the picture after the last one made.
+    Ahead,
+    /// Left alone for a moment: decode it whole, so the first edit shows at once, and show that if it was smaller.
+    Whole,
+}
+
+struct Worker {
+    gpu: Option<Gpu>,
+    /// Decoders by how many times smaller than usual they decode.
+    reels: HashMap<usize, Reels>,
+    raw: Option<Raw>,
+    /// How long the last picture's look took, as if at the size it was decoded.
+    cost: std::time::Duration,
+}
+
+impl Worker {
+    fn holds(&self, seg: &Seg, t: i64, level: usize) -> bool {
+        self.raw.as_ref().is_some_and(|r| r.level <= level && r.holds(seg, t))
+    }
+
+    fn load(&mut self, seg: &Seg, t: i64, level: usize) -> Result<&mut Raw, String> {
+        if !self.holds(seg, t, level) {
+            self.raw = None; // its memory first
+            let reels = self.reels.entry(level).or_insert_with(|| Reels::new(self.gpu.clone(), PREVIEW_WIDTH).smaller(level));
+            self.raw = Some(Raw::load(reels, level, seg, t)?);
+        }
+        self.raw.as_mut().ok_or_else(String::new)
+    }
+
+    /// The picture at `t` with the range it covers and how many times smaller it is. `last`: how much the one on screen is.
+    fn picture(&mut self, seg: &Seg, t: i64, level: usize, quick: bool, last: usize) -> Result<(Frame, i64, i64, usize), String> {
+        if seg.path.is_none() && seg.stack.is_none() {
+            return Ok((black(), i64::MIN, i64::MAX, 1)); // a gap: one black frame covers it all
+        }
+        // Pictures on the way to a value aren't worth keeping, nor pushing others out for.
+        let key = (seg.cache && !quick).then(|| cache::key(seg, level)).flatten();
+        // A cached frame needs no decode and no processing.
+        if let Some((f, a, b)) = key.and_then(|k| CACHE.get(k, t)) {
+            return Ok((f, a, b, level));
+        }
+        let cost = self.cost;
+        let r = self.load(seg, t, level)?;
+        // Never back up in size during one drag, or the picture would flicker between two.
+        let n = if quick { (cost.div_duration_f32(QUICK).sqrt().ceil() as usize).max(last.div_ceil(r.level)).clamp(1, r.most()) } else { 1 };
+        let from = std::time::Instant::now();
+        let out = r.show(seg, t, n);
+        let (a, b, n, cost) = (r.a, r.b, n * r.level, from.elapsed() * (n * n) as u32);
+        self.cost = cost;
+        if let Some(k) = key.filter(|_| n == level) {
+            CACHE.put(k, a, b.min(a + SEC), &out, true);
+        }
+        Ok((out, a, b, n))
+    }
+}
+
 fn run(shared: &(Mutex<State>, Condvar), ctx: &egui::Context) {
     if let Err(e) = mf::init_thread() {
         shared.0.lock().unwrap().error = Some(format!("Media Foundation failed to start: {e}"));
         return;
     }
-    let mut reels = Reels::new(Gpu::new().ok(), PREVIEW_WIDTH);
-    // What the current frame shows (its file, stack and look), the source range it covers and how much smaller it is.
-    let mut shown: Option<(Seg, i64, i64, usize)> = None;
-    let mut raw: Option<Raw> = None;
-    // How long the last picture's look took, as if at full size.
-    let mut cost = std::time::Duration::ZERO;
+    let mut worker = Worker { gpu: Gpu::new().ok(), reels: HashMap::new(), raw: None, cost: std::time::Duration::ZERO };
+    let mut shown: Option<Shown> = None;
+    let mut ahead: VecDeque<(Shown, Frame)> = VecDeque::new();
+    // Timeline times that can't be decoded ahead, or whole: not tried again until something changes.
+    let (mut version, mut blind, mut failed) = (0, None, None);
     loop {
-        let (seg, t, quick) = {
+        let (job, seg, t, zero, way) = {
             let mut st = shared.0.lock().unwrap();
             loop {
-                match want(&st.segs, st.t) {
-                    Some((s, t)) => {
-                        let same = |o: &Seg| o.path == s.path && o.stack == s.stack && (&o.comp, o.view, &o.grade) == (&s.comp, s.view, &s.grade);
-                        if !matches!(&shown, Some((o, a, b, n)) if same(o) && *a <= t && t < *b && (*n == 1 || st.quick)) {
-                            break (s.clone(), t, st.quick);
+                if st.version != version {
+                    version = st.version;
+                    (blind, failed) = (None, None);
+                    ahead.clear();
+                }
+                let way = Way { small: st.way.small.max(1), ..st.way };
+                let end = total(&st.segs);
+                let now = st.t.clamp(0, (end - 2).max(0)); // as `want` does
+                let Some((s, t)) = want(&st.segs, now) else {
+                    st = shared.1.wait(st).unwrap();
+                    continue;
+                };
+                let Some(o) = shown.as_ref().filter(|o| o.fits(s, t) && (o.n <= way.small || way.quick)) else {
+                    break (Job::Show, s.clone(), t, now - t, way);
+                };
+                if way.playing && !way.quick {
+                    let next = ahead.back().map_or(o.b.min(s.src_out) + now - t, |a| a.0.end());
+                    let full = ahead.len() >= AHEAD.0 || ahead.iter().map(|a| a.1.rgba.len()).sum::<usize>() >= AHEAD.1;
+                    if !full && next < end - 1 && blind != Some(next)
+                        && let Some((s, t)) = want(&st.segs, next)
+                    {
+                        break (Job::Ahead, s.clone(), t, next - t, way);
+                    }
+                } else if !way.quick && (s.path.is_some() || s.stack.is_some()) && (o.n > 1 || !worker.holds(s, t, 1)) && failed != Some(now) {
+                    let asked = (Job::Whole, s.clone(), t, now - t, way);
+                    let (back, idle) = shared.1.wait_timeout(st, std::time::Duration::from_millis(250)).unwrap();
+                    if idle.timed_out() {
+                        break asked;
+                    }
+                    st = back;
+                    continue;
+                }
+                // Nothing to do: what a quick look over many clips opened is closed soon, not at the next picture.
+                if worker.reels.values().any(|r| r.decoders() > SPARE) {
+                    let (back, idle) = shared.1.wait_timeout(st, UNUSED).unwrap();
+                    st = back;
+                    if idle.timed_out() {
+                        worker.reels.values_mut().for_each(Reels::rest);
+                    }
+                    continue;
+                }
+                st = shared.1.wait(st).unwrap();
+            }
+        };
+        worker.reels.retain(|n, _| *n == 1 || *n == way.small);
+        let new = |a, b, n| Shown { seg: seg.clone(), a, b, n, zero };
+        let frame = match job {
+            Job::Ahead => {
+                match worker.picture(&seg, t, way.small, false, 1) {
+                    Ok((f, a, b, n)) => ahead.push_back((new(a, b, n), f)),
+                    Err(_) => blind = Some(t + zero),
+                }
+                continue;
+            }
+            Job::Whole => {
+                let Ok(raw) = worker.load(&seg, t, 1) else {
+                    failed = Some(t + zero);
+                    continue;
+                };
+                if shown.as_ref().is_none_or(|s| s.n == 1) {
+                    continue;
+                }
+                shown = Some(new(raw.a, raw.b, 1));
+                raw.show(&seg, t, 1)
+            }
+            Job::Show => {
+                let ready = ahead.iter().position(|a| a.0.fits(&seg, t) && a.0.n <= way.small);
+                if let Some((s, f)) = ready.and_then(|i| ahead.drain(..=i).next_back()) {
+                    shown = Some(s);
+                    f
+                } else {
+                    ahead.clear();
+                    match worker.picture(&seg, t, way.small, way.quick, shown.as_ref().map_or(1, |s| s.n)) {
+                        Ok((f, a, b, n)) => {
+                            shown = Some(new(a, b, n));
+                            f
                         }
-                        // Shown from the cache and left alone for a moment: decode it, so the first edit shows at once.
-                        if s.cache && !raw.as_ref().is_some_and(|r| r.holds(s, t)) {
-                            let (s, asked) = (s.clone(), t);
-                            let (back, idle) = shared.1.wait_timeout(st, std::time::Duration::from_millis(250)).unwrap();
-                            st = back;
-                            if idle.timed_out() {
-                                drop(st);
-                                raw = Raw::load(&mut reels, &s, asked).ok();
-                                st = shared.0.lock().unwrap();
-                                if raw.is_none() {
-                                    st = shared.1.wait(st).unwrap(); // it can't be decoded: wait for something else
-                                }
-                            }
+                        Err(e) => {
+                            shown = Some(new(i64::MIN, i64::MAX, 1)); // don't retry until the request changes
+                            failed = Some(t + zero);
+                            shared.0.lock().unwrap().error = Some(e);
+                            ctx.request_repaint();
                             continue;
                         }
-                        st = shared.1.wait(st).unwrap();
-                    }
-                    None => st = shared.1.wait(st).unwrap(),
-                }
-            }
-        };
-        // Pictures on the way to a value aren't worth keeping, nor pushing others out for.
-        let key = (seg.cache && !quick).then(|| cache::key(&seg)).flatten();
-        // A cached frame needs no decode and no processing.
-        let (frame, a, b, n) = if let Some((f, a, b)) = key.and_then(|k| CACHE.get(k, t)) {
-            ((*f).clone(), a, b, 1)
-        } else if seg.path.is_none() && seg.stack.is_none() {
-            // A gap: one black frame covers every gap until a clip is shown again.
-            (black(), i64::MIN, i64::MAX, 1)
-        } else {
-            if !raw.as_ref().is_some_and(|r| r.holds(&seg, t)) {
-                raw = None;
-                match Raw::load(&mut reels, &seg, t) {
-                    Ok(r) => raw = Some(r),
-                    Err(e) => {
-                        shown = Some((seg, i64::MIN, i64::MAX, 1)); // don't retry until the request changes
-                        shared.0.lock().unwrap().error = Some(e);
-                        ctx.request_repaint();
-                        continue;
                     }
                 }
             }
-            let Some(r) = &mut raw else { continue };
-            // Never back up in size during one drag, or the picture would flicker between two.
-            let last = shown.as_ref().map_or(1, |s| s.3);
-            let n = if quick { (cost.div_duration_f32(QUICK).sqrt().ceil() as usize).max(last).clamp(1, r.most()) } else { 1 };
-            let from = std::time::Instant::now();
-            let out = r.show(&seg, t, n);
-            cost = from.elapsed() * (n * n) as u32;
-            if let Some(k) = key {
-                CACHE.put(k, r.a, r.b.min(r.a + SEC), out.clone(), true);
-            }
-            (out, r.a, r.b, n)
         };
-        shown = Some((seg, a, b, n));
         shared.0.lock().unwrap().frame = Some(frame);
         ctx.request_repaint();
     }
@@ -954,7 +1105,7 @@ mod tests {
         };
         let p = Player::new(egui::Context::default());
         let show = |v: f32, quick: bool| {
-            p.request(vec![seg(v)], 0, quick);
+            p.request(vec![seg(v)], 0, Way { quick, ..Way::default() });
             let t = std::time::Instant::now();
             loop {
                 if let Some(f) = p.take_frame() {
@@ -969,6 +1120,163 @@ mod tests {
         assert!((480..1920).contains(&small), "{small}");
         assert!(show(30.0, true) <= small, "it doesn't jump back up during a drag");
         assert_eq!(show(30.0, false), 1920, "the same value, let go");
+    }
+
+    /// Playing makes pictures ahead, across cuts and gaps, at the resolution asked for; stopping shows the full one.
+    #[test]
+    fn playing_reads_ahead_at_the_playback_resolution() {
+        let dir = std::env::temp_dir().join("rustcut-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ahead.mp4");
+        crate::export::tests::make_clip(&path, 3);
+        let one = Fps(30, 1).time_of(1);
+        let clip = |a: i64, b: i64, saturation: f32| Seg { path: Some(path.clone()), src_in: a * one, src_out: b * one, grade: Some(Arc::new(Grade { saturation, ..Grade::default() })), cache: saturation == 0.5, ..Seg::default() };
+        let segs = vec![clip(60, 70, 1.5), clip(10, 25, 0.5), Seg { src_out: 5 * one, ..Seg::default() }, clip(0, 20, 1.2)];
+        let mut truth = [1, 3].map(|n| Reels::new(Gpu::new().ok(), PREVIEW_WIDTH).smaller(n));
+        let p = Player::new(egui::Context::default());
+        let get = |t: i64, way: Way, width: usize| {
+            p.request(segs.clone(), t, way);
+            let from = std::time::Instant::now();
+            loop {
+                match p.take_frame() {
+                    Some(f) if f.width == width => return f,
+                    _ => assert!(from.elapsed().as_secs() < 20, "no picture at {t}: {:?}", p.take_error()),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let mut right = |n: usize, t: i64, f: &Frame| {
+            let (s, at) = want(&segs, t).unwrap();
+            let reels = &mut truth[(n > 1) as usize];
+            reels.rest();
+            let (d, start, _) = reels.present(s.path.as_ref().unwrap(), at).unwrap();
+            let d = d.unwrap();
+            let want = comp::process(d.rgba.into(), d.width, d.height, start, None, None, s.grade.as_deref());
+            let off = want.iter().zip(&f.rgba).map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>() as f64 / want.len() as f64;
+            assert!((f.width, f.height) == (d.width, d.height) && off < 1.0, "{t}: {}x{} off by {off}", f.width, f.height);
+        };
+        let full = truth_width(&path);
+        for n in [1, 3] {
+            let way = Way { playing: true, small: n, ..Way::default() };
+            for i in (0..25).chain(30..50) {
+                let t = i * one + one / 3;
+                right(n, t, &get(t, way, (full / n) & !1));
+            }
+            // Stopped where it is, then stepping: the full size comes by itself.
+            let t = 49 * one + one / 3;
+            if n > 1 {
+                right(1, t, &get(t, Way { playing: false, ..way }, full));
+            }
+            right(1, 32 * one, &get(32 * one, Way { playing: false, ..way }, full));
+        }
+    }
+
+    fn truth_width(path: &Path) -> usize {
+        Decoder::open(path, None, VideoOut::Small { max_width: PREVIEW_WIDTH, n: 1 }, false).unwrap().width as usize
+    }
+
+    /// How long a frame takes at each playback resolution, and what the render cache makes of it.
+    #[test]
+    #[ignore]
+    fn playback_speed() {
+        mf::init_thread().unwrap();
+        let film = |name: &str, size: &str| crate::ff::tests::make(name, &["-f", "lavfi", "-i", &format!("mandelbrot=size={size}:rate=30"), "-vf", "noise=alls=8:allf=t", "-t", "3", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]).unwrap();
+        for (name, path) in [("1080p", film("play-hd.mp4", "1920x1080")), ("4K", film("play-4k.mp4", "3840x2160"))] {
+            let grade = Some(Arc::new(Grade { saturation: 1.2, contrast: 1.1, ..Grade::default() }));
+            let blur = || { let mut c = Comp::new(); c.add_effect(comp::Op::Blur { size: [12.0; 2], lock: true }); Some(Arc::new(c)) };
+            let seg = |grade, comp| Seg { path: Some(path.clone()), src_out: 3 * SEC, grade, comp, ..Seg::default() };
+            for (look, seg) in [("plain", seg(None, None)), ("graded", seg(grade.clone(), None)), ("graded, blurred", seg(grade.clone(), blur()))] {
+                print!("{name} {look:16}");
+                for n in 1..=4 {
+                    let mut w = Worker { gpu: Gpu::new().ok(), reels: HashMap::new(), raw: None, cost: Default::default() };
+                    let mut took: Vec<f64> = (0..60).map(|i| {
+                        let from = std::time::Instant::now();
+                        w.picture(&seg, i * SEC / 30 + 1000, n, false, 1).unwrap();
+                        from.elapsed().as_secs_f64() * 1000.0
+                    }).skip(5).collect();
+                    took.sort_by(f64::total_cmp);
+                    print!("   1/{n}: {:5.1} ms", took[took.len() / 2]);
+                }
+                println!();
+            }
+            let mut w = Worker { gpu: Gpu::new().ok(), reels: HashMap::new(), raw: None, cost: Default::default() };
+            let (f, ..) = w.picture(&seg(grade, None), SEC, 1, false, 1).unwrap();
+            let from = std::time::Instant::now();
+            let packs: Vec<_> = (0..20).map(|_| crate::pack::Packed::new(&f)).collect();
+            let packed = from.elapsed() / 20;
+            let from = std::time::Instant::now();
+            packs.iter().for_each(|p| assert!(p.frame().rgba == f.rgba));
+            println!("{name} cached: {:.1} MB instead of {:.1}, packed in {packed:?}, read and compared in {:?}", packs[0].bytes() as f64 / 1e6, f.rgba.len() as f64 / 1e6, from.elapsed() / 20);
+        }
+    }
+
+    /// What takes memory: many files, scrubbing, playing on, sound.
+    #[test]
+    #[ignore]
+    fn memory_use() {
+        mf::init_thread().unwrap();
+        let mb = || {
+            let ask = format!("[int]((Get-Process -Id {}).PrivateMemorySize64/1MB)", std::process::id());
+            let out = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &ask]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().parse::<i64>().unwrap()
+        };
+        let film = crate::ff::tests::make("memory-4k.mp4", &["-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=30", "-f", "lavfi", "-i", "sine=440", "-t", "4", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac"]).unwrap();
+        let files: Vec<PathBuf> = (0..11).map(|i| {
+            let p = film.with_file_name(format!("memory-{i}.mp4"));
+            std::fs::copy(&film, &p).unwrap();
+            p
+        }).collect();
+        println!("start: {} MB", mb());
+        let mut reels = Reels::new(Gpu::new().ok(), PREVIEW_WIDTH);
+        for (i, f) in files.iter().enumerate() {
+            reels.rest();
+            reels.present(f, SEC).unwrap();
+            if i % 5 == 0 { println!("{} files open: {} MB", i + 1, mb()); }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        reels.rest();
+        println!("rested, {} open: {} MB", reels.decoders(), mb());
+        for round in 0..3 {
+            for i in 0..12i64 {
+                reels.rest();
+                reels.present(&files[0], (i * 7919 % 110) * SEC / 30).unwrap();
+            }
+            println!("scrubbed {round}: {} MB", mb());
+        }
+        for round in 0..3 {
+            for i in 0..60i64 {
+                reels.rest();
+                reels.present(&files[0], i * SEC / 30 + 1000).unwrap();
+            }
+            println!("played {round}: {} MB", mb());
+        }
+        drop(reels);
+        println!("closed: {} MB", mb());
+        let segs: Vec<Seg> = files.iter().map(|f| Seg { path: Some(f.clone()), src_out: SEC, ..Seg::default() }).collect();
+        let (mut sources, mut open) = ([crate::audio::Source::new(segs, 0)], Vec::new());
+        for i in 0..files.len() {
+            crate::audio::mix(&mut sources, &mut open, 48000);
+            if i % 5 == 0 { println!("sound of {} files: {} MB", i + 1, mb()); }
+        }
+        files.iter().for_each(|f| _ = std::fs::remove_file(f));
+    }
+
+    /// Decoders of files not shown for a while are closed, never those the picture needs.
+    #[test]
+    fn unused_decoders_are_closed() {
+        let mut reels = Reels::new(None, 64);
+        let long_ago = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(60));
+        let paths: Vec<PathBuf> = (0..10).map(|i| format!("{}{i}", crate::decode::GENERATOR).into()).collect();
+        for p in &paths {
+            reels.open.insert(p.clone(), vec![Open::new(Path::new(crate::decode::GENERATOR), None, (64, 1), 0).unwrap()]);
+        }
+        reels.rest();
+        assert_eq!(reels.decoders(), 10, "just used");
+        let Some(old) = long_ago else { return };
+        paths[..7].iter().for_each(|p| reels.open.get_mut(p).unwrap()[0].used = old);
+        reels.open.get_mut(&paths[0]).unwrap()[0].used = old - std::time::Duration::from_secs(1);
+        reels.rest();
+        assert!(reels.decoders() < 10 && !reels.open.contains_key(&paths[0]) && paths[7..].iter().all(|p| reels.open.contains_key(p)));
     }
 
     #[test]

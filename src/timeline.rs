@@ -679,7 +679,7 @@ impl Track {
 }
 
 /// The timeline's picture: size and frame rate (numerator, denominator). Pictures of another shape are
-/// fitted inside it, with black bars.
+/// fitted inside it, with black bars, or fill it (`Timeline::fill`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Format {
     pub width: u32,
@@ -716,6 +716,9 @@ pub struct Timeline {
     /// Project Settings ▸ timeline format. None: the first picture's size and rate.
     #[serde(default)]
     pub format: Option<Format>,
+    /// Zoom to Fit: pictures of another shape fill the frame, cut off at two sides, instead of having black bars.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fill: bool,
     /// The mixer's main fader (dB), and its mute.
     #[serde(default)]
     pub main_db: f32,
@@ -727,7 +730,7 @@ pub struct Timeline {
 
 impl Default for Timeline {
     fn default() -> Self {
-        Self { video: vec![Track::default()], audio: vec![Track::default()], markers: Vec::new(), ripple_markers: false, mark_in: None, mark_out: None, next_link: 0, format: None, main_db: 0.0, main_off: false, solo: Solo(false) }
+        Self { video: vec![Track::default()], audio: vec![Track::default()], markers: Vec::new(), ripple_markers: false, mark_in: None, mark_out: None, next_link: 0, format: None, fill: false, main_db: 0.0, main_off: false, solo: Solo(false) }
     }
 }
 

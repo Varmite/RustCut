@@ -94,7 +94,22 @@ impl Img {
         }
         let k = (w as f32 / self.w as f32).min(h as f32 / self.h as f32);
         let Spot { x, y, w: fw, h: fh } = Spot::fit((self.w, self.h), (w, h));
-        let [ox, oy, fw, fh] = [x, y, fw, fh].map(|v| v as f32);
+        self.laid(w, h, k, [x, y, fw, fh].map(|v| v as f32))
+    }
+
+    /// Filling `w`×`h`, centred: what doesn't fit is cut off.
+    pub fn fill(self, w: usize, h: usize) -> Img {
+        if (self.w, self.h) == (w, h) || self.w == 0 || self.h == 0 {
+            return self;
+        }
+        let k = (w as f32 / self.w as f32).max(h as f32 / self.h as f32);
+        let (fw, fh) = cover((self.w, self.h), (w, h));
+        // Whole pixels, so a picture that's only cut stays sharp.
+        self.laid(w, h, k, [-(((fw - w) / 2) as f32), -(((fh - h) / 2) as f32), fw as f32, fh as f32])
+    }
+
+    /// Scaled by `k` onto a clear `w`×`h`, where it takes the place `[left, top, width, height]`.
+    fn laid(&self, w: usize, h: usize, k: f32, [ox, oy, fw, fh]: [f32; 4]) -> Img {
         // Shrinking averages several samples per pixel, so fine detail doesn't shimmer.
         let n = (1.0 / k).ceil().clamp(1.0, 8.0) as usize;
         let mut out = Img::new(w, h);
@@ -497,6 +512,13 @@ impl Default for ClipFx {
     }
 }
 
+impl ClipFx {
+    /// It changes nothing.
+    pub fn is_still(&self) -> bool {
+        self.xform.is_still() && self.crop == [0.0; 4] && self.opacity == 1.0
+    }
+}
+
 /// Where a picture sits in a bigger one, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spot {
@@ -519,6 +541,12 @@ impl Spot {
     }
 }
 
+/// How big `size` is once it fills `into`.
+pub fn cover(size: (usize, usize), into: (usize, usize)) -> (usize, usize) {
+    let k = (into.0 as f32 / size.0.max(1) as f32).max(into.1 as f32 / size.1.max(1) as f32);
+    (((size.0 as f32 * k).round() as usize).max(into.0), ((size.1 as f32 * k).round() as usize).max(into.1))
+}
+
 /// Close enough in shape that one fills the other without bars worth seeing.
 pub fn same_shape(a: (usize, usize), b: (usize, usize)) -> bool {
     ((a.0 * b.1.max(1)) as f32 / (a.1 * b.0).max(1) as f32 - 1.0).abs() < 0.01
@@ -528,23 +556,48 @@ pub fn same_shape(a: (usize, usize), b: (usize, usize)) -> bool {
 pub struct Xform {
     pub center: [f32; 2],
     pub size: f32,
+    /// How much wider than high it gets: the width is `size * aspect`, the height `size`.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub aspect: f32,
+    /// A size across and one down, used instead of `size` and `aspect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizes: Option<[f32; 2]>,
     pub angle: f32,
     pub flip_h: bool,
     pub flip_v: bool,
 }
 
+fn one() -> f32 {
+    1.0
+}
+
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
+}
+
 impl Default for Xform {
     fn default() -> Self {
-        Self { center: [0.5, 0.5], size: 1.0, angle: 0.0, flip_h: false, flip_v: false }
+        Self { center: [0.5, 0.5], size: 1.0, aspect: 1.0, sizes: None, angle: 0.0, flip_h: false, flip_v: false }
     }
 }
 
 impl Xform {
+    /// It leaves the picture as it is, whichever way its size is set.
+    pub fn is_still(&self) -> bool {
+        self.scale() == [1.0; 2] && Xform { size: 1.0, aspect: 1.0, sizes: None, ..self.clone() } == Xform::default()
+    }
+
+    /// Its size across and down.
+    pub fn scale(&self) -> [f32; 2] {
+        self.sizes.unwrap_or([self.size * self.aspect, self.size])
+    }
+
     /// Scale, rotate (degrees, counter-clockwise) and flip about the image centre, then move it to `center`.
     pub fn matrix(&self, w: usize, h: usize) -> Mat3 {
         let (w, h) = (w as f64, h as f64);
         let a = -(self.angle as f64).to_radians(); // y points down, so negate for counter-clockwise
-        let (sx, sy) = (self.size as f64 * if self.flip_h { -1.0 } else { 1.0 }, self.size as f64 * if self.flip_v { -1.0 } else { 1.0 });
+        let [sx, sy] = self.scale().map(f64::from);
+        let (sx, sy) = (if self.flip_h { -sx } else { sx }, if self.flip_v { -sy } else { sy });
         let r = [a.cos() * sx, -a.sin() * sy, 0., a.sin() * sx, a.cos() * sy, 0., 0., 0., 1.];
         let m = mul(&translate(self.center[0] as f64 * w, self.center[1] as f64 * h), &mul(&r, &translate(-w / 2.0, -h / 2.0)));
         let c = [w, 0., 0., 0., h, 0., 0., 0., 1.];
@@ -1193,7 +1246,21 @@ impl Op {
             Op::Fx(f) => f.spec().map(|s| Op::Fx(Fx::new(s))),
             _ => Self::catalog().into_iter().map(|c| c.1).find(|o| std::mem::discriminant(o) == std::mem::discriminant(self)),
         };
+        let fresh = fresh.map(|mut o| {
+            if let (Some(x), Some(_)) = (o.xform_mut(), self.clone().xform_mut().and_then(|x| x.sizes)) {
+                x.sizes = Some([1.0; 2]);
+            }
+            o
+        });
         fresh.map_or_else(Vec::new, |o| o.values())
+    }
+
+    /// The settings that place its picture, if it has them.
+    pub fn xform_mut(&mut self) -> Option<&mut Xform> {
+        match self {
+            Op::Transform(x) | Op::Merge { xform: x, .. } | Op::Inspector(ClipFx { xform: x, .. }) | Op::Polygon(Polygon { xform: x, .. }) => Some(x),
+            _ => None,
+        }
     }
 
     fn set(&mut self, name: &str, v: f32) {
@@ -1239,12 +1306,13 @@ impl Op {
 
 fn xform_params(x: &mut Xform) -> Vec<Param<'_>> {
     let [cx, cy] = &mut x.center;
-    vec![
-        Param { name: "Center X", value: cx, range: -1.0..=2.0 },
-        Param { name: "Center Y", value: cy, range: -1.0..=2.0 },
-        Param { name: "Size", value: &mut x.size, range: 0.01..=10.0 },
-        Param { name: "Angle", value: &mut x.angle, range: -360.0..=360.0 },
-    ]
+    let mut v = vec![Param { name: "Center X", value: cx, range: -1.0..=2.0 }, Param { name: "Center Y", value: cy, range: -1.0..=2.0 }];
+    v.extend(match &mut x.sizes {
+        Some([w, h]) => [Param { name: "Size X", value: w, range: 0.01..=10.0 }, Param { name: "Size Y", value: h, range: 0.01..=10.0 }],
+        None => [Param { name: "Size", value: &mut x.size, range: 0.01..=10.0 }, Param { name: "Aspect", value: &mut x.aspect, range: 0.1..=10.0 }],
+    });
+    v.push(Param { name: "Angle", value: &mut x.angle, range: -360.0..=360.0 });
+    v
 }
 
 fn shape_params(s: &mut Shape, rect: bool) -> Vec<Param<'_>> {
@@ -1331,6 +1399,9 @@ impl Combine {
         }
     }
 }
+
+/// The values of an `Xform`, whichever way its size is set.
+const PLACING: [&str; 7] = ["Center X", "Center Y", "Size", "Aspect", "Size X", "Size Y", "Angle"];
 
 /// Values with several parts. Until split, the parts share their keys and can't be eased one by one,
 /// so a Center X/Y key is one point in time that moves both.
@@ -1452,6 +1523,33 @@ impl Node {
             }
         }
         Cow::Owned(op)
+    }
+
+    /// Set its size across and down (`both`), or as a size and an aspect. The picture stays the same, keys included.
+    pub fn use_sizes(&mut self, both: bool) {
+        let Some(x) = self.op.xform_mut().filter(|x| x.sizes.is_some() != both) else { return };
+        const AS_ONE: [&str; 2] = ["Size", "Aspect"];
+        const AS_TWO: [&str; 2] = ["Size X", "Size Y"];
+        let (old, new) = if both { (AS_ONE, AS_TWO) } else { (AS_TWO, AS_ONE) };
+        let turn = |[a, b]: [f32; 2]| if both { [a * b, a] } else { [b, a / b.max(1e-6)] };
+        let was = if both { [x.size, x.aspect] } else { x.scale() };
+        let now = turn(was);
+        (x.size, x.aspect, x.sizes) = if both { (1.0, 1.0, Some(now)) } else { (now[0], now[1], None) };
+        let curves = old.map(|n| self.anim.remove(n));
+        // shortcut: between two keys an animated aspect runs a little differently than before; add keys there if that's seen.
+        let mut keys: Vec<_> = curves.iter().flatten().flat_map(|c| &c.keys).map(|k| (k.t, k.interp)).collect();
+        keys.sort_by_key(|k| k.0); // stable: where both have a key, the first one's easing stays
+        keys.dedup_by_key(|k| k.0);
+        let at = |t| turn(std::array::from_fn(|i| curves[i].as_ref().and_then(|c| c.value(t)).unwrap_or(was[i])));
+        for (i, name) in new.into_iter().enumerate() {
+            let c = Curve { keys: keys.iter().map(|&(t, interp)| Key { t, v: at(t)[i], interp }).collect() };
+            // An aspect that never changes is a plain setting.
+            match c.keys.first().map(|k| k.v) {
+                Some(v) if name == "Aspect" && c.keys.iter().all(|k| (k.v - v).abs() < 1e-4) => self.op.set(name, v),
+                Some(_) => _ = self.anim.insert(name.into(), c),
+                None => {}
+            }
+        }
     }
 
     pub fn animated(&self) -> bool {
@@ -1755,7 +1853,7 @@ impl Comp {
         let Some(n) = self.nodes.iter_mut().find(|n| matches!(n.op, Op::Inspector(_))) else { return false };
         let Op::Inspector(f) = &mut n.op else { return false };
         let names: &[&str] = match part {
-            FxPart::Transform => &["Center X", "Center Y", "Size", "Angle"],
+            FxPart::Transform => &PLACING,
             FxPart::Crop => &["Crop Left", "Crop Right", "Crop Top", "Crop Bottom"],
             FxPart::Opacity => &["Opacity"],
         };
@@ -1865,7 +1963,7 @@ impl Comp {
                 Op::MediaIn => true,
                 Op::MediaOut | Op::Merge { .. } | Op::Blur { .. } | Op::ColorCorrect { .. } | Op::Invert | Op::Sharpen { .. } | Op::Glow { .. } | Op::Vignette { .. } | Op::Grain { .. } | Op::ColorSpace(_) | Op::Stretch { .. } | Op::Trails { .. } => input(0),
                 Op::Dissolve { .. } => input(0) && input(1),
-                Op::Inspector(f) => *f == ClipFx::default() && n.anim.is_empty() && input(0),
+                Op::Inspector(f) => f.is_still() && n.anim.is_empty() && input(0),
                 Op::Fx(f) => f.spec().is_none_or(|s| s.group == Group::Filter && s.opaque) && input(0),
                 Op::Tracker(p) => p.operation == PointOp::None && input(0),
                 Op::PlanarTracker(p) => p.operation == PlanarOp::Track && input(0),
@@ -1902,7 +2000,7 @@ impl Comp {
             // An untouched Inspector node changes nothing either.
             Op::MediaOut => n.inputs[0].and_then(|i| self.node(i)).is_some_and(|m| match &m.op {
                 Op::MediaIn => true,
-                Op::Inspector(f) => *f == ClipFx::default() && m.anim.is_empty() && m.inputs[0].and_then(|i| self.node(i)).is_some_and(|s| s.op == Op::MediaIn),
+                Op::Inspector(f) => f.is_still() && m.anim.is_empty() && m.inputs[0].and_then(|i| self.node(i)).is_some_and(|s| s.op == Op::MediaIn),
                 _ => false,
             }),
             _ => false,
@@ -2078,7 +2176,7 @@ impl Comp {
                 Op::Inspector(f) if !n.off => {
                     all.push(n);
                     all.reverse();
-                    return (f.xform != Xform::default() || ["Center X", "Center Y", "Size", "Angle"].iter().any(|k| n.anim.contains_key(*k))).then_some(all);
+                    return (!f.xform.is_still() || PLACING.iter().any(|k| n.anim.contains_key(*k))).then_some(all);
                 }
                 Op::Transform(_) | Op::Fade(_) if n.off => {}
                 Op::Transform(_) | Op::Fade(_) => all.push(n),
@@ -3236,6 +3334,40 @@ mod tests {
         fn tracker(self) -> Option<PointTrack> {
             if let Op::Tracker(p) = self { Some(p) } else { None }
         }
+    }
+
+    /// Size and aspect, or X and Y: the picture and its keys stay the same whichever is used, and old files load.
+    #[test]
+    fn sizes_change_over_without_changing_the_picture() {
+        let old: Xform = serde_json::from_str(r#"{"center":[0.5,0.5],"size":2.0,"angle":0.0,"flip_h":false,"flip_v":false}"#).unwrap();
+        assert_eq!((old.scale(), old.is_still()), ([2.0; 2], false));
+        assert!(Xform { sizes: Some([1.0; 2]), ..Default::default() }.is_still());
+        let key = |t, v| Key { t, v, interp: Interp::Linear };
+        let mut c = Comp::new();
+        let id = c.add(Op::Transform(Xform { size: 0.5, aspect: 2.0, angle: 30.0, ..Default::default() }), [0.0; 2]);
+        let n = c.node_mut(id).unwrap();
+        n.anim.insert("Size".into(), Curve { keys: vec![key(0, 0.5), key(100, 1.5)] });
+        let was = n.clone();
+        let place = |n: &Node, t| if let Op::Transform(x) = &*n.op_at(t) { x.scale() } else { panic!() };
+        n.use_sizes(true);
+        assert_eq!(n.anim.keys().collect::<Vec<_>>(), ["Size X", "Size Y"]);
+        for t in [0, 30, 100] {
+            assert_eq!(place(n, t), place(&was, t));
+        }
+        n.use_sizes(false);
+        assert_eq!(n.anim, was.anim);
+        assert_eq!(place(n, 30), place(&was, 30));
+        // Both animated: the same at every key.
+        n.anim.insert("Aspect".into(), Curve { keys: vec![key(50, 1.0), key(100, 3.0)] });
+        let was = n.clone();
+        n.use_sizes(true);
+        for t in [0, 50, 100] {
+            assert!(place(n, t).iter().zip(place(&was, t)).all(|(a, b)| (a - b).abs() < 1e-5), "{t}");
+        }
+        // Filling a frame: no bars, the middle kept, whole pixels where nothing is scaled.
+        let img = Img { w: 8, h: 4, px: (0..32).map(|i| [(i % 8) as f32 / 8.0, 0.0, 0.0, 1.0]).collect() };
+        assert_eq!(img.clone().fill(4, 4).px[..4].iter().map(|p| p[0] * 8.0).collect::<Vec<_>>(), [2.0, 3.0, 4.0, 5.0]);
+        assert!(img.fill(9, 16).px.iter().all(|p| p[3] == 1.0));
     }
 
     /// On a timeline of another shape a clip is scaled as a whole. Where its own frame is, nothing is different from before.

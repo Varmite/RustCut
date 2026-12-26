@@ -373,8 +373,8 @@ impl App {
                 match &n.op {
                     Op::Text(t) => text.push(t.text.clone()),
                     Op::Inspector(f) => {
-                        let x = &f.xform;
-                        put("picture", json!({ "x": x.center[0], "y": x.center[1], "size": x.size, "rotation": x.angle, "flip_h": x.flip_h, "flip_v": x.flip_v, "crop": f.crop, "opacity": f.opacity, "animated": animated }), true);
+                        let (x, [w, h]) = (&f.xform, f.xform.scale());
+                        put("picture", json!({ "x": x.center[0], "y": x.center[1], "size": h, "aspect": w / h.max(1e-6), "rotation": x.angle, "flip_h": x.flip_h, "flip_v": x.flip_v, "crop": f.crop, "opacity": f.opacity, "animated": animated }), true);
                     }
                     op if is_effect(op) => effects.push((n.name.clone(), op.clone(), n.off, animated.into_iter().cloned().collect())),
                     _ => {}
@@ -419,6 +419,7 @@ impl App {
             "timeline": self.timelines[self.current_tl].name,
             "timelines": self.timelines.iter().map(|t| &t.name).collect::<Vec<_>>(),
             "width": w, "height": h, "fps": (fps.0 as f64 / fps.1 as f64 * 1000.0).round() / 1000.0,
+            "zoom_to_fit": tl.fill,
             "duration": secs(tl.duration()),
             "playhead": secs(self.timeline_mon.playhead),
             "selected": self.selection.iter().map(|&r| self.ai_name(r)).collect::<Vec<_>>(),
@@ -508,6 +509,11 @@ impl App {
             self.switch_timeline(i);
         }
         let (w, h, fps) = (within(a, "width", 16.0, 8192.0)?, within(a, "height", 16.0, 8192.0)?, number(a, "fps")?);
+        if let Some(fill) = flag(a, "zoom_to_fit")?.filter(|f| *f != self.timeline.fill) {
+            let before = self.timeline.clone();
+            self.timeline.fill = fill;
+            self.commit(before);
+        }
         if w.is_some() || h.is_some() || fps.is_some() {
             let [ow, oh] = self.canvas().unwrap_or([1920, 1080]);
             let now = self.fps();
@@ -757,7 +763,7 @@ impl App {
         let refs = self.ai_refs(a)?;
         let (pics, sounds) = (self.ai_group(&refs, Kind::Video), self.ai_group(&refs, Kind::Audio));
         let given = |names: &[&str]| names.iter().any(|n| !a[*n].is_null());
-        const LOOK: [&str; 8] = ["x", "y", "size", "rotation", "flip_h", "flip_v", "crop", "opacity"];
+        const LOOK: [&str; 9] = ["x", "y", "size", "aspect", "rotation", "flip_h", "flip_v", "crop", "opacity"];
         if pics.is_empty() && (given(&LOOK) || given(&["blend", "text", "text_style"])) {
             return Err("There's no picture among these clips for those settings".into());
         }
@@ -782,11 +788,15 @@ impl App {
             let (t, mut comp) = (self.clip_time(r), self.comp_of(r));
             let id = comp.inspector();
             let Some(n) = comp.node_mut(id) else { continue };
+            if given(&["size", "aspect"]) {
+                n.use_sizes(false);
+            }
             let mut op = n.op_at(t).into_owned();
             if let Op::Inspector(f) = &mut op {
                 let x = &mut f.xform;
                 x.center = [within(a, "x", -1.0, 2.0)?.unwrap_or(x.center[0]), within(a, "y", -1.0, 2.0)?.unwrap_or(x.center[1])];
                 x.size = within(a, "size", 0.01, 10.0)?.unwrap_or(x.size);
+                x.aspect = within(a, "aspect", 0.1, 10.0)?.unwrap_or(x.aspect);
                 x.angle = within(a, "rotation", -360.0, 360.0)?.unwrap_or(x.angle);
                 x.flip_h = flag(a, "flip_h")?.unwrap_or(x.flip_h);
                 x.flip_v = flag(a, "flip_v")?.unwrap_or(x.flip_v);
@@ -924,12 +934,17 @@ impl App {
                     "x" => "Center X",
                     "y" => "Center Y",
                     "size" => "Size",
+                    "aspect" => "Aspect",
                     "rotation" => "Angle",
                     "opacity" => "Opacity",
-                    _ => return Err("value can be x, y, size, rotation, opacity or volume; or give the effect it belongs to".into()),
+                    _ => return Err("value can be x, y, size, aspect, rotation, opacity or volume; or give the effect it belongs to".into()),
                 };
                 let mut comp = self.comp_of(r);
-                (r, comp.inspector(), name, comp)
+                let id = comp.inspector();
+                if let Some(n) = comp.node_mut(id).filter(|_| matches!(name, "Size" | "Aspect")) {
+                    n.use_sizes(false);
+                }
+                (r, id, name, comp)
             }
         };
         let c = self.timeline.get(r).filter(|c| !c.caption).ok_or("Subtitles can't be animated")?.clone();
@@ -1195,8 +1210,9 @@ mod tests {
             assert_eq!((v["clips"][0]["end"].clone(), v["clips"][0]["linked"].clone()), (json!(2.5), json!(["A1@1.5"])));
 
             // Settings go to the right half; what can't be is said, and changes nothing.
-            let v = ai("set_clip", json!({ "clips": ["V1@0"], "size": 1.5, "x": 0.25, "opacity": 0.5, "volume": -6, "fade_in": 0.2, "remove_noise": 0.5 })).unwrap();
+            let v = ai("set_clip", json!({ "clips": ["V1@0"], "size": 1.5, "aspect": 2, "x": 0.25, "opacity": 0.5, "volume": -6, "fade_in": 0.2, "remove_noise": 0.5 })).unwrap();
             assert_eq!((v["clips"][0]["picture"]["size"].clone(), v["clips"][1]["volume"].clone(), v["clips"][1]["remove_noise"].clone()), (json!(1.5), json!(-6.0), json!(0.5)));
+            assert_eq!(v["clips"][0]["picture"]["aspect"], 2.0);
             assert!(ai("set_clip", json!({ "clips": ["V1@0"], "volume": 3, "opacity": 7 })).unwrap_err().contains("0 to 1"));
             assert_eq!(ai("get_project", json!({})).unwrap()["tracks"][1]["clips"][0]["volume"], -6.0);
             ai("set_clip", json!({ "clips": ["A1@0"], "remove_noise": 0 })).unwrap();
@@ -1255,7 +1271,8 @@ mod tests {
             assert!(std::fs::metadata(file).unwrap().len() > 1000);
 
             // Timelines and projects.
-            let v = ai("set_timeline", json!({ "create": "Tall", "width": 1080, "height": 1920, "fps": 29.97 })).unwrap();
+            let v = ai("set_timeline", json!({ "create": "Tall", "width": 1080, "height": 1920, "fps": 29.97, "zoom_to_fit": true })).unwrap();
+            assert_eq!(v["zoom_to_fit"], true);
             assert_eq!((v["timeline"].clone(), v["width"].clone(), v["fps"].clone()), (json!("Tall"), json!(1080), json!(29.97)));
             assert_eq!(ai("set_timeline", json!({ "open": "Timeline 1" })).unwrap()["duration"], 2.5);
             assert_eq!(ai("open_project", json!({ "name": "Second", "create": true })).unwrap()["project"], "Second");

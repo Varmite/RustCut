@@ -177,7 +177,7 @@ impl App {
             *asked = ask.clone();
             *frame = None;
         }
-        player.request(ask.0, ask.1, false);
+        player.request(ask.0, ask.1, Default::default());
         *frame = player.take_frame().or(frame.take());
     }
 

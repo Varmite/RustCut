@@ -282,7 +282,7 @@ pub enum Dialog {
     EditMarker { index: usize, m: crate::timeline::Marker },
     /// Name a new timeline (`index` None), which starts with the pool items `media`, or rename one. `format`: its settings
     /// too, not only the name.
-    NameTimeline { index: Option<usize>, name: String, media: Vec<usize>, format: Option<Option<crate::timeline::Format>> },
+    NameTimeline { index: Option<usize>, name: String, media: Vec<usize>, format: Option<(Option<crate::timeline::Format>, bool)> },
     RemoveMedia(Vec<usize>),
     /// Set these audio clips' levels.
     Normalize(Vec<ClipRef>),
@@ -1409,12 +1409,13 @@ impl App {
             let i = &self.media[c.media].info;
             crate::comp::same_shape((i.width as usize, i.height as usize), (canvas[0] as usize, canvas[1] as usize))
         };
-        // Moved or scaled on a timeline of another shape: it's put together in the timeline's frame.
-        let wide = |c: &Clip| !fills(c) && c.comp.as_ref().is_some_and(|c| c.is_placed());
+        // Moved, scaled or filling the frame on a timeline of another shape: it's put together in the timeline's frame.
+        let fill = self.timeline.fill;
+        let wide = |c: &Clip| !fills(c) && (fill || c.comp.as_ref().is_some_and(|c| c.is_placed()));
         let opaque = |c: &Clip| {
             let m = &self.media[c.media];
             // One node on its own (Compose page) hides the tracks below, so it can be judged by itself.
-            viewing(&c.comp).is_some() || c.blend == crate::comp::Blend::Normal && !c.adjust && !is_made(&m.path) && fills(c) && c.comp.as_ref().is_none_or(|c| c.is_opaque()) && c.grade.as_ref().is_none_or(|g| !g.cuts())
+            viewing(&c.comp).is_some() || c.blend == crate::comp::Blend::Normal && !c.adjust && !is_made(&m.path) && (fill || fills(c)) && c.comp.as_ref().is_none_or(|c| c.is_opaque()) && c.grade.as_ref().is_none_or(|g| !g.cuts())
         };
         let picture = |s: &Span| {
             let nothing = Layer::default;
@@ -1424,7 +1425,7 @@ impl App {
                 [Shown { clip: Some(c), cut: None }] if !c.adjust && !wide(c) && c.comp.as_ref().is_none_or(|c| c.clips().next().is_none() && !c.stretches(None) && !c.stretches(node)) && c.rate.is_normal() && !is_made(&self.media[c.media].path) => return seg(c, s.start, s.len),
                 _ => {}
             }
-            let layer = |c: &Clip| Layer { seg: seg(c, s.start, s.len), adjust: c.adjust, blend: c.blend, from: None };
+            let layer = |c: &Clip| Layer { seg: seg(c, s.start, s.len), adjust: c.adjust, fill, blend: c.blend, from: None };
             let layers: Vec<Layer> = (s.layers.iter().rev())
                 .map(|l| Layer {
                     from: l.cut.map(|c| Box::new((c.from.map_or_else(nothing, layer), c.trans.fx.clone(), c.start - s.start, c.end - s.start))),
@@ -1511,7 +1512,8 @@ impl App {
         let img = self.timeline_mon.image_rect(rect)?;
         let m = &self.media[self.timeline.get(r)?.media];
         let own = !is_generator(&m.path) && m.info.has_video();
-        Some(if own { crate::monitor::fit(vec2(m.info.width as f32, m.info.height as f32), img) } else { img })
+        let place = if self.timeline.fill { crate::monitor::fill } else { crate::monitor::fit };
+        Some(if own { place(vec2(m.info.width as f32, m.info.height as f32), img) } else { img })
     }
 
     pub fn comp_of(&self, r: ClipRef) -> Comp {
@@ -2779,6 +2781,7 @@ impl App {
                     }
                 }
                 ui.separator();
+                ui.menu_button("Playback Resolution", |ui| widgets::resolutions(ui, &mut self.prefs.playback));
                 if ui.button("Render Cache Settings…").clicked() {
                     self.open_settings(settings::Page::Playback);
                 }
@@ -3110,7 +3113,7 @@ impl App {
                             (_, [m, ..]) => self.media.get(*m).map(|m| m.info.clone()).filter(|i| i.has_video()),
                             _ => self.first_picture(&Timeline::default()),
                         };
-                        settings::format_rows(ui, f, first.as_ref(), &mut self.custom_format);
+                        settings::format_rows(ui, &mut f.0, &mut f.1, first.as_ref(), &mut self.custom_format);
                     } else {
                         ask(ui, name);
                     }
@@ -3130,7 +3133,7 @@ impl App {
                             None => {
                                 self.new_timeline(&n);
                                 if let Some(f) = *format {
-                                    self.timeline.format = f;
+                                    (self.timeline.format, self.timeline.fill) = f;
                                 }
                                 media.iter().for_each(|&i| self.append_clip(i));
                                 self.undo.clear(); // it starts with them
@@ -3369,6 +3372,9 @@ impl eframe::App for App {
         }
         for mon in [&mut self.timeline_mon, &mut self.source_mon, &mut self.node_mon] {
             mon.safe = self.prefs.safe_areas;
+            if std::mem::replace(&mut mon.small, self.prefs.playback) != self.prefs.playback {
+                CACHE.clear(); // its frames have the other size
+            }
         }
         self.source_mon.offline = self.source.as_ref().is_some_and(|p| self.media.iter().any(|m| m.offline && &m.path == p));
         self.timeline_mon.offline = self.offline_shown();
@@ -3391,7 +3397,7 @@ impl eframe::App for App {
             let p = self.timeline_program();
             // The background renderer fills the cache whenever the timeline isn't playing.
             let output = if self.right_node().is_some() || self.zoom_clip().is_some() { self.output_program().video } else { p.video.clone() };
-            self.renderer.set(output, self.prefs.cache.mode != cache::Mode::Off && !self.timeline_mon.is_playing() && !editing);
+            self.renderer.set(output, self.prefs.playback, self.prefs.cache.mode != cache::Mode::Off && !self.timeline_mon.is_playing() && !editing);
             crate::clean::want(crate::clean::wants(&p.audio, self.timeline_mon.playhead), &ctx);
             self.timeline_mon.tick(&ctx, &audio, p);
         }
@@ -4788,7 +4794,7 @@ mod tests {
             let t0 = std::time::Instant::now();
             let p = r.timeline_program();
             let made = t0.elapsed();
-            let keys = p.video.iter().filter_map(crate::cache::key).count();
+            let keys = p.video.iter().filter_map(|s| crate::cache::key(s, 1)).count();
             (made, t0.elapsed() - made, keys)
         };
         println!("first {:?}, again {:?}", took(&r.app), took(&r.app));

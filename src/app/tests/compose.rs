@@ -455,7 +455,7 @@ fn brackets_go_from_key_to_key() {
     // The arrow beside the diamond goes to that value's next key.
     r.app.timeline_mon.playhead = 0;
     r.step(vec![]);
-    let y = r.find("Zoom").y;
+    let y = r.find("Size").y;
     let diamond = r.find_all("◇").into_iter().min_by(|a, b| (a.y - y).abs().total_cmp(&(b.y - y).abs())).unwrap();
     click(&mut r, diamond + vec2(15.0, 0.0));
     assert_eq!(fps.frame_of(r.app.timeline_mon.playhead), 25);
@@ -1481,7 +1481,7 @@ fn time_stretcher_works_end_to_end() {
     r.app.match_frame();
     assert!((r.app.source_mon.playhead - 7 * frame).abs() < 100, "{}", r.app.source_mon.playhead);
     let stack = r.app.output_program().video[0].stack.clone().unwrap();
-    let mut shown = |t: i64| stack.show(&mut reels, t).unwrap().0.rgba;
+    let mut shown = |t: i64| stack.show(&mut reels, t, 1).unwrap().0.rgba;
     assert!(shown(7 * frame + 10) == shown(7 * frame + frame * 3 / 4));
     let copied = r.app.timeline.copy(&[CLIP]);
     let c = r.app.timeline.get_mut(CLIP).unwrap();

@@ -236,10 +236,25 @@ impl Info {
 pub enum VideoOut {
     /// RGBA for display, scaled down to at most this width.
     Rgb { max_width: u32 },
+    /// That size, `n` times smaller.
+    Small { max_width: u32, n: u32 },
     /// NV12 at exactly this size, for the encoder.
     Nv12 { width: u32, height: u32 },
     /// No video stream: audio-only reading.
     Off,
+}
+
+impl VideoOut {
+    /// The size a picture `sw`×`sh` comes out at: RGB is scaled down to fit, with even sides.
+    pub fn size(self, sw: u32, sh: u32) -> Option<(u32, u32)> {
+        let w = match self {
+            VideoOut::Rgb { max_width } => sw.min(max_width),
+            VideoOut::Small { max_width, n } => sw.min(max_width) / n.max(1),
+            VideoOut::Nv12 { width, height } => return Some((width, height)),
+            VideoOut::Off => return None,
+        }.max(2) & !1;
+        Some((w, ((sh as u64 * w as u64 / sw.max(1) as u64) as u32).max(2) & !1))
+    }
 }
 
 /// How to turn a decoder's own YUV output into RGB, for files Windows' converter gets wrong.
@@ -302,13 +317,8 @@ impl Decoder {
 
             let video = match out {
                 _ if sw == 0 => None,
-                VideoOut::Rgb { max_width } => {
-                    let w = sw.min(max_width).max(2) & !1;
-                    let h = ((sh as u64 * w as u64 / sw.max(1) as u64) as u32).max(2) & !1;
-                    Some((w, h, MFVideoFormat_RGB32))
-                }
                 VideoOut::Nv12 { width, height } => Some((width, height, MFVideoFormat_NV12)),
-                VideoOut::Off => None,
+                _ => out.size(sw, sh).map(|(w, h)| (w, h, MFVideoFormat_RGB32)),
             };
             // Windows' YUV→RGB converter only knows BT.601/709: it would decode BT.2020 (Apple/Samsung Log, HDR)
             // with BT.709 maths, and untagged SD as BT.709 too. For those the GPU still decodes, but hands over
@@ -363,13 +373,12 @@ impl Decoder {
                 };
                 raw = Some(Raw { ten, k, full, src: (sw.min(cw) as usize, sh.min(ch) as usize) });
                 // Same output size the Windows converter would have made (export asks for its width).
-                let max_width = match out {
-                    VideoOut::Rgb { max_width } => max_width,
-                    VideoOut::Nv12 { width, .. } => width,
-                    VideoOut::Off => sw,
+                let out = match out {
+                    VideoOut::Nv12 { width, .. } => VideoOut::Rgb { max_width: width },
+                    VideoOut::Off => VideoOut::Rgb { max_width: sw },
+                    out => out,
                 };
-                width = sw.min(max_width).max(2) & !1;
-                height = ((sh as u64 * width as u64 / sw.max(1) as u64) as u32).max(2) & !1;
+                (width, height) = out.size(sw, sh).unwrap_or_default();
             } else if let Some((w, h, subtype)) = video {
                 reader.SetStreamSelection(VIDEO, true)?;
                 reader.SetCurrentMediaType(VIDEO, None, &video_type(subtype, w, h, None)?)?;

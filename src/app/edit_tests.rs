@@ -849,6 +849,82 @@ fn zooming_a_tall_clip_fills_the_bars() {
     // With a fade as well.
     r.app.timeline.get_mut(clip).unwrap().fade_in = SEC / 2;
     assert_eq!(colours(&r), "-rrbb-");
+    // Zoom to Fit: it fills the frame by itself, and sizes go on from there.
+    let sized = |r: &mut Rig, x: f32, y: f32| {
+        let mut c = r.app.comp_of(clip);
+        let id = c.inspector();
+        let n = c.node_mut(id).unwrap();
+        n.use_sizes(true);
+        n.op.xform_mut().unwrap().sizes = Some([x, y]);
+        r.app.set_comp(clip, c);
+    };
+    r.app.timeline.fill = true;
+    for (x, y, want) in [(1.0, 1.0, "rrrbbb"), (0.6, 1.0, "-rrbb-"), (0.3, 1.0, "--rb--"), (0.3, 3.0, "--rb--")] {
+        sized(&mut r, x, y);
+        assert_eq!(colours(&r), want, "{x} {y}");
+    }
+    r.app.timeline.get_mut(clip).unwrap().comp = None;
+    r.app.timeline.get_mut(clip).unwrap().fade_in = 0;
+    assert_eq!(colours(&r), "rrrbbb", "straight from the file");
+    // A window on the grade stays on the clip's own middle, whatever is cut off.
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 180.0));
+    r.app.timeline_mon.canvas = Some([320, 180]);
+    if let Some(own) = r.app.clip_rect(clip, screen) {
+        assert!((own.width() - 320.0).abs() < 1.0 && own.height() > 500.0, "{own:?}");
+    }
+    // A render of yet another shape has bars around the timeline's frame.
+    let (p, fps) = (r.app.output_program(), r.app.fps());
+    let f = std::thread::spawn(move || {
+        crate::mf::init_thread().unwrap();
+        let mut reels = crate::player::Reels::new(None, 8192);
+        crate::player::picture(&p, &mut reels, SEC, (320, 180), fps, (180, 320)).unwrap()
+    }).join().unwrap();
+    let clear = |y: usize| f.px[y * f.w + 90][3] < 0.5;
+    assert!(clear(40) && !clear(160) && clear(280));
+}
+
+#[test]
+fn the_pool_shows_which_parts_are_used() {
+    let mut r = rig("used-parts");
+    let len = 10 * SEC;
+    r.app.media[0].info.duration = len;
+    r.app.timeline = Default::default();
+    put(&mut r, 0, 0, (1, 3), 0, 0);
+    put(&mut r, 0, 4, (2, 5), 0, 0);
+    put(&mut r, 0, 9, (8, 9), 0, 0);
+    let near = |r: &Rig, want: &[[f32; 2]]| {
+        let got = r.app.used_parts().remove(&0).unwrap_or_default();
+        assert!(got.len() == want.len() && got.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-3), "{got:?}");
+    };
+    near(&r, &[[0.1, 0.5], [0.8, 0.9]]);
+    r.app.new_timeline("Other");
+    near(&r, &[]);
+    r.app.switch_timeline(0);
+    near(&r, &[[0.1, 0.5], [0.8, 0.9]]);
+    r.step(vec![]);
+}
+
+#[test]
+fn a_clip_is_sized_by_size_and_aspect_or_by_x_and_y() {
+    let mut r = rig("size-aspect");
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    let clip = r.app.timeline.at(Kind::Video, 0, 0).unwrap();
+    r.app.selection = vec![clip];
+    let mut c = r.app.comp_of(clip);
+    let id = c.inspector();
+    let x = c.node_mut(id).unwrap().op.xform_mut().unwrap();
+    (x.size, x.aspect) = (2.0, 1.5);
+    r.app.set_comp(clip, c);
+    r.step(vec![]);
+    let (steps, before) = (r.app.undo.len(), r.app.output_program());
+    let xform = |r: &Rig| r.app.comp_of(clip).node_mut(id).unwrap().op.xform_mut().unwrap().clone();
+    r.find("Aspect");
+    r.click_text("Use size and aspect");
+    assert_eq!((xform(&r).sizes, r.app.undo.len()), (Some([3.0, 2.0]), steps + 1));
+    r.find("Size X");
+    r.find("Size Y");
+    r.click_text("Use size and aspect");
+    assert!(r.app.output_program() == before, "there and back");
 }
 
 #[test]
@@ -879,7 +955,7 @@ fn timelines_are_made_and_set_up_from_the_pool() {
     right(&mut r, at);
     r.click_text("Timeline Settings…");
     if let Some(super::Dialog::NameTimeline { format, .. }) = &mut r.app.dialog {
-        *format = Some(Some(crate::timeline::Format { width: 1922, height: 1080, fps: (50, 1) }));
+        *format = Some((Some(crate::timeline::Format { width: 1922, height: 1080, fps: (50, 1) }), true));
     }
     r.step(vec![]);
     // A typed number counts when Enter also closes the window.
@@ -888,6 +964,7 @@ fn timelines_are_made_and_set_up_from_the_pool() {
     r.step(vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }, egui::Event::Text("1440".into())]);
     r.step(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
     assert!(r.app.dialog.is_none());
+    assert!(r.app.timelines[0].timeline.fill);
     let f = r.app.timelines[0].timeline.format.unwrap();
     assert_eq!((f.width, f.height, f.fps), (1440, 1080, (50, 1)));
     assert!(r.app.timeline == open && r.app.tl_undo[0].0.len() == steps + 1);

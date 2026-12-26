@@ -1577,7 +1577,7 @@ impl App {
         let mut at = 0;
         for seg in self.output_program().video {
             let len = seg.src_out - seg.src_in;
-            if let Some(key) = seg.cache.then(|| crate::cache::key(&seg)).flatten() {
+            if let Some(key) = seg.cache.then(|| crate::cache::key(&seg, self.prefs.playback)).flatten() {
                 let bar = |a: i64, b: i64, c: Color32| {
                     let (xa, xb) = (to_x(at + a - seg.src_in).max(x0), to_x(at + b - seg.src_in).max(x0));
                     painter.rect_filled(Rect::from_x_y_ranges(xa..=xb, ruler.bottom() - 3.0..=ruler.bottom()), 0.0, c);

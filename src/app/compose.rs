@@ -956,7 +956,7 @@ impl App {
         let kt = self.key_time(r, &node.op, self.timeline_mon.playhead);
         let mut op = node.op_at(kt).into_owned();
         let mut reset = None;
-        if clip_fx && section_head(ui, "Transform", "Position, zoom, rotation and flips back to default, keyframes too") {
+        if clip_fx && section_head(ui, "Transform", "Position, size, rotation and flips back to default, keyframes too") {
             reset = Some(FxPart::Transform);
         }
         match &mut op {
@@ -1180,7 +1180,17 @@ impl App {
         let keyed_here = |name: &str| node.anim.get(name).is_some_and(|c| c.find(kt).is_some());
         let mut first_of_group = std::collections::HashSet::new();
         let defaults = op.default_values();
+        let sizes = op.xform_mut().map(|x| x.sizes.is_some());
+        let mut two = sizes;
         for p in op.params() {
+            if let ("Size" | "Size X", Some(two)) = (p.name, &mut two) {
+                ui.horizontal(|ui| {
+                    ui.add_space(KEYS_W + ui.spacing().item_spacing.x);
+                    let mut one = !*two;
+                    ui.checkbox(&mut one, "Use size and aspect").on_hover_text("On: one size, and an aspect that makes the picture wider or narrower. Off: a size across (X) and one down (Y).");
+                    *two = !one;
+                });
+            }
             match p.name {
                 "Crop Left" if clip_fx && { shutter_ui(ui, &mut node.shutter, self.fps()); section_head(ui, "Cropping", "No cropping, keyframes too") } => reset = Some(FxPart::Crop),
                 "Opacity" if clip_fx => {
@@ -1214,12 +1224,11 @@ impl App {
                 } else {
                     ui.add_space(KEYS_W + ui.spacing().item_spacing.x);
                 }
-                let log = p.name == "Size" && matches!(node.op, Op::Transform(_) | Op::Merge { .. } | Op::Inspector(_));
+                let log = sizes.is_some() && matches!(p.name, "Size" | "Aspect" | "Size X" | "Size Y");
                 // The Inspector node uses editing words for its transform.
                 let label = match p.name {
                     "Center X" if clip_fx => "Position X",
                     "Center Y" if clip_fx => "Position Y",
-                    "Size" if clip_fx => "Zoom",
                     "Angle" if clip_fx => "Rotation",
                     n => n,
                 };
@@ -1247,6 +1256,9 @@ impl App {
             ui.weak(format!("{g} is split: each part has its own keys and easing (Join in the Spline panel)."));
         }
         node.edit_at(kt, op);
+        if let Some(two) = two {
+            node.use_sizes(two);
+        }
         if shape_key {
             node.toggle_key(SHAPE, kt);
         }
@@ -1289,7 +1301,7 @@ impl App {
         let shown = self.comp_view.and_then(|v| comp.as_ref()?.node(v)).map(|n| n.name.clone());
         strip(ui, |ui| {
             let width = self.canvas().map(|c| c[0]).filter(|_| shown.is_some());
-            super::widgets::zoom_menu(ui, &mut self.node_mon, width, &mut self.prefs.safe_areas);
+            super::widgets::zoom_menu(ui, &mut self.node_mon, width, &mut self.prefs);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 super::widgets::drop_menu(ui, shown.as_deref().unwrap_or("Pick a node"), |ui| {
                     ui.selectable_value(&mut self.comp_view, None, "Nothing");
@@ -1335,7 +1347,7 @@ impl App {
         let mut comp = self.comp_of(r);
         let kt = self.clip_fps(r).snap(self.clip_time(r));
         // A title that was moved as a picture stays one: its text isn't where its own settings say.
-        let moved = comp.nodes.iter().any(|n| matches!(&*n.op_at(kt), Op::Inspector(c) if c.xform != Default::default()));
+        let moved = comp.nodes.iter().any(|n| matches!(&*n.op_at(kt), Op::Inspector(c) if !c.xform.is_still()));
         let texts: Vec<(u32, [f32; 4])> = comp.nodes.iter().filter(|n| !moved && !n.off).filter_map(|n| match &*n.op_at(kt) {
             Op::Text(t) => Some((n.id, crate::text::area(t, img.width() / img.height())?)),
             _ => None,
@@ -1530,7 +1542,11 @@ impl App {
                         let c = to_s(was.center);
                         match h {
                             Handle::Move => x.center = place(was.center),
-                            Handle::Size => x.size = (was.size * grow(was.center)).clamp(0.01, 10.0),
+                            Handle::Size => {
+                                let k = grow(was.center);
+                                x.size = (was.size * k).clamp(0.01, 10.0);
+                                x.sizes = was.sizes.map(|s| s.map(|v| (v * k).clamp(0.01, 10.0)));
+                            }
                             _ => {
                                 let a = (was.angle + ((from - c).angle() - (p - c).angle()).to_degrees() + 180.0).rem_euclid(360.0) - 180.0;
                                 x.angle = if straight { (a / 15.0).round() * 15.0 } else { a };

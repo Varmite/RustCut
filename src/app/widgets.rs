@@ -127,7 +127,7 @@ fn icon_button(ui: &mut egui::Ui, icon: &str, on: bool, lit: Color32, tip: &str)
 }
 
 /// How big a viewer shows its picture (`width` pixels wide), and the menu to change that.
-pub fn zoom_menu(ui: &mut egui::Ui, mon: &mut Monitor, width: Option<u32>, safe: &mut bool) {
+pub fn zoom_menu(ui: &mut egui::Ui, mon: &mut Monitor, width: Option<u32>, prefs: &mut super::settings::Prefs) {
     mon.full = width.unwrap_or(0);
     let now = width.and_then(|w| mon.scale(w)).map_or("Fit".into(), |k| format!("{:.0}%", k * 100.0));
     drop_menu(ui, &now, |ui| {
@@ -136,9 +136,20 @@ pub fn zoom_menu(ui: &mut egui::Ui, mon: &mut Monitor, width: Option<u32>, safe:
             ui.radio_value(&mut mon.zoom, Some(k), format!("{:.0}%", k * 100.0));
         }
         ui.separator();
-        ui.checkbox(safe, "Safe Areas").on_hover_text("Frames for action (93 %) and titles (90 %) in every viewer; never rendered");
+        ui.menu_button("Playback Resolution", |ui| resolutions(ui, &mut prefs.playback));
+        ui.checkbox(&mut prefs.safe_areas, "Safe Areas").on_hover_text("Frames for action (93 %) and titles (90 %) in every viewer; never rendered");
     })
     .on_hover_text("How big the picture is shown. The wheel zooms at the pointer, a middle-drag moves the picture");
+}
+
+pub const RESOLUTIONS: [(usize, &str); 4] = [(1, "Full"), (2, "Half"), (3, "Third"), (4, "Quarter")];
+pub const RESOLUTION_TIP: &str = "How big the pictures are that viewers play. Smaller ones play smoother and take less memory. Once you stop, the picture shows in full. Renders always have the full size.";
+
+/// The playback resolutions, in a menu.
+pub fn resolutions(ui: &mut egui::Ui, n: &mut usize) {
+    for (v, name) in RESOLUTIONS {
+        ui.radio_value(n, v, name).on_hover_text(RESOLUTION_TIP);
+    }
 }
 
 /// Text that opens a menu, with a small arrow after it.
@@ -608,7 +619,7 @@ impl App {
             let row = ui.max_rect();
             let width = if source { self.source_info().map(|i| i.width) } else { self.canvas().map(|c| c[0]) };
             let mon = if source { &mut self.source_mon } else { &mut self.timeline_mon };
-            zoom_menu(ui, mon, width, &mut self.prefs.safe_areas);
+            zoom_menu(ui, mon, width, &mut self.prefs);
             ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
                 self.time_ui(ui, source, fps);
                 extra(self, ui);
@@ -910,6 +921,21 @@ impl App {
         self.timeline.uses_media(media) + self.timelines.iter().map(|t| t.timeline.uses_media(media)).sum::<usize>()
     }
 
+    /// The parts of each pool item the open timeline shows or plays, as fractions of its length, in order and merged.
+    pub(super) fn used_parts(&self) -> std::collections::HashMap<usize, Vec<[f32; 2]>> {
+        let mut all = std::collections::HashMap::<usize, Vec<[f32; 2]>>::new();
+        for c in self.timeline.video.iter().chain(&self.timeline.audio).flat_map(|t| &t.clips) {
+            let Some(info) = self.media.get(c.media).map(|m| &m.info) else { continue };
+            let ((a, b), len) = (c.file_range(), info.duration.max(1) as f32);
+            all.entry(c.media).or_default().push(if info.still { [0.0, 1.0] } else { [a as f32 / len, b as f32 / len].map(|v| v.clamp(0.0, 1.0)) });
+        }
+        for l in all.values_mut() {
+            l.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            l.dedup_by(|b, a| b[0] <= a[1] && { a[1] = a[1].max(b[1]); true });
+        }
+        all
+    }
+
     /// Media in the current bin. On the Media page a click loads the source viewer;
     /// on the Edit page a double-click does.
     pub(super) fn pool_ui(&mut self, ui: &mut egui::Ui, page: Page) {
@@ -1023,6 +1049,18 @@ impl App {
         let mut action: Option<(usize, Act)> = None;
         let mut tl_action: Option<(usize, TlAct)> = None;
         let mut skim: Option<(usize, f32)> = None;
+        // Bars along a clip's bottom: which parts of it the open timeline uses.
+        let used = self.used_parts();
+        let bars = |p: &egui::Painter, i: usize, r: Rect| {
+            let Some(parts) = used.get(&i) else { return };
+            p.rect_filled(r, 0.0, Color32::from_black_alpha(170));
+            for [a, b] in parts {
+                let (a, b) = (r.left() + a * r.width(), r.left() + b * r.width());
+                // The shortest one still shows.
+                let a = a.min(r.right() - 2.0);
+                p.rect_filled(Rect::from_x_y_ranges(a..=b.max(a + 2.0), r.y_range()), 0.0, ACCENT);
+            }
+        };
         let held = ui.input(|i| i.pointer.any_down());
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             // Clips, then timelines: double-click opens one; drag one onto a bin to move it.
@@ -1168,6 +1206,7 @@ impl App {
                         };
                         p.text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, text, FontId::monospace(11.0), Color32::from_gray(140));
                     }
+                    bars(&p, i, Rect::from_min_max(rect.left_bottom() - vec2(0.0, 2.0), rect.max));
                     show(ui, i, resp, rect);
                 }
                 for &i in &tls {
@@ -1202,6 +1241,7 @@ impl App {
                         if m.info.has_audio && m.info.has_video() {
                             paint_icon(&p, "sound", thumb.left_bottom() + vec2(11.0, -11.0), 5.0, Color32::from_gray(225));
                         }
+                        bars(&p, i, Rect::from_min_max(thumb.left_bottom() - vec2(0.0, 4.0), thumb.max));
                         let length = if m.info.still { "Still".into() } else { fps.timecode(m.info.duration) };
                         let resp = resp.on_hover_text(format!("{}\n{length}", m.name));
                         tile_name(&p, rect, &m.name, chosen.contains(&i));

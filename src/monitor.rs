@@ -7,7 +7,7 @@ use eframe::egui::{self, Align2, Color32, ColorImage, FontId, Rect, TextureHandl
 
 use crate::audio::Audio;
 use crate::mf::Info;
-use crate::player::{Frame, Player, Program};
+use crate::player::{Frame, Player, Program, Way};
 use crate::timeline::SEC;
 
 /// Frame rate as a fraction, with the frame/time conversions the UI needs.
@@ -61,6 +61,12 @@ pub fn fit(size: Vec2, rect: Rect) -> Rect {
     Rect::from_center_size(rect.center(), size * scale)
 }
 
+/// `size` scaled to fill `rect`, centred: it sticks out at two sides.
+pub fn fill(size: Vec2, rect: Rect) -> Rect {
+    let scale = (rect.width() / size.x).max(rect.height() / size.y);
+    Rect::from_center_size(rect.center(), size * scale)
+}
+
 /// Draw a texture letterboxed inside `rect`.
 pub fn paint_fit(p: &egui::Painter, tex: &TextureHandle, rect: Rect) {
     let size = tex.size_vec2();
@@ -95,6 +101,8 @@ pub struct Monitor {
     pub frame_no: u64,
     /// A control is being dragged: show each value soon, at a smaller size if it must be.
     pub quick: bool,
+    /// The playback resolution: pictures this many times smaller than usual, until it's left alone.
+    pub small: usize,
     /// Width of the picture as last painted, in screen pixels.
     shown: std::cell::Cell<Option<f32>>,
     /// Screen pixels per pixel of the picture; None fits it into the viewer. And where its middle is, from the viewer's.
@@ -136,6 +144,7 @@ impl Monitor {
             pixels_per_point: std::cell::Cell::new(1.0),
             frame_no: 0,
             quick: false,
+            small: 1,
         }
     }
 
@@ -343,7 +352,7 @@ impl Monitor {
 
     /// Start on the picture of an edit made since `tick`, rather than a frame later.
     pub fn refresh(&self, p: Program) {
-        self.player.request(p.video, self.playhead, self.quick);
+        self.player.request(p.video, self.playhead, Way { quick: self.quick, playing: self.playing.is_some() && self.rate == 1, small: self.small });
     }
 
     pub fn paint(&self, ui: &egui::Ui, rect: Rect, empty: &str) {
