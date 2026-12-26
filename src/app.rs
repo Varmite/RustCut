@@ -280,8 +280,9 @@ pub enum Dialog {
     SmartBin { index: Option<usize>, bin: project::SmartBin },
     /// A timeline marker's name, note and colour.
     EditMarker { index: usize, m: crate::timeline::Marker },
-    /// Name a new timeline (`index` None), which starts with the pool items `media`, or rename one.
-    NameTimeline { index: Option<usize>, name: String, media: Vec<usize> },
+    /// Name a new timeline (`index` None), which starts with the pool items `media`, or rename one. `format`: its settings
+    /// too, not only the name.
+    NameTimeline { index: Option<usize>, name: String, media: Vec<usize>, format: Option<Option<crate::timeline::Format>> },
     RemoveMedia(Vec<usize>),
     /// Set these audio clips' levels.
     Normalize(Vec<ClipRef>),
@@ -857,12 +858,13 @@ impl App {
                 app.comp_sel = app.comp_of(r).nodes.last().map(|n| n.id);
                 app.timeline_mon.playhead = at;
             }
-            // RUSTCUT_SHOW=duck, paste, duration, ramp or zoom: that window, or that on the clip.
+            // RUSTCUT_SHOW=duck, paste, duration, timeline, ramp or zoom: that window, or that on the clip.
             let first = app.selection.clone();
             match std::env::var("RUSTCUT_SHOW").as_deref() {
                 Ok("duck") => app.dialog = Some(Dialog::Duck(app.heard(), None, None)),
                 Ok("paste") => (app.clip_board, app.dialog) = (app.timeline.copy(&first), Some(Dialog::PasteAttributes)),
                 Ok("duration") => app.dialog = Some(Dialog::ClipDuration(String::new())),
+                Ok("timeline") => app.ask_timeline(app.current_tl, true),
                 Ok("ramp") => app.speed_ramp(&first, &[2.0, 0.4, 2.0]),
                 Ok("zoom") => {
                     if let Some(c) = first.first().and_then(|&r| app.timeline.get_mut(r)) {
@@ -911,11 +913,20 @@ impl App {
 
     /// The first picture on the timeline, else the first pool item: sets the timeline's rate and thumbnail.
     fn first_media(&self) -> Option<usize> {
+        self.first_media_of(&self.timeline)
+    }
+
+    fn first_media_of(&self, t: &Timeline) -> Option<usize> {
         // Titles and generators have no size or rate of their own: they take the timeline's.
         // Nor has a compound clip without a picture.
         let real = |m: usize| !is_generator(&self.media[m].path) && (crate::nest::id(&self.media[m].path).is_none() || self.media[m].info.has_video());
-        let firsts = self.timeline.video.iter().filter_map(|t| t.clips.iter().find(|c| real(c.media)));
+        let firsts = t.video.iter().filter_map(|t| t.clips.iter().find(|c| real(c.media)));
         firsts.min_by_key(|c| c.start).map(|c| c.media).or_else(|| (0..self.media.len()).find(|&m| real(m)))
+    }
+
+    /// What timeline `t` takes its size and rate from while it has no format of its own.
+    fn first_picture(&self, t: &Timeline) -> Option<Info> {
+        self.first_media_of(t).map(|m| self.media[m].info.clone()).filter(|i| i.has_video())
     }
 
     /// The timeline's picture size: its set format, else the first picture's.
@@ -3073,21 +3084,50 @@ impl App {
                     }
                     done |= cancel;
                 }
-                Dialog::NameTimeline { index, name, media } => {
-                    ui.heading(if index.is_some() { "Rename Timeline" } else { "New Timeline" });
-                    ui.text_edit_singleline(name).request_focus();
-                    let (ok, cancel) = buttons(ui, if index.is_some() { "Rename" } else { "Create" });
+                Dialog::NameTimeline { index, name, media, format } => {
+                    let (head, press) = match (*index, format.is_some()) {
+                        (None, _) => ("New Timeline", "Create"),
+                        (_, true) => ("Timeline Settings", "OK"),
+                        _ => ("Rename Timeline", "Rename"),
+                    };
+                    ui.heading(head);
+                    // The numbers below it can be typed too.
+                    let ask = |ui: &mut egui::Ui, name: &mut String| {
+                        let field = ui.text_edit_singleline(name);
+                        if ui.memory(|m| m.focused().is_none()) {
+                            field.request_focus();
+                        }
+                    };
+                    if let Some(f) = format {
+                        ui.set_width(480.0);
+                        settings::row(ui, "Name", "", |ui| ask(ui, name));
+                        let first = match (*index, &media[..]) {
+                            (Some(i), _) if i < self.timelines.len() => self.first_picture(self.content(i)),
+                            (_, [m, ..]) => self.media.get(*m).map(|m| m.info.clone()).filter(|i| i.has_video()),
+                            _ => self.first_picture(&Timeline::default()),
+                        };
+                        settings::format_rows(ui, f, first.as_ref(), &mut self.custom_format);
+                    } else {
+                        ask(ui, name);
+                    }
+                    let (ok, cancel) = buttons(ui, press);
                     let n = name.trim().to_owned();
                     if (ok || enter) && !n.is_empty() {
                         match *index {
                             Some(i) if i < self.timelines.len() => {
                                 let free = !self.timelines.iter().enumerate().any(|(j, t)| j != i && t.name.eq_ignore_ascii_case(&n));
                                 self.timelines[i].name = if free { n } else { self.unique_timeline_name(&n) };
+                                if let Some(f) = *format {
+                                    self.set_format(i, f);
+                                }
                                 self.refresh_nests(); // its clips go by that name
                             }
                             Some(_) => {}
                             None => {
                                 self.new_timeline(&n);
+                                if let Some(f) = *format {
+                                    self.timeline.format = f;
+                                }
                                 media.iter().for_each(|&i| self.append_clip(i));
                                 self.undo.clear(); // it starts with them
                                 self.selection.clear();

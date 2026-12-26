@@ -304,6 +304,68 @@ pub fn rate_label((n, d): (u32, u32)) -> String {
     if d == 1 { format!("{v} fps") } else { format!("{v:.3} fps") }
 }
 
+/// A timeline's size and frame rate; None follows its first clip, whose picture is `first`. `custom_on`: which of the two are
+/// shown as custom numbers even where they match a preset.
+pub fn format_rows(ui: &mut egui::Ui, f: &mut Option<Format>, first: Option<&crate::mf::Info>, custom_on: &mut [bool; 2]) {
+    // Size: None follows the first clip; a preset; or custom numbers.
+    let size = f.map(|f| (f.width, f.height));
+    let matched = first.map_or("no picture yet".into(), |i| format!("{} × {}", i.width, i.height));
+    let own = first.map_or((1920, 1080), |i| (i.width & !1, i.height & !1));
+    let (mut pick, mut custom_size, mut custom_rate) = (size, false, false);
+    row(ui, "Timeline resolution", "The size of the picture you edit and render. Clips of another shape are fitted inside it with black bars.", |ui| {
+        let mut opts: Vec<(Option<(u32, u32)>, String)> = vec![(None, format!("Match first clip ({matched})"))];
+        opts.extend(SIZES.iter().map(|&(w, h, n)| (Some((w, h)), format!("{n}  {w} × {h}"))));
+        opts.push((CUSTOM, "Custom".into()));
+        let custom = size.is_some_and(|s| custom_on[0] || !SIZES.iter().any(|&(w, h, _)| (w, h) == s));
+        let mut v = if custom { CUSTOM } else { size };
+        if choice(ui, "tl-size", &mut v, &opts) {
+            custom_on[0] = v == CUSTOM;
+        }
+        // Custom starts from the size it had.
+        pick = if v == CUSTOM { size.or(Some(own)) } else { v };
+        custom_size = v == CUSTOM;
+    });
+    if let Some((mut w, mut h)) = pick.filter(|_| custom_size) {
+        row(ui, "Custom resolution", "Width × height, 16 to 8192 each (8K is 7680 × 4320). Drag, or click to type.", |ui| {
+            ui.add(egui::DragValue::new(&mut w).range(16..=8192).speed(2.0).update_while_editing(false));
+            ui.label("×");
+            ui.add(egui::DragValue::new(&mut h).range(16..=8192).speed(2.0).update_while_editing(false));
+        });
+        pick = Some((w & !1, h & !1));
+    }
+    let fallback_fps = first.map_or((30, 1), |i| i.fps);
+    let rate = f.map(|f| f.fps);
+    let mut fps = rate;
+    row(ui, "Timeline frame rate", "Playback, snapping and timecode follow it; clips at other rates are conformed (frames repeated or dropped) in the render.", |ui| {
+        let mut opts: Vec<(Option<(u32, u32)>, String)> = vec![(None, format!("Match first clip ({})", rate_label(fallback_fps)))];
+        opts.extend(RATES.iter().map(|&r| (Some(r), rate_label(r))));
+        opts.push((CUSTOM, "Custom".into()));
+        let custom = rate.is_some_and(|r| custom_on[1] || !RATES.contains(&r));
+        let mut v = if custom { CUSTOM } else { rate };
+        if choice(ui, "tl-fps", &mut v, &opts) {
+            custom_on[1] = v == CUSTOM;
+        }
+        fps = if v == CUSTOM { rate.or(Some(fallback_fps)) } else { v };
+        custom_rate = v == CUSTOM;
+    });
+    if let Some(r) = fps.filter(|_| custom_rate) {
+        let mut v = r.0 as f64 / r.1.max(1) as f64;
+        row(ui, "Custom frame rate", "1 to 120 frames a second. 23.976, 29.97, 59.94 and 119.88 become the exact broadcast rates.", |ui| {
+            if ui.add(egui::DragValue::new(&mut v).range(1.0..=120.0).speed(0.1).max_decimals(3).suffix(" fps").update_while_editing(false)).changed() {
+                fps = Some(rate_of(v));
+            }
+        });
+    }
+    // Setting one of size or rate fixes the other at its current value.
+    *f = match (pick, fps) {
+        (None, None) => None,
+        (s, r) => {
+            let (w, h) = s.unwrap_or(own);
+            Some(Format { width: w, height: h, fps: r.unwrap_or(fallback_fps) })
+        }
+    };
+}
+
 impl App {
     /// Open (or bring forward) the Settings window on `page`, in the middle of the screen.
     pub(super) fn open_settings(&mut self, page: Page) {
@@ -395,67 +457,11 @@ impl App {
             ui.label(RichText::new("Open a project to change its settings.").weak());
             return;
         }
-        let first = self.first_media().map(|m| self.media[m].info.clone()).filter(|i| i.has_video());
+        let first = self.first_picture(&self.timeline);
         let before = self.timeline.clone();
         let mut f = self.timeline.format;
         section(ui, "Timeline Format");
-        // Size: None follows the first clip; a preset; or custom numbers.
-        let size = f.map(|f| (f.width, f.height));
-        let matched = first.as_ref().map_or("no picture yet".into(), |i| format!("{} × {}", i.width, i.height));
-        let own = first.as_ref().map_or((1920, 1080), |i| (i.width & !1, i.height & !1));
-        let (mut pick, mut custom_size, mut custom_rate) = (size, false, false);
-        row(ui, "Timeline resolution", "The size of the picture you edit and render. Clips of another shape are fitted inside it with black bars.", |ui| {
-            let mut opts: Vec<(Option<(u32, u32)>, String)> = vec![(None, format!("Match first clip ({matched})"))];
-            opts.extend(SIZES.iter().map(|&(w, h, n)| (Some((w, h)), format!("{n}  {w} × {h}"))));
-            opts.push((CUSTOM, "Custom".into()));
-            let custom = size.is_some_and(|s| self.custom_format[0] || !SIZES.iter().any(|&(w, h, _)| (w, h) == s));
-            let mut v = if custom { CUSTOM } else { size };
-            if choice(ui, "tl-size", &mut v, &opts) {
-                self.custom_format[0] = v == CUSTOM;
-            }
-            // Custom starts from the size it had.
-            pick = if v == CUSTOM { size.or(Some(own)) } else { v };
-            custom_size = v == CUSTOM;
-        });
-        if let Some((mut w, mut h)) = pick.filter(|_| custom_size) {
-            row(ui, "Custom resolution", "Width × height, 16 to 8192 each (8K is 7680 × 4320). Drag, or click to type.", |ui| {
-                ui.add(egui::DragValue::new(&mut w).range(16..=8192).speed(2.0).update_while_editing(false));
-                ui.label("×");
-                ui.add(egui::DragValue::new(&mut h).range(16..=8192).speed(2.0).update_while_editing(false));
-            });
-            pick = Some((w & !1, h & !1));
-        }
-        let fallback_fps = first.as_ref().map_or((30, 1), |i| i.fps);
-        let rate = f.map(|f| f.fps);
-        let mut fps = rate;
-        row(ui, "Timeline frame rate", "Playback, snapping and timecode follow it; clips at other rates are conformed (frames repeated or dropped) in the render.", |ui| {
-            let mut opts: Vec<(Option<(u32, u32)>, String)> = vec![(None, format!("Match first clip ({})", rate_label(fallback_fps)))];
-            opts.extend(RATES.iter().map(|&r| (Some(r), rate_label(r))));
-            opts.push((CUSTOM, "Custom".into()));
-            let custom = rate.is_some_and(|r| self.custom_format[1] || !RATES.contains(&r));
-            let mut v = if custom { CUSTOM } else { rate };
-            if choice(ui, "tl-fps", &mut v, &opts) {
-                self.custom_format[1] = v == CUSTOM;
-            }
-            fps = if v == CUSTOM { rate.or(Some(fallback_fps)) } else { v };
-            custom_rate = v == CUSTOM;
-        });
-        if let Some(r) = fps.filter(|_| custom_rate) {
-            let mut v = r.0 as f64 / r.1.max(1) as f64;
-            row(ui, "Custom frame rate", "1 to 120 frames a second. 23.976, 29.97, 59.94 and 119.88 become the exact broadcast rates.", |ui| {
-                if ui.add(egui::DragValue::new(&mut v).range(1.0..=120.0).speed(0.1).max_decimals(3).suffix(" fps").update_while_editing(false)).changed() {
-                    fps = Some(rate_of(v));
-                }
-            });
-        }
-        // Setting one of size or rate fixes the other at its current value.
-        f = match (pick, fps) {
-            (None, None) => None,
-            (s, r) => {
-                let (w, h) = s.unwrap_or(own);
-                Some(Format { width: w, height: h, fps: r.unwrap_or(fallback_fps) })
-            }
-        };
+        format_rows(ui, &mut f, first.as_ref(), &mut self.custom_format);
         if f != self.timeline.format {
             self.look_before.get_or_insert(before); // one undo step per drag
             self.timeline.format = f;

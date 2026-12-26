@@ -565,6 +565,7 @@ enum TlAct {
     Open,
     Duplicate,
     Rename,
+    Settings,
     Move(usize),
     Delete,
 }
@@ -951,6 +952,11 @@ impl App {
         }
         // Files dragged from the storage browser land in this bin; a drag from an empty spot picks clips in a box.
         let drop = ui.interact(area, ui.make_persistent_id("pool-drop"), Sense::click_and_drag());
+        drop.context_menu(|ui| {
+            if ui.button("New Timeline…").clicked() {
+                self.ask_new_timeline(Vec::new());
+            }
+        });
         let (add, range) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
         if (drop.clicked() || drop.drag_started_by(egui::PointerButton::Primary)) && !add {
             self.selected_media = None;
@@ -1071,6 +1077,9 @@ impl App {
                     }
                     if ui.button("Rename Timeline…").clicked() {
                         tl_action = Some((i, TlAct::Rename));
+                    }
+                    if ui.button("Timeline Settings…").on_hover_text("Its resolution and frame rate").clicked() {
+                        tl_action = Some((i, TlAct::Settings));
                     }
                     ui.menu_button("Move to Bin", |ui| {
                         if let Some(b) = self.bin_menu(ui, self.timelines[i].bin) {
@@ -1226,7 +1235,8 @@ impl App {
                     }
                 }
                 TlAct::Duplicate => self.duplicate_timeline(i),
-                TlAct::Rename => self.dialog = Some(Dialog::NameTimeline { index: Some(i), name: self.timelines[i].name.clone(), media: Vec::new() }),
+                TlAct::Rename => self.ask_timeline(i, false),
+                TlAct::Settings => self.ask_timeline(i, true),
                 TlAct::Move(b) => self.timelines[i].bin = b,
                 TlAct::Delete => self.delete_timeline(i),
             }
@@ -1252,7 +1262,7 @@ impl App {
                 self.selected_media = Some(items[from]); // the next Shift+click starts from here too
                 self.selection.clear();
             }
-            Act::NewTimeline => self.dialog = Some(Dialog::NameTimeline { index: None, name: self.unique_timeline_name("Timeline"), media: with(i) }),
+            Act::NewTimeline => self.ask_new_timeline(with(i)),
             Act::Select => {
                 self.selected_media = Some(i);
                 self.pool_sel.clear();

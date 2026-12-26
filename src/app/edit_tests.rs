@@ -821,6 +821,52 @@ fn the_edit_menu_acts_on_the_open_page() {
 
 /// The menu on a transition is the transition's, and the one on a marker that marker's.
 #[test]
+fn timelines_are_made_and_set_up_from_the_pool() {
+    let mut r = rig("pool-timelines");
+    r.step(vec![]);
+    let right = |r: &mut Rig, at: egui::Pos2| r.drag_with(egui::PointerButton::Secondary, at, at);
+    let name = r.app.timelines[0].name.clone();
+    // An empty spot, under everything in the pool; then with the pool empty.
+    for i in 0..2 {
+        let at = if i == 0 { r.find_all(&name).into_iter().chain(r.find_all("clip")).filter(|p| p.x < 400.0).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap() + egui::vec2(0.0, 60.0) } else { r.find("No clips here") + egui::vec2(0.0, 40.0) };
+        right(&mut r, at);
+        r.click_text("New Timeline…");
+        assert!(matches!(&r.app.dialog, Some(super::Dialog::NameTimeline { index: None, format: Some(_), .. })), "{i}");
+        r.click_text("Create");
+        assert_eq!((r.app.timelines.len(), r.app.current_tl), (2 + i, 1 + i));
+        r.app.bins.push("Empty".into());
+        r.app.bin_parent.push(0);
+        r.app.bin = r.app.bins.len() - 1;
+        r.step(vec![]);
+    }
+    // The settings of one that isn't open: only that one changes, with a step in its own history.
+    r.app.bin = 0;
+    r.step(vec![]);
+    let open = r.app.timeline.clone();
+    let steps = r.app.tl_undo[0].0.len();
+    let at = r.find(&name);
+    right(&mut r, at);
+    r.click_text("Timeline Settings…");
+    if let Some(super::Dialog::NameTimeline { format, .. }) = &mut r.app.dialog {
+        *format = Some(Some(crate::timeline::Format { width: 1922, height: 1080, fps: (50, 1) }));
+    }
+    r.step(vec![]);
+    // A typed number counts when Enter also closes the window.
+    r.click_text("1922");
+    r.step(vec![]);
+    r.step(vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }, egui::Event::Text("1440".into())]);
+    r.step(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    assert!(r.app.dialog.is_none());
+    let f = r.app.timelines[0].timeline.format.unwrap();
+    assert_eq!((f.width, f.height, f.fps), (1440, 1080, (50, 1)));
+    assert!(r.app.timeline == open && r.app.tl_undo[0].0.len() == steps + 1);
+    r.app.switch_timeline(0);
+    assert_eq!(r.app.canvas(), Some([1440, 1080]));
+    r.app.undo();
+    assert_ne!(r.app.canvas(), Some([1440, 1080]));
+}
+
+#[test]
 fn right_click_acts_on_what_is_under_it() {
     let mut r = rig("right-click");
     (r.app.pps, r.app.scroll, r.app.prefs.snapping) = (60.0, 0.0, false);

@@ -82,6 +82,31 @@ impl App {
         self.switch_timeline(self.timelines.len() - 1);
     }
 
+    /// Ask for a new timeline's name and settings; it starts with the pool items `media`.
+    pub(super) fn ask_new_timeline(&mut self, media: Vec<usize>) {
+        self.custom_format = [false; 2];
+        self.dialog = Some(Dialog::NameTimeline { index: None, name: self.unique_timeline_name("Timeline"), media, format: Some(self.timeline.format) });
+    }
+
+    /// Show timeline `i`'s name, with its size and frame rate if `settings`.
+    pub(super) fn ask_timeline(&mut self, i: usize, settings: bool) {
+        self.custom_format = [false; 2];
+        self.dialog = Some(Dialog::NameTimeline { index: Some(i), name: self.timelines[i].name.clone(), media: Vec::new(), format: settings.then(|| self.content(i).format) });
+    }
+
+    /// Give timeline `i` another size and frame rate: a step in its own undo history, also while it isn't open.
+    pub(super) fn set_format(&mut self, i: usize, format: Option<Format>) {
+        let mut new = self.content(i).clone();
+        new.format = format;
+        if i == self.current_tl {
+            let before = std::mem::replace(&mut self.timeline, new);
+            self.commit(before);
+        } else if new != self.timelines[i].timeline {
+            self.tl_undo[i].0.push(std::mem::replace(&mut self.timelines[i].timeline, new));
+            self.tl_undo[i].1.clear();
+        }
+    }
+
     pub(super) fn duplicate_timeline(&mut self, i: usize) {
         let content = if i == self.current_tl { self.timeline.clone() } else { self.timelines[i].timeline.clone() };
         let name = self.unique_timeline_name(&format!("{} Copy", self.timelines[i].name));
@@ -119,7 +144,7 @@ impl App {
         nest::id(&self.media[self.timeline.get(r)?.media].path)
     }
 
-    fn content(&self, i: usize) -> &Timeline {
+    pub(super) fn content(&self, i: usize) -> &Timeline {
         if i == self.current_tl { &self.timeline } else { &self.timelines[i].timeline }
     }
 
@@ -381,7 +406,7 @@ impl App {
         }
         ui.separator();
         if ui.button("New Timeline…").clicked() {
-            self.dialog = Some(Dialog::NameTimeline { index: None, name: self.unique_timeline_name("Timeline"), media: Vec::new() });
+            self.ask_new_timeline(Vec::new());
             ui.close();
         }
         let cur = self.current_tl;
@@ -390,7 +415,11 @@ impl App {
             ui.close();
         }
         if ui.button("Rename Timeline…").clicked() {
-            self.dialog = Some(Dialog::NameTimeline { index: Some(cur), name: self.timelines[cur].name.clone(), media: Vec::new() });
+            self.ask_timeline(cur, false);
+            ui.close();
+        }
+        if ui.button("Timeline Settings…").clicked() {
+            self.ask_timeline(cur, true);
             ui.close();
         }
         if ui.add_enabled(self.timelines.len() > 1, egui::Button::new("Delete Timeline")).clicked() {
