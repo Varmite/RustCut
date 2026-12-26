@@ -45,9 +45,10 @@ impl Card {
     }
 }
 
-/// The package for a card of CUDA version `cuda` (major * 10 + minor). GTX 16 cards are Turing without the parts it needs.
+/// The package for a card of CUDA version `cuda` (major * 10 + minor). Only RTX cards have the parts it needs, not other Turing
+/// ones (GTX 16, MX450, T1000).
 fn package(name: &str, cuda: i32) -> Option<usize> {
-    if name.contains("GTX") { None } else { PACKAGES.iter().position(|p| p.1.contains(&cuda)) }
+    if name.contains("RTX") { PACKAGES.iter().position(|p| p.1.contains(&cuda)) } else { None }
 }
 
 fn library(path: &str, flags: LOAD_LIBRARY_FLAGS) -> Option<HMODULE> {
@@ -392,7 +393,7 @@ mod tests {
         assert_eq!(of("NVIDIA GeForce RTX 4060", 89), Some("Ada"));
         assert_eq!(of("NVIDIA RTX 4000 SFF Ada Generation", 89), Some("Ada"));
         assert_eq!(of("NVIDIA GeForce RTX 5080", 120), Some("Blackwell"));
-        assert_eq!((of("NVIDIA GeForce GTX 1660", 75), of("NVIDIA GeForce GTX 1080", 61), of("Something newer", 130)), (None, None, None));
+        assert_eq!((of("NVIDIA GeForce GTX 1660", 75), of("NVIDIA GeForce GTX 1080", 61), of("Quadro T2000", 75)), (None, None, None));
     }
 
     #[test]

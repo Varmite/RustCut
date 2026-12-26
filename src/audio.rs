@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
@@ -187,34 +187,60 @@ fn run(shared: &Shared) -> Result<()> {
     let devices: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
     let mut out = Output::open(&devices).ok();
     shared.ok.store(out.is_some(), Ordering::Relaxed);
-    let mut decoders = Vec::new();
+    let mut decoders: Vec<Decoders> = Vec::new();
+    let mut begun = (0, Instant::now()); // the command that's playing, and since when
     loop {
-        let (generation, mut adjusted, mut sources, limit) = {
+        let (generation, mut adjusted, mut sources, limit, mut played) = {
             let mut c = shared.cmd.lock().unwrap();
             loop {
                 if let Some(p) = &c.play {
-                    let sources: Vec<Source> = p.tracks.iter().map(|segs| Source::new(segs.clone(), p.t)).collect();
-                    break (c.generation, c.adjusted, sources, p.limit);
+                    // The same one again: there was no device, and the picture went on by the clock.
+                    let played = if begun.0 == c.generation { (begun.1.elapsed().as_secs_f64() * RATE as f64) as i64 } else { 0 };
+                    if played == 0 {
+                        begun = (c.generation, Instant::now());
+                    }
+                    let sources: Vec<Source> = p.tracks.iter().map(|segs| Source::new(segs.clone(), p.t + played * SEC / RATE)).collect();
+                    break (c.generation, c.adjusted, sources, p.limit, played);
                 }
                 c = shared.cv.wait(c).unwrap();
             }
         };
+        // A file that couldn't be opened gets another try.
+        decoders.iter_mut().for_each(|d| d.retain(|_, v| v.is_some()));
+        // The clock says where it is before the picture goes by it.
+        let open = |played: i64| {
+            let out = Output::open(&devices).ok();
+            let c = shared.cmd.lock().unwrap();
+            if c.generation == generation {
+                shared.played.store(played * SEC / RATE, Ordering::Relaxed);
+            }
+            shared.ok.store(out.is_some(), Ordering::Relaxed);
+            out
+        };
         // Follow the Windows default output (headphones plugged in, device picked in Settings).
         if out.as_ref().is_none_or(|o| !o.is_default(&devices)) {
-            out = Output::open(&devices).ok();
-            shared.ok.store(out.is_some(), Ordering::Relaxed);
+            out = open(played);
         }
-        let mut played = 0;
         while let Some(o) = &out {
             match pump(o, &devices, &mut sources, &mut decoders, shared, generation, &mut adjusted, limit, &mut played) {
                 Ok(true) => break,
                 // Device lost or no longer the default: carry on from the same spot on the new one.
-                // Up to one buffer (100 ms) of sound queued on the old device is skipped.
+                // Up to one buffer (100 ms) of sound queued on the old device is skipped, by the clock too.
                 _ => {
                     o.halt();
                     std::thread::sleep(Duration::from_millis(50));
-                    out = Output::open(&devices).ok();
-                    shared.ok.store(out.is_some(), Ordering::Relaxed);
+                    out = open(played);
+                }
+            }
+        }
+        // No device: look again twice a second while it plays.
+        if out.is_none() {
+            let mut c = shared.cmd.lock().unwrap();
+            if c.generation == generation {
+                if limit != i64::MAX {
+                    c.play = None;
+                } else {
+                    drop(shared.cv.wait_timeout(c, Duration::from_millis(500)).unwrap());
                 }
             }
         }
@@ -222,7 +248,7 @@ fn run(shared: &Shared) -> Result<()> {
 }
 
 /// Feed one device until the command changes or `limit` frames have played (Ok(true)),
-/// or the device should be replaced (Ok(false) or Err). `played` counts frames across devices.
+/// or the device should be replaced (Ok(false) or Err). `played` counts the frames given to devices, all of them.
 #[allow(clippy::too_many_arguments)]
 fn pump(
     o: &Output,
@@ -235,7 +261,7 @@ fn pump(
     limit: i64,
     played: &mut i64,
 ) -> Result<bool> {
-    let (base, mut written, mut started, mut tick) = (*played, 0i64, false, 0u32);
+    let (mut started, mut tick) = (false, 0u32);
     loop {
         tick += 1;
         let free = o.size as i64 - o.padding()?;
@@ -252,13 +278,13 @@ fn pump(
                 std::ptr::copy_nonoverlapping(pcm.as_ptr(), p, pcm.len());
                 o.render.ReleaseBuffer(free as u32, 0)?;
             }
-            written += free;
+            *played += free;
         }
         if !started {
             unsafe { o.client.Start()? }; // after the first fill, so playback starts without a gap
             started = true;
         }
-        *played = base + written - o.padding()?;
+        let heard = *played - o.padding()?;
         {
             let mut c = shared.cmd.lock().unwrap();
             if c.generation != generation {
@@ -270,8 +296,8 @@ fn pump(
                 *adjusted = c.adjusted;
                 sources.iter_mut().zip(&p.tracks).for_each(|(s, new)| s.segs = new.clone());
             }
-            shared.played.store(*played * SEC / RATE, Ordering::Relaxed);
-            if *played >= limit {
+            shared.played.store(heard * SEC / RATE, Ordering::Relaxed);
+            if heard >= limit {
                 c.play = None;
                 o.halt();
                 silence_meters(shared);
@@ -334,10 +360,17 @@ pub(crate) struct Reader {
     clean: Option<(PathBuf, Clean)>,
     /// Position (in PCM frames) of the first one kept.
     at: i64,
+    /// From here to `at` it's silent: the file's sound starts late.
+    low: i64,
     pcm: Vec<[f32; 2]>,
+    /// Read, but starting after a gap (time in PCM frames).
+    held: Option<(i64, Vec<u8>)>,
     open: bool,
     eos: bool,
 }
+
+/// Times in files are rounded: a gap shorter than this (10 ms) isn't one.
+const GAP: i64 = RATE / 100;
 
 impl Reader {
     /// `n` frames from `from` on; silence outside the file.
@@ -347,19 +380,32 @@ impl Reader {
         }
         let to = from + n as i64;
         let end = |r: &Self| r.at + r.pcm.len() as i64;
-        if !self.open || from.max(0) < self.at || from > end(self) + RATE {
+        if !self.open || from.max(0) < self.low || from > end(self) + RATE {
             // Going backwards: read a second more, so the next few asks are covered.
-            let start = if self.open && from < self.at { from - RATE } else { from }.max(0);
-            *self = Reader { at: start, open: true, eos: d.seek(start * SEC / RATE).is_err(), clean: self.clean.take(), ..Reader::default() };
+            let start = if self.open && from < self.low { from - RATE } else { from }.max(0);
+            *self = Reader { at: start, low: start, open: true, eos: d.seek(start * SEC / RATE).is_err(), clean: self.clean.take(), ..Reader::default() };
         }
         while !self.eos && end(self) < to {
-            let Ok(Some(s)) = d.read(AUDIO) else {
-                self.eos = true;
-                break;
+            let (time, pcm) = match self.held.take() {
+                Some(h) => h,
+                None => {
+                    let Ok(Some(s)) = d.read(AUDIO) else {
+                        self.eos = true;
+                        break;
+                    };
+                    let Ok(pcm) = s.pcm() else { continue };
+                    (s.time * RATE / SEC, pcm)
+                }
             };
-            let Ok(pcm) = s.pcm() else { continue };
             if self.pcm.is_empty() {
-                self.at = s.time * RATE / SEC;
+                self.at = time;
+                self.low = self.low.min(self.at);
+            }
+            let gap = time - end(self);
+            if gap > GAP {
+                self.pcm.resize(self.pcm.len() + gap.min(RATE) as usize, [0.0; 2]);
+                self.held = Some((time, pcm));
+                continue;
             }
             let v = |b: &[u8]| i16::from_le_bytes([b[0], b[1]]) as f32;
             self.pcm.extend(pcm.chunks_exact(4).map(|f| [v(f), v(&f[2..])]));
@@ -368,6 +414,7 @@ impl Reader {
         if old > 2 * RATE {
             self.pcm.drain(..old as usize);
             self.at += old;
+            self.low = self.at;
         }
         (from..to).map(|t| usize::try_from(t - self.at).ok().and_then(|i| self.pcm.get(i)).copied().unwrap_or_default()).collect()
     }
@@ -439,6 +486,8 @@ pub(crate) struct Source {
     want: Option<i64>,
     eos: bool,
     pending: Vec<u8>,
+    /// Sound of the current segment that starts later than what's wanted next, and its time.
+    held: Option<(i64, Vec<u8>)>,
     /// The current segment's sound effects.
     fx: Option<Chain>,
     eq: Equalizer,
@@ -452,7 +501,7 @@ pub(crate) struct Source {
 impl Source {
     pub(crate) fn new(segs: Vec<Seg>, t: i64) -> Self {
         let track = segs.iter().find_map(|s| s.track.as_ref()).map(|t| (Chain::new(&t.fx), Equalizer::default()));
-        Self { track, segs, pos: t * RATE / SEC, cur: None, want: None, eos: false, pending: Vec::new(), fx: None, eq: Equalizer::default(), stretch: Stretch::default() }
+        Self { track, segs, pos: t * RATE / SEC, cur: None, want: None, eos: false, pending: Vec::new(), held: None, fx: None, eq: Equalizer::default(), stretch: Stretch::default() }
     }
 
     /// Exactly `frames` PCM frames; silence where there is no audio or past the end.
@@ -500,6 +549,7 @@ impl Source {
             .or_insert_with(|| Decoder::open(path, None, VideoOut::Off, true).ok().filter(|d| d.audio));
         if self.cur != Some(i) {
             self.cur = Some(i);
+            self.held = None;
             // shortcut: echo and reverb stop with the clip; let their tails ring on if that's missed.
             self.eq = Equalizer::default();
             self.fx = self.segs[i].sound_fx.as_ref().map(|f| Chain::new(f));
@@ -526,18 +576,34 @@ impl Source {
             return out;
         }
         if !self.eos && let Some(d) = dec {
-            while let Ok(Some(s)) = d.read(AUDIO) {
-                let Ok(pcm) = s.pcm() else { continue };
+            let due = src_in + (self.pos - start) * SEC / RATE;
+            loop {
+                let (time, pcm) = match self.held.take() {
+                    Some(h) => h,
+                    None => {
+                        let Ok(Some(s)) = d.read(AUDIO) else { break };
+                        let Ok(pcm) = s.pcm() else { continue };
+                        (s.time, pcm)
+                    }
+                };
+                // Sound that starts later than the picture, or stops for a while: silence until it goes on.
+                let gap = (time - due) * RATE / SEC;
+                if gap > if self.want.is_some() { RATE / 1000 } else { GAP } {
+                    self.held = Some((time, pcm));
+                    let mut out = silence(gap.min(room).min(CHUNK));
+                    self.finish(i, &mut out, due);
+                    return out;
+                }
                 let n = (pcm.len() / 4) as i64;
                 // After a seek the decoder starts a little early: drop what's before the wanted time.
-                let head = self.want.map_or(0, |w| ((w - s.time) * RATE / SEC).clamp(0, n));
+                let head = self.want.map_or(0, |_| ((due - time) * RATE / SEC).clamp(0, n));
                 if head == n {
                     continue;
                 }
                 self.want = None;
                 let tail = (head + room).min(n);
                 let mut out = pcm[head as usize * 4..tail as usize * 4].to_vec();
-                self.finish(i, &mut out, s.time + head * SEC / RATE);
+                self.finish(i, &mut out, time + head * SEC / RATE);
                 return out;
             }
             self.eos = true; // audio shorter than the clip, or a read error: silence to the clip's end

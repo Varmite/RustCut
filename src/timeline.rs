@@ -987,8 +987,12 @@ impl Timeline {
 
     /// Blade: cut a clip and its links at `t`; the right halves get a new shared link.
     pub fn split(&mut self, r: ClipRef, t: i64) -> bool {
-        let refs = self.with_links(r);
-        let link = if self.get(r).is_some_and(|c| c.link != 0) { self.new_link() } else { 0 };
+        let mut refs = self.with_links(r);
+        refs.retain(|&x| self.get(x).is_some_and(|c| c.start < t && t < c.end()));
+        if refs.is_empty() {
+            return false;
+        }
+        let link = if self.get(refs[0]).is_some_and(|c| c.link != 0) { self.new_link() } else { 0 };
         let mut any = false;
         for x in refs {
             any |= self.split_one(x, t, link).is_some();
@@ -1014,7 +1018,7 @@ impl Timeline {
         let mut links = std::collections::HashMap::new();
         let mut any = false;
         for r in refs {
-            let old = self.get(r).map_or(0, |c| c.link);
+            let Some(old) = self.get(r).filter(|c| c.start < t && t < c.end()).map(|c| c.link) else { continue };
             let link = if old == 0 { 0 } else { *links.entry(old).or_insert_with(|| self.new_link()) };
             any |= self.split_one(r, t, link).is_some();
         }
@@ -1374,9 +1378,11 @@ impl Timeline {
     }
 
     /// Give a clip and its links another rate (`rate`: from the clip and its file's length), showing the same part of
-    /// the file, so they get longer or shorter. `ripple`: the clips after them move along, on the other tracks too; else
-    /// a clip that grows stops at the next one. `snap` puts ends on frames.
+    /// the file, so they get longer or shorter. `ripple`: the clips after them move along, on the other tracks too; else a clip
+    /// that grows stops at the next one. `snap` puts ends on frames.
     pub fn retime(&mut self, r: ClipRef, rate: impl Fn(&Clip, i64) -> Rate, ripple: bool, media_len: impl Fn(usize) -> i64, snap: impl Fn(i64) -> i64) {
+        // Of several linked clips on its track the first: the others move away from it, not into what's before it.
+        let r = self.with_links(r).into_iter().filter(|x| (x.kind, x.track) == (r.kind, r.track)).min_by_key(|x| x.start).unwrap_or(r);
         let Some(lead) = self.get(r).cloned() else { return };
         // The part of the file a clip plays; a held frame counts as playing on from there.
         let part = |c: &Clip| {
@@ -1399,38 +1405,207 @@ impl Timeline {
         let mut new: Vec<(ClipRef, i64, i64)> = (self.with_links(r).into_iter())
             .filter_map(|x| {
                 let c = self.get(x)?;
-                let a = if c.start == start { start } else { snap((start + longer(c.start - start)).max(0)) };
+                let a = if c.start == start { start } else { snap(start + longer(c.start - start)) };
                 Some((x, a, snap(start + longer(c.end() - start))))
             })
             .collect();
-        new.sort_by_key(|x| std::cmp::Reverse(x.0.start));
+        new.sort_by_key(|x| x.0.start);
+        let mut tracks: Vec<(Kind, usize)> = new.iter().map(|x| (x.0.kind, x.0.track)).collect();
+        tracks.sort_by_key(|t| (t.0 == Kind::Audio, t.1));
+        tracks.dedup();
+        // The last of them on a track.
+        let last = |t: &(Kind, usize)| new.iter().rfind(|x| (x.0.kind, x.0.track) == *t);
         // One amount for every track, so what follows stays in step: the most any of them needs.
-        let by = new.iter().map(|&(x, a, b)| if b > a { b - self.get(x).map_or(b, Clip::end) } else { 0 }).max().unwrap_or(0);
+        let by = tracks.iter().filter_map(last).map(|&(x, a, b)| if b > a { b - self.get(x).map_or(b, Clip::end) } else { 0 }).max().unwrap_or(0);
         if ripple {
-            self.ripple(start + len, by, &new.iter().map(|x| (x.0.kind, x.0.track)).collect::<Vec<_>>());
+            let end = last(&(r.kind, r.track)).and_then(|x| self.get(x.0)).map_or(start + len, Clip::end);
+            self.ripple(end, by, &tracks);
         }
-        for (x, a, b) in new {
-            let clips = &mut self.tracks_mut(x.kind)[x.track].clips;
-            let Some(i) = clips.iter().position(|k| k.start == x.start) else { continue };
-            let a = a.max(i.checked_sub(1).map_or(0, |p| clips[p].end()));
-            let media = media_len(clips[i].media);
-            let b = if ripple { b } else { b.min(clips.get(i + 1).map_or(i64::MAX, |n| n.start)) };
-            if b <= a {
-                continue; // too short to show even one frame at this speed
+        for (kind, track) in tracks {
+            let clips = &mut self.tracks_mut(kind)[track].clips;
+            let place = |c: &Clip| new.iter().find(|x| (x.0.kind, x.0.track, x.0.start) == (kind, track, c.start)).map(|x| (x.1, x.2));
+            let places: Vec<_> = clips.iter().map(place).collect();
+            let Some(i) = places.iter().position(|p| p.is_some()) else { continue };
+            // Getting shorter each makes room for the next, getting longer each needs what the next leaves.
+            let shorter = clips.iter().zip(&places).all(|(c, p)| p.is_none_or(|(a, b)| a <= c.start && b <= c.end()));
+            let mut order: Vec<usize> = (i..clips.len()).collect();
+            if !ripple && !shorter {
+                order.reverse();
             }
-            let next = rate(&clips[i], media);
-            let at = next.time(first(&clips[i], &next)).round() as i64;
-            let k = &mut clips[i];
-            let was = std::mem::replace(&mut k.rate, next);
-            k.src_in = at.min(k.rate.room(media) - (b - a)).max(0);
-            (k.start, k.src_out) = (a, k.src_in + b - a);
-            for key in &mut k.volume_keys.keys {
-                key.t = k.rate.when(was.file(key.t));
+            for i in order {
+                let free = i.checked_sub(1).map_or(0, |p| clips[p].end());
+                let Some((a, b)) = places[i] else {
+                    if ripple {
+                        clips[i].start = (clips[i].start + by).max(free);
+                    }
+                    continue;
+                };
+                // One that can't begin that early begins further on in its file, or it would come late.
+                let (a, cut) = (a.max(free), (free - a).max(0));
+                let b = if ripple { b } else if shorter { b.min(clips[i].end()) } else { b.min(clips.get(i + 1).map_or(i64::MAX, |n| n.start)) };
+                if b <= a {
+                    clips[i].start = clips[i].start.max(free);
+                    continue; // too short to show even one frame at this speed
+                }
+                let media = media_len(clips[i].media);
+                let next = rate(&clips[i], media);
+                let at = next.time(first(&clips[i], &next)).round() as i64;
+                let k = &mut clips[i];
+                let was = std::mem::replace(&mut k.rate, next);
+                k.src_in = (at + cut).min(k.rate.room(media) - (b - a)).max(0);
+                (k.start, k.src_out) = (a, k.src_in + b - a);
+                for key in &mut k.volume_keys.keys {
+                    key.t = k.rate.when(was.file(key.t));
+                }
+                match was.speed * k.rate.speed < 0.0 {
+                    true => k.volume_keys.turn_round(1),
+                    false => k.volume_keys.keys.sort_by_key(|key| key.t),
+                }
             }
-            k.volume_keys.keys.sort_by_key(|key| key.t);
-            if ripple {
-                clips[i + 1..].iter_mut().for_each(|n| n.start += by);
+        }
+    }
+
+    /// Give clips another rate: `f` does one of them with its links. With `ripple`, what comes after several that lie over
+    /// each other moves once, to follow the last of them.
+    pub fn retime_all(&mut self, refs: &[ClipRef], ripple: bool, f: impl Fn(&mut Self, ClipRef, bool)) {
+        // (start, end, the one picked, it and its links)
+        let mut groups: Vec<(i64, i64, ClipRef, Vec<ClipRef>)> = Vec::new();
+        for &r in refs {
+            let all = self.with_links(r);
+            let clips = || all.iter().filter_map(|&x| self.get(x));
+            let (Some(a), Some(b), false) = (clips().map(|c| c.start).min(), clips().map(Clip::end).max(), groups.iter().any(|g| g.3.contains(&r))) else { continue };
+            groups.push((a, b, r, all));
+        }
+        groups.sort_by_key(|g| g.0);
+        let mut end = 0;
+        let over = groups.iter().any(|g| {
+            let over = g.0 < end;
+            end = end.max(g.1);
+            over
+        });
+        // Something else lies between two linked clips on a track.
+        let between = groups.iter().any(|g| {
+            g.3.iter().any(|x| {
+                let on = || g.3.iter().filter(|y| (y.kind, y.track) == (x.kind, x.track));
+                let last = on().map(|y| y.start).max().unwrap_or(x.start);
+                self.tracks(x.kind)[x.track].clips.iter().filter(|c| (x.start..=last).contains(&c.start)).count() > on().filter(|y| y.start >= x.start).count()
+            })
+        });
+        if !ripple || !(over || between) {
+            // Later ones first: the earlier ones move them.
+            return groups.iter().rev().for_each(|g| f(self, g.2, ripple));
+        }
+
+        // How far things from `t` on go: they follow the last of the clips before them, wherever that ends now.
+        let mut ends: Vec<(i64, i64)> = Vec::new(); // of each group, before and after
+        let shift = |ends: &[(i64, i64)], t: i64| {
+            let before = || ends.iter().filter(|e| e.0 <= t);
+            before().map(|e| e.0).max().map_or(0, |was| before().map(|e| e.1).max().unwrap_or(was) - was)
+        };
+        let mut new: std::collections::HashMap<ClipRef, (usize, Clip)> = Default::default();
+        let mut bare = Timeline { ripple_markers: false, markers: Vec::new(), ..self.clone() };
+        for t in bare.video.iter_mut().chain(&mut bare.audio) {
+            t.clips.clear();
+        }
+        for (n, (a, b, r, all)) in groups.iter().enumerate() {
+            // By itself on a timeline, so nothing is in its way.
+            let mut alone = bare.clone();
+            let mut sorted = all.clone();
+            sorted.sort_by_key(|x| x.start);
+            for x in &sorted {
+                alone.tracks_mut(x.kind)[x.track].clips.push(self.get(*x).unwrap().clone());
             }
+            f(&mut alone, *r, true);
+            let after = |i: usize| {
+                let x: ClipRef = sorted[i];
+                let nth = sorted[..i].iter().filter(|y| (y.kind, y.track) == (x.kind, x.track)).count();
+                &alone.tracks(x.kind)[x.track].clips[nth]
+            };
+            // Right after others that are picked it stays there, also where their sound runs over the cut.
+            let next = (0..sorted.len()).filter_map(|i| {
+                let clips = &self.tracks(sorted[i].kind)[sorted[i].track].clips;
+                let before = &clips[clips.partition_point(|c| c.start < sorted[i].start).checked_sub(1)?];
+                let (m, was) = new.get(&ClipRef { start: before.start, ..sorted[i] })?;
+                (*m != n && before.end() == sorted[i].start).then(|| was.end() - after(i).start)
+            });
+            let (by, mut to) = (next.max().unwrap_or_else(|| shift(&ends, *a)), 0);
+            for (i, x) in sorted.iter().enumerate() {
+                let mut c = after(i).clone();
+                c.start += by;
+                to = to.max(c.end());
+                new.insert(*x, (n, c));
+            }
+            ends.push((*b, to));
+        }
+
+        // Every clip that may move, track by track, and which move together: linked ones that lie over each other.
+        let auto = self.auto_tracks();
+        let free = |t: &(Kind, usize)| auto.contains(t) || groups.iter().any(|g| g.3.iter().any(|x| (x.kind, x.track) == *t));
+        let all = [Kind::Video, Kind::Audio].into_iter().flat_map(|k| (0..self.tracks(k).len()).map(move |i| (k, i)));
+        let tracks: Vec<(Kind, usize)> = all.filter(|t| !self.locked(t.0, t.1)).collect();
+        let (mut clips, mut rows): (Vec<Clip>, Vec<std::ops::Range<usize>>) = Default::default();
+        let (mut linked, mut stays, mut old) = (std::collections::BTreeMap::<(bool, u64), Vec<usize>>::new(), Vec::new(), Vec::new());
+        for &(kind, track) in &tracks {
+            let first = clips.len();
+            for c in &self.tracks(kind)[track].clips {
+                let (i, picked) = (clips.len(), new.remove(&ClipRef { kind, track, start: c.start }));
+                let key = picked.as_ref().map_or(if c.link == 0 { (false, u64::MAX - i as u64) } else { (false, c.link) }, |p| (true, p.0 as u64));
+                linked.entry(key).or_default().push(i);
+                stays.push(picked.is_none() && !free(&(kind, track)));
+                old.push(picked.is_none());
+                clips.push(picked.map_or_else(|| c.clone(), |p| p.1));
+            }
+            rows.push(first..clips.len());
+        }
+        let (mut units, mut unit): (Vec<Vec<usize>>, Vec<usize>) = (Vec::new(), vec![0; clips.len()]);
+        for ((picked, _), mut on) in linked {
+            on.sort_by_key(|&i| clips[i].start);
+            let (from, mut end) = (units.len(), i64::MIN);
+            for i in on {
+                if clips[i].start >= end {
+                    units.push(Vec::new());
+                }
+                end = end.max(clips[i].end());
+                units.last_mut().unwrap().push(i);
+                unit[i] = units.len() - 1;
+            }
+            for u in units[from..].iter().filter(|u| !picked && !u.iter().any(|&i| stays[i])) {
+                let by = shift(&ends, u.iter().map(|&i| clips[i].start).max().unwrap());
+                u.iter().for_each(|&i| clips[i].start += by);
+            }
+        }
+        // Whatever would lie over the clip before it goes further, with its links. Where those push each other round in
+        // circles, in the end each by itself.
+        for round in 0.. {
+            let mut moved = false;
+            for row in &rows {
+                let mut end = 0;
+                for i in row.clone() {
+                    let by = end - clips[i].start;
+                    // Sound that begins before its picture, but not that early any more: the picture stays, as in `retime`.
+                    if by > 0 && by < clips[i].len() && !old[i] && i > row.start && old[i - 1] && units[unit[i]].iter().any(|&u| clips[u].start >= end) {
+                        (clips[i].start, clips[i].src_in) = (end, clips[i].src_in + by);
+                    }
+                    let by = end - clips[i].start;
+                    if by > 0 {
+                        moved = true;
+                        let alone = [i];
+                        let with = if round < 100 { &units[unit[i]][..] } else { &alone };
+                        with.iter().for_each(|&i| clips[i].start += by);
+                    }
+                    end = clips[i].end();
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        for (&(kind, track), row) in tracks.iter().zip(rows) {
+            self.tracks_mut(kind)[track].clips = clips[row].to_vec();
+        }
+        if self.ripple_markers {
+            self.markers.iter_mut().for_each(|m| m.t += shift(&ends, m.t));
+            self.markers.sort_by_key(|m| m.t);
         }
     }
 
@@ -1515,7 +1690,7 @@ impl Timeline {
 
     /// Drag a clip's edge (and its links') toward `t`. Every linked clip's edge moves by the same amount,
     /// kept inside its media and its neighbours and no shorter than `min_len`. Returns the clip's new ref.
-    pub fn trim(&mut self, r: ClipRef, left: bool, t: i64, media_len: i64, min_len: i64) -> ClipRef {
+    pub fn trim(&mut self, r: ClipRef, left: bool, t: i64, media_len: impl Fn(usize) -> i64, min_len: i64) -> ClipRef {
         let Some(c) = self.get(r).cloned() else { return r };
         let refs = self.with_links(r);
         let want = t - if left { c.start } else { c.end() };
@@ -1533,7 +1708,8 @@ impl Timeline {
             } else {
                 let next = clips.get(i + 1).map_or(i64::MAX, |n| n.start);
                 lo = lo.max(-room);
-                hi = hi.min((next - k.end()).min(k.rate.room(media_len) - k.src_out));
+                // A clip of a file that got shorter since may run past its end already.
+                hi = hi.min((next - k.end()).min((k.rate.room(media_len(k.media)) - k.src_out).max(0)));
             }
         }
         let d = if lo > hi { 0 } else { want.clamp(lo.min(0), hi.max(0)).clamp(lo, hi) };
@@ -2060,16 +2236,16 @@ mod tests {
     fn trim_respects_media_and_neighbours() {
         let mut t = tl();
         let r = ClipRef { kind: Kind::Video, track: 0, start: 0 };
-        t.trim(r, false, 100, 40, 1); // right edge can't pass the next clip at 20
+        t.trim(r, false, 100, |_| 40, 1); // right edge can't pass the next clip at 20
         assert_eq!(t.video[0].clips[0].src_out, 20);
         assert_eq!(t.audio[0].clips[0].src_out, 20, "linked audio trimmed too");
         let r2 = ClipRef { kind: Kind::Video, track: 0, start: 20 };
-        let r2 = t.trim(r2, true, 0, 40, 1); // left edge: src_in 5 lets it reach 15, neighbour ends at 20
+        let r2 = t.trim(r2, true, 0, |_| 40, 1); // left edge: src_in 5 lets it reach 15, neighbour ends at 20
         assert_eq!(r2.start, 20);
         let mut t = tl();
-        let r2 = t.trim(ClipRef { kind: Kind::Video, track: 0, start: 20 }, true, 0, 40, 1);
+        let r2 = t.trim(ClipRef { kind: Kind::Video, track: 0, start: 20 }, true, 0, |_| 40, 1);
         assert_eq!((r2.start, t.get(r2).unwrap().src_in), (15, 0), "stops at the media's first frame");
-        t.trim(r2, false, 16, 40, 3);
+        t.trim(r2, false, 16, |_| 40, 3);
         assert_eq!(t.get(r2).unwrap().len(), 3, "minimum length");
     }
 
@@ -2353,7 +2529,7 @@ mod tests {
         t.audio[0].locked = true;
         let a1 = t.audio[0].clone();
         let v = ClipRef { kind: Kind::Video, track: 0, start: 0 };
-        t.trim(v, false, 5, 100, 1);
+        t.trim(v, false, 5, |_| 100, 1);
         t.split(ClipRef { kind: Kind::Video, track: 0, start: 20 }, 25);
         t.move_clips(&[ClipRef { kind: Kind::Video, track: 0, start: 20 }], 40, 0, 0);
         t.remove(&[ClipRef { kind: Kind::Audio, track: 0, start: 0 }]);
@@ -2650,8 +2826,7 @@ mod tests {
                         if let Some(r) = any(&t, &mut rnd) {
                             let (left, at) = (rnd(2) == 0, r.start + rnd(300) - 150);
                             log.push(format!("trim {r:?} left={left} {at}"));
-                            let len = media_len(t.get(r).unwrap().media);
-                            t.trim(r, left, at, len, 1);
+                            t.trim(r, left, at, media_len, 1);
                         }
                     }
                 }
@@ -2803,7 +2978,7 @@ mod tests {
             // Trims stop at the file's ends.
             let mut long = t.clone();
             long.video[0].clips.truncate(1);
-            long.trim(r, false, 1000 * SEC, 10 * SEC, 1);
+            long.trim(r, false, 1000 * SEC, |_| 10 * SEC, 1);
             let (from, to) = long.video[0].clips[0].file_range();
             assert!(near(if speed > 0.0 { to } else { from }, if speed > 0.0 { 10 * SEC } else { 0 }), "{speed}: {from}..{to}");
         }
@@ -2818,5 +2993,140 @@ mod tests {
         t.freeze(r, SEC);
         let c = &t.video[0].clips[0];
         assert_eq!((c.rate.file(c.src_in), c.rate.file(c.src_out), c.len(), c.look_at(0)), (3 * SEC, 3 * SEC, 4 * SEC, 2 * SEC));
+    }
+
+    /// A cut where there's nothing to cut is no edit, and clips linked across files each go by their own file.
+    #[test]
+    fn edges_of_linked_clips() {
+        let mut t = Timeline::default();
+        let v = t.place(Kind::Video, 0, clip(0, 100, 0, 20, 7));
+        let a = t.place(Kind::Audio, 0, clip(1, 100, 80, 100, 7));
+        let before = t.clone();
+        assert!(!t.split(v, 100) && !t.split_clips(vec![v, a], 120) && t == before);
+        // The picture's file has 25, the sound's 104: the shorter way decides, whichever is dragged.
+        for r in [v, a] {
+            let mut t = before.clone();
+            t.trim(r, false, 200, |m| [25, 104][m], 1);
+            assert_eq!((t.video[0].clips[0].end(), t.audio[0].clips[0].end()), (124, 124));
+            t.trim(r, false, 110, |m| [25, 104][m], 1);
+            assert_eq!((t.video[0].clips[0].end(), t.audio[0].clips[0].end()), (110, 110));
+        }
+    }
+
+    /// Backwards, a volume that's held and one that slides are still those of the same moments of the file.
+    #[test]
+    fn volume_keys_turn_round_with_their_clip() {
+        use crate::anim::{Interp, Key};
+        let (mut t, len) = (Timeline::default(), 10 * SEC);
+        let r = t.place(Kind::Audio, 0, clip(0, 0, 0, len, 0));
+        let keys = [(1, 0.0, Interp::Hold), (4, -20.0, Interp::Linear), (8, 0.0, Interp::Linear)];
+        t.get_mut(r).unwrap().volume_keys.keys = keys.map(|(s, v, interp)| Key { t: s * SEC, v, interp }).to_vec();
+        let was = t.get(r).unwrap().volume_keys.clone();
+        t.set_speed(r, -1.0, true, |_| len, |t| t);
+        let now = &t.get(r).unwrap().volume_keys;
+        for tenth in [15, 25, 35, 45, 60, 75] {
+            let at = tenth * SEC / 10;
+            let (a, b) = (was.value(at).unwrap(), now.value(len - at).unwrap());
+            assert!((a - b).abs() < 0.05, "{at}: {a} {b}");
+        }
+    }
+
+    /// Several clips get another speed at once: whatever lies between, over or after them stays in step and whole.
+    #[test]
+    fn speeds_of_several_clips() {
+        let long = |_: usize| 1000;
+        let at = |kind, track, start| ClipRef { kind, track, start };
+        let (v, a) = (Kind::Video, Kind::Audio);
+        let make = |clips: &[(Kind, usize, i64, i64, u64)]| {
+            let mut t = Timeline::default();
+            for &(k, i, from, to, link) in clips {
+                t.place(k, i, clip(0, from, 100, 100 + to - from, link));
+            }
+            t
+        };
+        let places = |t: &Timeline, k: Kind| t.tracks(k).iter().map(|t| t.clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let go = |t: &mut Timeline, refs: &[ClipRef], speed: f64, ripple: bool| t.retime_all(refs, ripple, |t, r, ripple| t.set_speed(r, speed, ripple, long, |t| t));
+        // One that isn't picked runs past the end of those that are, and its sound is on a track of its own.
+        let tl = make(&[(v, 0, 0, 10, 0), (v, 0, 10, 60, 5), (a, 0, 10, 60, 5), (v, 1, 5, 15, 0), (v, 1, 15, 20, 0)]);
+        let picked = [at(v, 0, 0), at(v, 1, 5)];
+        let mut t = tl.clone();
+        go(&mut t, &picked, 0.5, true);
+        assert_eq!((places(&t, v), places(&t, a)), (vec![vec![(0, 20), (20, 70)], vec![(5, 25), (25, 30)]], vec![vec![(20, 70)]]));
+        let mut t = tl.clone();
+        go(&mut t, &picked, 2.0, true);
+        assert_eq!((places(&t, v), places(&t, a)), (vec![vec![(0, 5), (5, 55)], vec![(5, 10), (10, 15)]], vec![vec![(5, 55)]]));
+        // Over two that follow each other, two with a gap between them stay where they lie.
+        for (speed, want) in [(0.5, [vec![(0, 200), (200, 300)], vec![(20, 24), (220, 230)]]), (2.0, [vec![(0, 50), (50, 75)], vec![(5, 6), (60, 63)]])] {
+            let mut t = make(&[(v, 0, 0, 100, 0), (v, 0, 100, 150, 0), (v, 1, 10, 12, 0), (v, 1, 110, 115, 0)]);
+            go(&mut t, &[at(v, 0, 0), at(v, 0, 100), at(v, 1, 10), at(v, 1, 110)], speed, true);
+            let p = places(&t, v);
+            assert_eq!(p[0], want[0], "{speed}");
+            assert!(p[1][1].0 >= p[0][1].0 && p[1][1].1 <= p[0][1].1, "{speed}: {p:?}");
+        }
+        // Sound that begins before its picture, after one that isn't picked: it's cut and the picture stays.
+        let mut t = make(&[(v, 0, 0, 10, 2), (a, 0, 0, 8, 2), (v, 0, 10, 20, 3), (v, 1, 12, 15, 0)]);
+        t.place(a, 0, clip(0, 8, 98, 110, 3));
+        go(&mut t, &[at(v, 0, 10), at(v, 1, 12)], 0.5, true);
+        assert_eq!((t.video[0].clips[1].start, t.audio[0].clips[1].start), (10, 8));
+        assert_eq!(t.audio[0].clips[1].src_in + 2, t.video[0].clips[1].src_in);
+        // Something else between two linked clips.
+        for (speed, want) in [(0.5, vec![(0, 20), (20, 30), (40, 60), (60, 65)]), (2.0, vec![(0, 5), (10, 20), (20, 25), (25, 30)])] {
+            let mut t = make(&[(v, 0, 0, 10, 3), (v, 0, 10, 20, 0), (v, 0, 20, 30, 3), (v, 0, 30, 35, 0)]);
+            go(&mut t, &[at(v, 0, 0)], speed, true);
+            assert_eq!(places(&t, v), [want], "{speed}");
+        }
+        // Sound that runs over the cut to the next clip, both picked.
+        for (speed, want) in [(2.0, [vec![(0, 5), (5, 10), (10, 15)], vec![(0, 6), (6, 10)]]), (0.5, [vec![(0, 20), (20, 40), (40, 45)], vec![(0, 24), (24, 40)]])] {
+            let mut t = make(&[(v, 0, 0, 10, 3), (a, 0, 0, 12, 3), (v, 0, 10, 20, 4), (a, 0, 12, 20, 4), (v, 0, 20, 25, 0)]);
+            go(&mut t, &[at(v, 0, 0), at(v, 0, 10)], speed, true);
+            assert_eq!([places(&t, v)[0].clone(), places(&t, a)[0].clone()], want, "{speed}");
+        }
+        // Sound that would have to begin before the clip in its way is cut, and still fits its picture.
+        let mut t = make(&[(a, 0, 0, 8, 0)]);
+        t.place(v, 0, clip(0, 10, 2, 12, 3));
+        t.place(a, 0, clip(0, 8, 0, 12, 3));
+        go(&mut t, &[at(v, 0, 10)], 0.5, true);
+        let (p, s) = (&t.video[0].clips[0], &t.audio[0].clips[1]);
+        assert_eq!((s.start, s.end()), (8, 30));
+        assert_eq!(s.src_in + p.start - s.start, p.src_in);
+        // Without moving the rest nothing lands on what's there.
+        let mut t = make(&[(v, 0, 0, 10, 3), (v, 0, 10, 20, 3), (v, 0, 20, 30, 0)]);
+        go(&mut t, &[at(v, 0, 0)], 0.5, false);
+        assert_eq!(places(&t, v), [[(0, 10), (10, 20), (20, 30)]]);
+        let mut t = make(&[(v, 0, 0, 10, 3), (v, 0, 10, 20, 3), (v, 0, 20, 30, 0)]);
+        go(&mut t, &[at(v, 0, 0)], 2.0, false);
+        assert_eq!(places(&t, v), [[(0, 5), (5, 10), (20, 30)]]);
+        // Anything goes, but clips never lie over each other, and locked tracks stay.
+        let mut seed = 7u64;
+        let mut rnd = |n: u64| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) % n };
+        for round in 0..3000 {
+            let mut t = Timeline::default();
+            for track in 0..3 {
+                for k in [v, a] {
+                    let mut from = 0;
+                    for _ in 0..rnd(6) {
+                        from += rnd(3) as i64 * 7;
+                        let len = 1 + rnd(40) as i64;
+                        t.place(k, track, clip(0, from, 200, 200 + len, rnd(6)));
+                        from += len;
+                    }
+                }
+            }
+            for k in [v, a] {
+                for i in t.tracks_mut(k) {
+                    (i.locked, i.no_auto) = (rnd(8) == 0, rnd(5) == 0);
+                }
+            }
+            let all: Vec<ClipRef> = [v, a].into_iter().flat_map(|k| t.tracks(k).iter().enumerate().flat_map(move |(i, t)| t.clips.iter().map(move |c| at(k, i, c.start))).collect::<Vec<_>>()).collect();
+            let picked: Vec<ClipRef> = all.iter().copied().filter(|_| rnd(3) == 0).collect();
+            let before = t.clone();
+            go(&mut t, &picked, [0.5, 2.0, -1.0, 0.3][rnd(4) as usize], rnd(4) > 0);
+            for k in [v, a] {
+                for (was, now) in before.tracks(k).iter().zip(t.tracks(k)) {
+                    assert!(now.clips.len() == was.clips.len() && (!was.locked || was == now), "round {round}");
+                    assert!(now.clips.iter().all(|c| c.start >= 0 && c.end() > c.start && c.src_in >= 0) && now.clips.windows(2).all(|w| w[0].end() <= w[1].start), "round {round}: {:?}", now.clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>());
+                }
+            }
+        }
     }
 }

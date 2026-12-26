@@ -985,7 +985,7 @@ fn a_transform_change_reaches_every_selected_clip() {
     r.step(vec![]);
     r.step(vec![]);
     let (steps, before) = (r.app.undo.len(), r.app.timeline.clone());
-    r.find("3 clips selected: changes go to all but shake and stabilization");
+    r.find("3 clips selected: changes go to all but shake, stabilization and the speed points' values");
     r.click_text("Flip horizontal");
     assert_eq!([0, 1, 2, 3].map(|i| xform(&r, i).flip_h), [true, true, true, false]);
     assert_eq!((xform(&r, 1).angle, xform(&r, 1).sizes, r.app.undo.len()), (20.0, Some([3.0, 2.0]), steps + 1), "only what changed, in one step");
@@ -2417,4 +2417,175 @@ fn durations_of_stacked_clips_leave_no_gap() {
     assert_eq!(row(&r, Kind::Video, 0), [(0, 0.0, 5.0), (1, 5.0, 10.0)]);
     assert_eq!(row(&r, Kind::Audio, 0), [(0, 0.0, 5.0), (1, 5.0, 10.0)]);
     assert_eq!(row(&r, Kind::Video, 1), [(3, 0.0, 5.0)]);
+}
+
+/// Pressing and letting go changes nothing, with snapping on and something close by to snap to.
+#[test]
+fn a_click_changes_nothing() {
+    let mut r = rig("click");
+    (r.app.pps, r.app.scroll, r.app.prefs.snapping) = (60.0, 0.0, true);
+    put(&mut r, 0, 1, (2, 6), 0, 0);
+    put(&mut r, 1, 7, (2, 5), 0, 0);
+    let r0 = vid(0, 1);
+    r.app.selection = vec![vid(0, 7)];
+    r.app.add_transition(&[Kind::Video]);
+    let audio = r.app.audio.clone();
+    r.app.timeline_mon.seek(&audio, SEC + SEC / 10); // 6 pixels past the first clip's start
+    r.app.selection.clear();
+    r.app.undo.clear();
+    r.step(vec![]);
+    let (tl, y) = (r.app.timeline.clone(), r.find("V1").y);
+    assert!(tl.video[0].clips[1].trans_in.is_some(), "{:?} {:?}", r.app.status, row(&r, Kind::Video, 0));
+    // The body, both edges, the top corners, and the transition's two ends.
+    for (s, dx, dy) in [(3.0, 0.0, 0.0), (1.0, 3.0, 5.0), (5.0, -3.0, 5.0), (1.0, 5.0, -14.0), (5.0, -5.0, -14.0), (7.0, 1.0, 12.0), (8.0, -2.0, 12.0)] {
+        let p = egui::pos2(x(s) + dx, y + dy);
+        r.drag(p, p);
+        assert!(r.app.timeline == tl && r.app.undo.is_empty(), "a click at {s} s, {dx} {dy}");
+    }
+    // Dragged a little it does snap to the playhead.
+    let p = egui::pos2(x(3.0), y);
+    r.drag(p, p + egui::vec2(4.0, 0.0));
+    assert_eq!(r.app.timeline.video[0].clips[0].start, r.app.fps().snap(SEC + SEC / 10));
+    r.app.undo();
+
+    // Ctrl+click takes both linked halves out again, on whichever it is.
+    for on in ["V1", "A1"] {
+        r.app.selection.clear();
+        let p = egui::pos2(x(3.0), y);
+        r.drag(p, p);
+        assert_eq!(r.app.selection.len(), 2);
+        let q = egui::pos2(x(3.0), r.find(on).y);
+        drag_held(&mut r, Modifiers::COMMAND, q, q);
+        assert!(r.app.selection.is_empty(), "{on}: {:?}", r.app.selection);
+        drag_held(&mut r, Modifiers::COMMAND, q, q);
+        assert!(r.app.selection.contains(&r0) && r.app.selection.len() == 2);
+    }
+}
+
+/// Clips over each other get another speed: what follows moves once, on every track.
+#[test]
+fn speeds_of_clips_over_each_other_move_the_rest_once() {
+    let mut r = rig("speeds");
+    r.app.prefs.ripple_speed = true;
+    r.app.timeline.video.push(Default::default());
+    r.app.timeline.video.push(Default::default());
+    for (track, at) in [(0, 0), (1, 0), (0, 4), (1, 4), (2, 4)] {
+        assert!(r.app.place_media(3, 0, 4 * SEC, at * SEC, false, Some(track), None));
+    }
+    let starts = |r: &Rig| (0..3).flat_map(|t| row(r, Kind::Video, t)).map(|c| (c.1, c.2)).collect::<Vec<_>>();
+    // Photos have no speed: these play like files.
+    r.app.media[3].info.still = false;
+    for (speed, want) in [(0.5, [(0.0, 8.0), (8.0, 12.0), (0.0, 8.0), (8.0, 12.0), (8.0, 12.0)]), (2.0, [(0.0, 2.0), (2.0, 6.0), (0.0, 2.0), (2.0, 6.0), (2.0, 6.0)])] {
+        r.app.change_speed(&[vid(0, 0), vid(1, 0)], speed);
+        assert_eq!(starts(&r), want, "{speed}");
+        r.app.undo();
+    }
+    // One after the other on a track under a long one: that decides, and the two still meet.
+    r.app.timeline.video[1].clips.clear();
+    assert!(r.app.place_media(3, 0, 8 * SEC, 0, false, Some(1), None) && r.app.place_media(3, 0, SEC, 8 * SEC, false, Some(0), None));
+    r.app.change_speed(&[vid(0, 0), vid(0, 4), vid(1, 0)], 0.5);
+    assert_eq!(starts(&r), [(0.0, 8.0), (8.0, 16.0), (16.0, 17.0), (0.0, 16.0), (8.0, 12.0)]);
+    r.app.undo();
+    // Linked neighbours on one track don't push each other twice.
+    r.app.selection = vec![vid(0, 0), vid(0, 4)];
+    r.app.link_selected(true);
+    r.app.change_speed(&[vid(0, 4)], 0.5);
+    assert_eq!(row(&r, Kind::Video, 0).iter().map(|c| (c.1, c.2)).collect::<Vec<_>>(), [(0.0, 8.0), (8.0, 16.0), (16.0, 17.0)]);
+}
+
+/// The playhead stops between frames while playing; edits go on frames, or right at the edge it's on.
+#[test]
+fn edits_at_the_playhead_are_on_frames() {
+    let mut r = rig("on-frames");
+    put(&mut r, 0, 0, (0, 10), 0, 0);
+    r.app.media[1].info.duration = 5 * SEC + 1234; // ends within a frame
+    r.app.source = Some(r.app.media[1].path.clone());
+    r.app.timeline_mon.playhead = 2 * SEC + SEC / 90;
+    r.app.set_mark(false);
+    assert_eq!(r.app.timeline.mark_in, Some(2 * SEC));
+    r.app.put_marks((None, None));
+    r.app.source_edit(super::SourceEdit::Overwrite);
+    let end = 7 * SEC + 1234;
+    assert_eq!(r.app.timeline.video[0].clips[1].start, 2 * SEC);
+    assert_eq!((r.app.timeline.video[0].clips[1].end(), r.app.timeline_mon.playhead), (end, end));
+    // The next one follows without cutting into it.
+    r.app.source_edit(super::SourceEdit::Overwrite);
+    assert_eq!((r.app.timeline.video[0].clips[1].end(), r.app.timeline.video[0].clips[2].start), (end, end));
+}
+
+/// A whole timeline isn't gone at one click, and captions on their way to it don't land on another.
+#[test]
+fn deleting_a_timeline_asks_first() {
+    let mut r = rig("delete-timeline");
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    r.app.duplicate_timeline(0);
+    r.app.ask_delete_timeline(1);
+    assert!(r.app.timelines.len() == 2 && matches!(r.app.dialog, Some(super::Dialog::DeleteTimeline(1))));
+    r.step(vec![]);
+    r.click_text("Delete");
+    r.step(vec![]);
+    assert!(r.app.timelines.len() == 1 && r.app.dialog.is_none());
+}
+
+/// Two cards' files of the same name don't end up as one.
+#[test]
+fn relinking_tells_files_of_the_same_name_apart() {
+    let dir = std::env::temp_dir().join("rustcut-test").join("cards");
+    let _ = std::fs::remove_dir_all(&dir);
+    for card in ["CardA", "CardB"] {
+        std::fs::create_dir_all(dir.join(card)).unwrap();
+        std::fs::write(dir.join(card).join("C0001.MP4"), card).unwrap();
+    }
+    let wanted: Vec<std::path::PathBuf> = ["X:/old/CardA/C0001.MP4", "X:/old/CardB/C0001.MP4"].map(Into::into).to_vec();
+    let mut found = super::media::find_files(&dir, &wanted, true);
+    found.sort();
+    assert_eq!(found, [(wanted[0].clone(), dir.join("CardA").join("C0001.MP4")), (wanted[1].clone(), dir.join("CardB").join("C0001.MP4"))]);
+    // Only one is there: it goes to the one it was, also when the other is then looked for alone.
+    assert_eq!(super::media::find_files(&dir.join("CardA"), &wanted, false), [(wanted[0].clone(), dir.join("CardA").join("C0001.MP4"))]);
+    let mut r = rig("cards");
+    (r.app.media[0].path, r.app.media[0].offline, r.app.media[1].path) = (dir.join("CardA").join("C0001.MP4"), false, wanted[1].clone());
+    r.app.apply_relink(super::media::find_files(&dir.join("CardA"), &wanted[1..], true));
+    assert_eq!(r.app.media[1].path, wanted[1]);
+}
+
+/// A file dropped on the timeline that's read while a clip is being dragged waits for the end of that.
+#[test]
+fn an_import_waits_for_a_drag() {
+    let mut r = rig("import-drag");
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    let info = r.app.media[0].info.clone();
+    r.app.probes.insert("late".into(), super::Probe::Ok { info, thumb: None, px: None });
+    r.app.imports.push_back(("late".into(), 0, super::Then::Append));
+    r.app.drag = Some(super::edit::Drag::Slip { r: vid(0, 0), grab: 0, slide: false, before: r.app.timeline.clone() });
+    r.app.drain_imports();
+    assert!(r.app.imports.len() == 1 && r.app.timeline.video[0].clips.len() == 1);
+    r.app.drag = None;
+    r.app.drain_imports();
+    assert!(r.app.imports.is_empty() && r.app.timeline.video[0].clips.len() == 2);
+}
+
+/// Colours and compositions of clips on a locked track stay as they are.
+#[test]
+fn locked_clips_keep_their_look() {
+    let mut r = rig("locked-look");
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    r.app.timeline.video[0].locked = true;
+    r.app.set_grade(vid(0, 0), crate::grade::Grade { saturation: 0.2, ..Default::default() });
+    r.app.set_comp(vid(0, 0), crate::comp::Comp::default());
+    let c = &r.app.timeline.video[0].clips[0];
+    assert!(c.grade.is_none() && c.comp.is_none() && r.app.look_before.is_none());
+}
+
+/// Dragging the speed of two clips, step by step: both keep up.
+#[test]
+fn a_speed_slider_reaches_every_clip_at_each_step() {
+    let mut r = rig("speed-steps");
+    r.app.prefs.ripple_speed = true;
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    put(&mut r, 0, 4, (4, 8), 0, 0);
+    let base = r.app.timeline.clone();
+    for (speed, end) in [(0.5, 16.0), (0.25, 32.0), (2.0, 4.0)] {
+        r.app.timeline = r.app.with_speed(base.clone(), &[vid(0, 0), vid(0, 4)], |_| speed);
+        assert_eq!(row(&r, Kind::Video, 0), [(0, 0.0, end / 2.0), (0, end / 2.0, end)]);
+    }
 }

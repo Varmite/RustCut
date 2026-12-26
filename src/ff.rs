@@ -174,7 +174,7 @@ fn ratio(s: Option<&str>) -> Option<(u32, u32)> {
 
 pub fn probe(path: &Path) -> io::Result<Probe> {
     let out = command("ffprobe")?
-        .args(["-v", "error", "-show_entries", "format=duration,format_name:stream=codec_type,codec_name,width,height,color_space,avg_frame_rate,r_frame_rate,nb_frames:stream_disposition=attached_pic", "-of", "json"])
+        .args(["-v", "error", "-show_entries", "format=duration,format_name:stream=codec_type,codec_name,width,height,sample_aspect_ratio,color_space,avg_frame_rate,r_frame_rate,nb_frames:stream_disposition=attached_pic:stream_tags=rotate:stream_side_data=rotation", "-of", "json"])
         .arg(path)
         .output()?;
     if !out.status.success() {
@@ -193,14 +193,27 @@ pub fn probe(path: &Path) -> io::Result<Probe> {
     let duration = j["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok()).map(|d| (d * SEC as f64) as i64);
     let frames = video.and_then(|v| v["nb_frames"].as_str()).and_then(|n| n.parse::<u64>().ok());
     let image_format = format.ends_with("_pipe") || format.contains("image2") || format == "gif" && frames == Some(1);
-    let still = video.is_some() && (image_format || duration.is_none_or(|d| d <= 0) || frames == Some(1) && !has_audio);
+    // Without a length it's a picture, unless it's named like a video (an unfinished recording, raw H.264): then that's 0.
+    let endless = duration.is_none_or(|d| d <= 0) && !crate::decode::is_video(path);
+    let still = video.is_some() && (image_format || endless || frames == Some(1) && !has_audio);
     let fps = video
         .and_then(|v| ratio(v["avg_frame_rate"].as_str()).or_else(|| ratio(v["r_frame_rate"].as_str())))
         .filter(|f| f.0 as f64 / f.1 as f64 <= 240.0)
         .unwrap_or((30, 1));
+    let side = |k: &str| video.and_then(|v| v[k].as_u64()).unwrap_or(0) as u32;
+    let stored = side("height");
+    // As it's meant to be seen: pixels needn't be square, and phones store a picture on its side.
+    let shape = video.and_then(|v| ratio(Some(&v["sample_aspect_ratio"].as_str()?.replace(':', "/")))).unwrap_or((1, 1));
+    let (width, height) = (crate::mf::widened(side("width"), shape), stored);
+    let turned = video.is_some_and(|v| {
+        let of = |t: &serde_json::Value| t.as_f64().or_else(|| t.as_str()?.parse().ok());
+        let data = v["side_data_list"].as_array().and_then(|l| l.iter().find_map(|d| of(&d["rotation"])));
+        data.or_else(|| of(&v["tags"]["rotate"])).is_some_and(|r| (r / 90.0).round() as i64 % 2 != 0)
+    });
+    let (width, height) = if turned { (height, width) } else { (width, height) };
     let info = Info {
-        width: video.and_then(|v| v["width"].as_u64()).unwrap_or(0) as u32,
-        height: video.and_then(|v| v["height"].as_u64()).unwrap_or(0) as u32,
+        width,
+        height,
         fps: if still { (30, 1) } else { fps },
         duration: if still { STILL_LEN } else { duration.unwrap_or(0) },
         has_audio,
@@ -214,7 +227,7 @@ pub fn probe(path: &Path) -> io::Result<Probe> {
         "smpte170m" | "bt470bg" => "bt601",
         "smpte240m" => "smpte240m",
         "fcc" => "fcc",
-        _ if info.height >= 720 => "bt709",
+        _ if stored >= 720 => "bt709",
         _ => "bt601",
     };
     Ok(Probe { info, still, codec, matrix })
@@ -354,7 +367,7 @@ impl Reader {
                 "rawvideo",
                 "-",
             ]),
-            Kind::Audio => c.args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "2", "-ar", &RATE.to_string(), "-f", "s16le", "-"]),
+            Kind::Audio => c.args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-af", "aresample=async=1:first_pts=0", "-ac", "2", "-ar", &RATE.to_string(), "-f", "s16le", "-"]),
         };
         let mut child = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let out = child.stdout.take().unwrap();

@@ -191,6 +191,10 @@ fn call(send: &dyn Fn(Call), stop: &AtomicBool, tool: &str, args: &Value) -> Ans
             }
         };
         match got {
+            // This one only waits for the waveforms: nothing happens unless it's asked again.
+            Answer::Later(t, _) if t == "auto_edit" && start.elapsed() > Duration::from_secs(45) => {
+                return Answer::Wrong("RustCut is still reading the sound of these clips. Nothing was changed yet; call this again in a minute.".into());
+            }
             Answer::Later(..) if start.elapsed() > Duration::from_secs(45) => return Answer::Done("Still working on it. Look at get_project in a while to see how it went.".into()),
             Answer::Later(t, a) => {
                 (tool, args) = (t, a);

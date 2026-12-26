@@ -1237,7 +1237,7 @@ impl App {
                     if section_head(ui, "Composite", "Normal mode and fully opaque, keyframes too") {
                         reset = Some(FxPart::Opacity);
                     }
-                    self.blend_ui(ui, r, reset.is_some());
+                    self.blend_ui(ui, r, reset == Some(FxPart::Opacity));
                 }
                 _ => {}
             }
@@ -1476,8 +1476,10 @@ impl App {
             *(if i == 0 { &mut z.from } else { &mut z.to }) = kept;
             if z != zoom {
                 self.look_before.get_or_insert_with(|| self.timeline.clone());
-                if let Some(c) = self.timeline.get_mut(r) {
-                    c.zoom = Some(z);
+                for r in self.selected_with(r).into_iter().chain([r]) {
+                    if let Some(c) = self.timeline.get_mut(r) {
+                        c.zoom = Some(z);
+                    }
                 }
             }
         }
@@ -1844,15 +1846,15 @@ impl App {
             self.commit(before); // adding the node is its own undo step, before the track's
         }
         // Track the whole clip from its first frame.
-        let start = self.timeline.get(r).map_or(0, |c| c.start);
+        let (start, from) = self.timeline.get(r).map_or((0, 0), |c| (c.start, c.file_range().0)); // backwards, the file's first is the clip's last
         self.timeline_mon.seek(&self.audio.clone(), start);
-        self.start_track(r, Target::Node(id), vec![(self.clip_time(r), true, true)], ui.ctx());
+        self.start_track(r, Target::Node(id), vec![(from, true, true)], ui.ctx());
     }
 
     /// Track in one or more passes: (from, forward, the whole way or one frame).
     pub(super) fn start_track(&mut self, r: ClipRef, target: Target, passes: Vec<(i64, bool, bool)>, ctx: &egui::Context) {
         let Some(c) = self.timeline.get(r).cloned() else { return };
-        if self.track_job.is_some() {
+        if self.track_job.is_some() || self.is_locked(r) {
             return;
         }
         let path = self.media[c.media].path.clone();
@@ -2072,7 +2074,7 @@ fn run_track(path: &Path, comp: &Comp, target: Target, op: &Op, tracker: &mut sm
                 eyes.see(picture)
             };
             let (send, when) = (&send, &when);
-            count = std::thread::scope(|s| {
+            let ran = std::thread::scope(|s| {
                 let looking = s.spawn(move || {
                     let ready = mf::init_thread();
                     for (shot, picture) in frames {
@@ -2162,7 +2164,12 @@ fn run_track(path: &Path, comp: &Comp, target: Target, op: &Op, tracker: &mut sm
                 edges.join().map_err(|_| "Smart Mask stopped unexpectedly")??;
                 let count = count?;
                 prepared.map(|_| count)
-            })?;
+            });
+            // A graphics card that was reset can't go on with what it had loaded: the next run starts afresh.
+            if ran.is_err() {
+                *held = None;
+            }
+            count = ran?;
             if !all {
                 return Ok("Selected. Track to follow it through the clip".into());
             }

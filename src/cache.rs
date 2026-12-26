@@ -381,16 +381,16 @@ fn run(shared: &(Mutex<Work>, Condvar), active: &AtomicBool, generation: &Atomic
             let frame = SEC * dec.info.fps.1 as i64 / dec.info.fps.0.max(1) as i64;
             let mut n = 0;
             while let Ok(Some(s)) = dec.read(VIDEO) {
+                if stop() {
+                    finished = false;
+                    break 'segs;
+                }
                 if s.time >= seg.src_out {
                     break;
                 }
                 let end = s.time + if s.duration > 0 { s.duration } else { frame };
                 if end <= seg.src_in || CACHE.end(k, s.time).is_some() {
                     continue;
-                }
-                if stop() {
-                    finished = false;
-                    break 'segs;
                 }
                 let Ok(rgba) = dec.to_rgba(&s) else { continue };
                 let (w, h) = (dec.width as usize, dec.height as usize);

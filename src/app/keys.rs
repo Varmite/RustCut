@@ -549,7 +549,9 @@ impl App {
         p.rect_filled(full, 0.0, super::widgets::PANEL);
         let Some(axis) = self.axis(r, full.shrink2(vec2(46.0, 10.0))) else { return };
         self.key_zoom(ui, r, &bg, &axis);
-        let visible: Vec<String> = all.iter().filter(|k| !self.spline_hidden.contains(*k)).cloned().collect();
+        // The button above may have deleted a curve's last key.
+        let there = |k: &str| comp.node(id).is_some_and(|n| n.anim.contains_key(k));
+        let visible: Vec<String> = all.iter().filter(|k| !self.spline_hidden.contains(*k) && there(k)).cloned().collect();
         if visible.is_empty() {
             let msg = if all.is_empty() { "This node has no animated values" } else { "Every curve is hidden" };
             p.text(full.center(), Align2::CENTER_CENTER, msg, FontId::proportional(12.0), Color32::from_gray(110));

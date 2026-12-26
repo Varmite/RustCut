@@ -775,8 +775,8 @@ impl App {
             return false;
         }
         let o = &self.prefs.render;
-        // An untouched size and rate keep the timeline's format, which may follow the first clip: not that of a part of it.
-        let format = if o.short.is_none() && o.size.is_none() && o.fps.is_none() && (self.timeline.format.is_some() || self.canvas().is_none() || (a, b) == (0, self.timeline.duration())) {
+        // What the page shows, not what the program's own first clip has: that may be another one than the timeline's.
+        let format = if o.short.is_none() && o.size.is_none() && o.fps.is_none() && (self.timeline.format.is_some() || self.canvas().is_none()) {
             self.timeline.format
         } else {
             let [w, h] = self.canvas().unwrap_or([1920, 1080]);
@@ -852,8 +852,9 @@ mod tests {
             assert!(r.app.place_media(i, 0, 5 * SEC, i as i64 * 5 * SEC, false, Some(0), None));
         }
         assert!(r.app.add_job(dir.join("part.mp4"), (5 * SEC, 10 * SEC)) && r.app.add_job(dir.join("all.mp4"), (0, 10 * SEC)));
-        assert_eq!(r.app.jobs[0].settings.format, Some(Format { width: 1920, height: 1080, fps: (30, 1) }));
-        assert_eq!(r.app.jobs[1].settings.format, None);
+        // Another clip over the first one from the start: still the timeline's.
+        assert!(r.app.place_media(1, 0, 5 * SEC, 0, false, Some(1), None) && r.app.add_job(dir.join("over.mp4"), (0, 10 * SEC)));
+        assert!(r.app.jobs.iter().all(|j| j.settings.format == Some(Format { width: 1920, height: 1080, fps: (30, 1) })));
     }
 
     /// The queue is there again at the next start, compound clips included.

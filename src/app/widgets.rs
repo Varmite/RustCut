@@ -1278,7 +1278,7 @@ impl App {
                 TlAct::Rename => self.ask_timeline(i, false),
                 TlAct::Settings => self.ask_timeline(i, true),
                 TlAct::Move(b) => self.timelines[i].bin = b,
-                TlAct::Delete => self.delete_timeline(i),
+                TlAct::Delete => self.ask_delete_timeline(i),
             }
         }
         let Some((i, what)) = action else { return };

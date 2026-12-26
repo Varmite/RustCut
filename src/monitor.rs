@@ -351,6 +351,11 @@ impl Monitor {
     }
 
     /// Start on the picture of an edit made since `tick`, rather than a frame later.
+    /// A file that was missing can be read now.
+    pub fn again(&self) {
+        self.player.again();
+    }
+
     pub fn refresh(&self, p: Program) {
         self.player.request(p.video, self.playhead, Way { quick: self.quick, playing: self.playing.is_some() && self.rate == 1, small: self.small });
     }

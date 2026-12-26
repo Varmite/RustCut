@@ -115,6 +115,15 @@ impl App {
         self.switch_timeline(self.timelines.len() - 1);
     }
 
+    /// Delete timeline `i`, after asking if there's something on it.
+    pub(super) fn ask_delete_timeline(&mut self, i: usize) {
+        if self.timelines.len() > 1 && self.content(i).duration() > 0 {
+            self.dialog = Some(super::Dialog::DeleteTimeline(i));
+        } else {
+            self.delete_timeline(i);
+        }
+    }
+
     /// Delete timeline `i`; the last one stays. Deleting the open one opens its neighbour.
     pub(super) fn delete_timeline(&mut self, i: usize) {
         if self.timelines.len() < 2 || i >= self.timelines.len() {
@@ -125,6 +134,7 @@ impl App {
         if let Some(n) = item.map(|m| self.uses(m)).filter(|n| *n > 0) {
             return self.status = format!("{} is shown by {n} compound clip(s): delete or decompose those first", self.timelines[i].name);
         }
+        self.stop_listening(); // it goes by the timeline's number
         if i == self.current_tl {
             self.switch_timeline(if i == 0 { 1 } else { i - 1 });
         }
@@ -423,7 +433,7 @@ impl App {
             ui.close();
         }
         if ui.add_enabled(self.timelines.len() > 1, egui::Button::new("Delete Timeline")).clicked() {
-            self.delete_timeline(cur);
+            self.ask_delete_timeline(cur);
             ui.close();
         }
     }

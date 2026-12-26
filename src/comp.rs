@@ -1975,6 +1975,10 @@ impl Comp {
         if self.node(b).and_then(|n| n.inputs.first().copied().flatten()) != Some(a) {
             return;
         }
+        // `b`'s mask comes from `a` too: `a` can't come after it.
+        if self.node(b).is_some_and(|n| n.inputs.iter().skip(1).flatten().any(|&i| self.depends(i, a))) {
+            return;
+        }
         let before = self.node(a).and_then(|n| n.inputs.first().copied().flatten());
         for n in self.nodes.iter_mut().filter(|n| n.id != a) {
             n.inputs.iter_mut().filter(|i| **i == Some(b)).for_each(|i| *i = Some(a));
@@ -2559,7 +2563,7 @@ impl Comp {
                 out
             }),
             Op::Grain { amount, size } => filtered(take(), input(1), |mut out| {
-                let (cell, seed) = (size.max(1.0), (t / 100_000) as u32); // a new pattern every 10 ms of source time
+                let (cell, seed) = ((size * h as f32 / 1080.0).max(1.0), (t / 100_000) as u32); // a new pattern every 10 ms of source time
                 par_rows(&mut out.px, w, |y, row| {
                     for (x, p) in row.iter_mut().enumerate() {
                         let n = amount * noise((x as f32 / cell) as u32, (y as f32 / cell) as u32, seed) * p[3];
@@ -3473,5 +3477,26 @@ mod tests {
             assert!(slowed.px.iter().zip(&new.px).all(|(a, b)| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3)), "{size}");
             same(&new.graded(&window, spot, t), &old.graded(&window, Spot::all(w, h), t).fit(out.0, out.1), "window");
         }
+    }
+
+    /// A step whose mask is made from the step before it can't go in front of that one.
+    #[test]
+    fn swapped_steps_never_form_a_loop() {
+        let mut c = Comp::default();
+        let (input, out) = (c.nodes[0].id, c.output().unwrap());
+        let [a, b, key] = ["Blur", "Glow", "Luma Key"].map(|n| {
+            let op = Op::catalog().into_iter().map(|g| g.1).find(|o| o.label() == n).unwrap();
+            c.add(op, [0.0; 2])
+        });
+        let mut wire = |to: u32, slot: usize, from: u32| c.node_mut(to).unwrap().inputs[slot] = Some(from);
+        (wire(a, 0, input), wire(b, 0, a), wire(key, 0, a), wire(out, 0, b));
+        let mut free = c.clone();
+        free.swap_steps(a, b);
+        assert_eq!(free.chain()[1..3], [b, a]);
+        c.node_mut(b).unwrap().inputs.resize(2, None);
+        c.node_mut(b).unwrap().inputs[1] = Some(key);
+        let was = c.clone();
+        c.swap_steps(a, b);
+        assert!(c == was);
     }
 }

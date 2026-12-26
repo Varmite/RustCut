@@ -266,6 +266,47 @@ struct Raw {
     full: bool,
     /// Picture size inside the decoded (possibly padded) frame.
     src: (usize, usize),
+    /// It comes upside down.
+    over: bool,
+}
+
+impl Raw {
+    fn rgba(&self, data: &[u8], pitch: usize, plane_h: usize, out: (usize, usize)) -> Vec<u8> {
+        let from = (out.0.min(self.src.0), out.1.min(self.src.1));
+        let mut px = yuv_to_rgba(data, pitch, plane_h, self.src, self.ten, self.k, self.full, from);
+        if self.over {
+            px.as_chunks_mut::<4>().0.reverse();
+        }
+        if from == out { px } else { stretch(&px, from, out) }
+    }
+}
+
+/// A picture's width once its pixels (`shape`: how wide one is to its height) are square. A hair off is meant as square.
+pub fn widened(w: u32, shape: (u32, u32)) -> u32 {
+    let k = shape.0 as f64 / shape.1.max(1) as f64;
+    if k <= 0.0 || (k - 1.0).abs() < 0.01 { w } else { (w as f64 * k / 2.0).round() as u32 * 2 }
+}
+
+/// A picture of `from` pixels made larger, to `to`.
+fn stretch(px: &[u8], from: (usize, usize), to: (usize, usize)) -> Vec<u8> {
+    let mut out = vec![0; to.0 * to.1 * 4];
+    // Where a pixel of `to` lies in `from`: between which two, and how far.
+    let at = |i: usize, from: usize, to: usize| {
+        let at = ((i as f32 + 0.5) * from as f32 / to as f32 - 0.5).clamp(0.0, (from - 1) as f32);
+        (at as usize, (at as usize + 1).min(from - 1), at.fract())
+    };
+    crate::comp::par_chunks(&mut out, to.0 * 4, |y, row| {
+        let (a, b, ky) = at(y, from.1, to.1);
+        for (x, p) in row.chunks_exact_mut(4).enumerate() {
+            let (l, r, kx) = at(x, from.0, to.0);
+            for c in 0..4 {
+                let v = |x: usize, y: usize| px[(y * from.0 + x) * 4 + c] as f32;
+                let mix = |y: usize| v(l, y) * (1.0 - kx) + v(r, y) * kx;
+                p[c] = (if ky == 0.0 { mix(a) } else { mix(a) * (1.0 - ky) + mix(b) * ky } + 0.5) as u8;
+            }
+        }
+    });
+    out
 }
 
 pub struct Decoder {
@@ -279,6 +320,8 @@ pub struct Decoder {
     pub height: u32,
     /// True when audio is selected and converted to the project PCM format.
     pub audio: bool,
+    /// What to add to the times of pictures and of sound (`mp4::shifts`).
+    shift: [i64; 2],
 }
 
 impl Decoder {
@@ -313,7 +356,11 @@ impl Decoder {
                 .and_then(|v: PROPVARIANT| u64::try_from(&v).ok())
                 .unwrap_or(0) as i64;
             let has_audio = reader.GetNativeMediaType(AUDIO, 0).is_ok();
-            let info = Info { width: sw, height: sh, fps: fps.unwrap_or((30, 1)), duration, has_audio, still: false };
+            // Phones store a picture on its side and say how it was held; older cameras have pixels that aren't square.
+            let shape = native.as_ref().and_then(|n| n.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).ok()).map(unpack).filter(|s| s.0 > 0 && s.1 > 0).unwrap_or((1, 1));
+            let turn = native.as_ref().and_then(|n| n.GetUINT32(&MF_MT_VIDEO_ROTATION).ok()).filter(|t| [90, 180, 270].contains(t)).unwrap_or(0);
+            let upright = if turn % 180 == 90 { (sh, widened(sw, shape)) } else { (widened(sw, shape), sh) };
+            let info = Info { width: upright.0, height: upright.1, fps: fps.unwrap_or((30, 1)), duration, has_audio, still: false };
 
             let video = match out {
                 _ if sw == 0 => None,
@@ -332,7 +379,8 @@ impl Decoder {
             });
             let bt2020 = matches!(matrix, Some(m) if m == MFVideoTransferMatrix_BT2020_10.0 as u32 || m == MFVideoTransferMatrix_BT2020_12.0 as u32);
             // Without a matrix it goes by the size alone and shifts colours, so only plain BT.709 HD is left to it.
-            let own = video.is_some() && (sh < 720 || matrix.is_some_and(|m| m != MFVideoTransferMatrix_BT709.0 as u32));
+            // Nor is turning and stretching left to it.
+            let own = video.is_some() && (sh < 720 || turn != 0 || widened(sw, shape) != sw || matrix.is_some_and(|m| m != MFVideoTransferMatrix_BT709.0 as u32));
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             let (mut width, mut height) = (0, 0);
             let mut raw = None;
@@ -344,14 +392,18 @@ impl Decoder {
                 // processor re-encodes the YUV into BT.709 on the way. Software decoders must not be told:
                 // naming it there makes their converter leave the colour plane empty. (Windows reports neither;
                 // `decode::decoded_colours_are_accurate` checks all four cases.)
-                let want = if bt2020 { MFVideoTransferMatrix_BT2020_10.0 as u32 } else { matrix.unwrap_or(MFVideoTransferMatrix_BT601.0 as u32) };
+                let want = if bt2020 { MFVideoTransferMatrix_BT2020_10.0 as u32 } else { matrix.unwrap_or(if sh >= 720 { MFVideoTransferMatrix_BT709 } else { MFVideoTransferMatrix_BT601 }.0 as u32) };
                 let range = native.as_ref().and_then(|n| n.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok()).unwrap_or(MFNominalRange_16_235.0 as u32);
                 let named = gpu.is_some();
                 let request = |sub: &GUID| -> Result<IMFMediaType> {
                     // The graphics card stretches the picture (and shifts its contrast) to a padded size; software
                     // decoders hand over the padding and all.
-                    let size = if named { (sw, sh) } else { coded };
-                    let t = video_type(*sub, size.0, size.1, None)?;
+                    let size = if named || turn != 0 { (sw, sh) } else { coded };
+                    // Windows turns a sideways picture upright on the way: its size has to be asked for that way too.
+                    // The pixels keep their shape, or it would stretch them.
+                    let ((w, h), par) = if turn % 180 == 90 { ((size.1, size.0), (shape.1, shape.0)) } else { (size, shape) };
+                    let t = video_type(*sub, w, h, None)?;
+                    t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(par.0, par.1))?;
                     if named {
                         t.SetUINT32(&MF_MT_YUV_MATRIX, want)?;
                         t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, range)?;
@@ -371,14 +423,17 @@ impl Decoder {
                     m if m == MFVideoTransferMatrix_BT601.0 as u32 => [0.299, 0.114],
                     _ => [0.2627, 0.0593],
                 };
-                raw = Some(Raw { ten, k, full, src: (sw.min(cw) as usize, sh.min(ch) as usize) });
+                // Upside down at the same size, it may be left for us to turn: then it still says so.
+                let over = turn == 180 && cur.GetUINT32(&MF_MT_VIDEO_ROTATION).is_ok_and(|t| t == 180);
+                let (w, h) = if turn % 180 == 90 { (sh, sw) } else { (sw, sh) };
+                raw = Some(Raw { ten, k, full, src: (w.min(cw) as usize, h.min(ch) as usize), over });
                 // Same output size the Windows converter would have made (export asks for its width).
                 let out = match out {
                     VideoOut::Nv12 { width, .. } => VideoOut::Rgb { max_width: width },
-                    VideoOut::Off => VideoOut::Rgb { max_width: sw },
+                    VideoOut::Off => VideoOut::Rgb { max_width: info.width },
                     out => out,
                 };
-                (width, height) = out.size(sw, sh).unwrap_or_default();
+                (width, height) = out.size(info.width, info.height).unwrap_or_default();
             } else if let Some((w, h, subtype)) = video {
                 reader.SetStreamSelection(VIDEO, true)?;
                 reader.SetCurrentMediaType(VIDEO, None, &video_type(subtype, w, h, None)?)?;
@@ -393,7 +448,7 @@ impl Decoder {
                     reader.SetStreamSelection(AUDIO, false)?;
                 }
             }
-            Ok(Self { reader, raw, staging: Default::default(), info, width, height, audio: audio_on })
+            Ok(Self { reader, raw, staging: Default::default(), info, width, height, audio: audio_on, shift: crate::mp4::shifts(path) })
         }
     }
 
@@ -402,7 +457,11 @@ impl Decoder {
         if self.width == 0 && !self.audio {
             return Ok(());
         }
-        unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(t)) }
+        // One position for both: the earlier one, readers skip what's before `t`.
+        let at = [(self.width > 0, self.shift[0]), (self.audio, self.shift[1])].iter().filter(|s| s.0).map(|s| t - s.1).min().unwrap_or(t);
+        // A sound decoder's first packet after a jump comes out softened: begin two earlier.
+        let at = if self.width == 0 { at - SEC / 20 } else { at }.max(0);
+        unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(at)) }
     }
 
     /// Next sample of `stream` (VIDEO or AUDIO), None at end of stream.
@@ -418,7 +477,7 @@ impl Decoder {
             }
             if let Some(sample) = sample {
                 let duration = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
-                return Ok(Some(Sample { sample, time, duration }));
+                return Ok(Some(Sample { sample, time: time + self.shift[(stream == AUDIO) as usize], duration }));
             }
         }
     }
@@ -484,7 +543,7 @@ impl Decoder {
 
     pub fn to_rgba(&self, s: &IMFSample) -> Result<Vec<u8>> {
         if let Some(r) = &self.raw {
-            if let Some(rgba) = self.read_gpu(s, |data, pitch, tex_h| yuv_to_rgba(data, pitch, tex_h, r.src, r.ten, r.k, r.full, (self.width as usize, self.height as usize)))? {
+            if let Some(rgba) = self.read_gpu(s, |data, pitch, tex_h| r.rgba(data, pitch, tex_h, (self.width as usize, self.height as usize)))? {
                 return Ok(rgba);
             }
             return unsafe {
@@ -495,7 +554,7 @@ impl Decoder {
                 // The frame may be padded below the picture: the chroma plane starts after all of its rows.
                 let data = std::slice::from_raw_parts(scan as *const u8, len as usize - (scan as usize - start as usize));
                 let plane_h = data.len() * 2 / 3 / pitch as usize;
-                let rgba = yuv_to_rgba(data, pitch as usize, plane_h, r.src, r.ten, r.k, r.full, (self.width as usize, self.height as usize));
+                let rgba = r.rgba(data, pitch as usize, plane_h, (self.width as usize, self.height as usize));
                 b2.Unlock2D()?;
                 Ok(rgba)
             };

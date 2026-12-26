@@ -617,6 +617,12 @@ fn keys_are_moved_together() {
     let now = keys(&r);
     assert!(now[0].0 == was[0].0 + 3 && now[1] == was[1] && now[2].0 == 53, "{was:?} {now:?}");
     assert!((now[2].1 - 26.0).abs() < 0.3 && (now[0].1 - 16.0).abs() < 0.3, "{now:?}");
+    // The curve goes with its last key.
+    r.app.key_sel = now.iter().map(|k| (blur, vec!["Size".into()], fps.time_of(k.0))).collect();
+    r.app.key_focus = true;
+    r.app.delete_selected_keys();
+    (0..2).for_each(|_| r.step(vec![]));
+    assert!(comp(&r).node(blur).unwrap().anim.is_empty());
 }
 
 /// A polygon closed in the viewer has a key there; moving a point on another frame adds one, and the panels know them.

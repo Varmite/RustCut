@@ -347,6 +347,17 @@ impl Library {
         Ok(id)
     }
 
+    /// Keep a project to this window for as long as the file returned lives; None where that can't be told.
+    /// An error: another window has it.
+    pub fn lock(&self, id: &str) -> io::Result<Option<fs::File>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        match fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(self.dir(id).join("open.lock")) {
+            Ok(f) => Ok(Some(f)),
+            Err(e) if e.raw_os_error() == Some(32) => Err(io::Error::other("it's open in another RustCut window")),
+            Err(_) => Ok(None), // a folder that can't be written says so when it's saved
+        }
+    }
+
     pub fn load(&self, id: &str) -> io::Result<Project> {
         read_project(&self.dir(id).join("project.json"))
     }
@@ -426,16 +437,18 @@ impl Library {
     }
 
     pub fn rename(&self, id: &str, name: &str) -> io::Result<String> {
-        let mut p = self.load(id)?;
-        if p.name.eq_ignore_ascii_case(name.trim()) {
+        let _lock = self.lock(id)?;
+        let (mut p, new) = (self.load(id)?, name.trim());
+        if p.name == new {
             return Ok(p.name);
         }
-        p.name = self.unique_name(name);
+        p.name = if p.name.to_lowercase() == new.to_lowercase() { new.to_owned() } else { self.unique_name(name) };
         self.save(id, &mut p, None)?;
         Ok(p.name)
     }
 
     pub fn delete(&self, id: &str) -> io::Result<()> {
+        self.lock(id)?;
         fs::remove_dir_all(self.dir(id))
     }
 
@@ -676,6 +689,12 @@ mod tests {
         assert_eq!(listed.len(), 2);
         assert_eq!(listed.iter().find(|e| e.id == id).unwrap().thumb.as_ref().unwrap().rgba, thumb.rgba);
 
+        assert_eq!(lib.rename(&id, "été").unwrap(), "été");
+        assert_eq!(lib.rename(&id, "Été").unwrap(), "Été", "only its capitals");
+        // One window at a time.
+        let open = lib.lock(&id).unwrap();
+        assert!(open.is_some() && lib.lock(&id).is_err() && lib.rename(&id, "Holiday").is_err() && lib.delete(&id).is_err());
+        drop(open);
         assert_eq!(lib.rename(&id, "Holiday").unwrap(), "Holiday");
         let file = root.join("x.rcproj");
         lib.export(&id, &file).unwrap();

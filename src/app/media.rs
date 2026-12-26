@@ -47,7 +47,8 @@ fn name_of(p: &Path) -> String {
 }
 
 /// Files in `dir` (and with `deep` in every folder inside it) named like the `wanted` ones: pairs of wanted and
-/// found. Of several with the same name, the one whose folders are named most like the old ones'.
+/// found. Of several with the same name, the one whose folders are named most like the old ones'. No file is found for
+/// two of them: cameras give every card a C0001.
 /// shortcut: stops after 200 000 files; raise it if someone's archive is bigger.
 pub fn find_files(dir: &Path, wanted: &[PathBuf], deep: bool) -> Vec<(PathBuf, PathBuf)> {
     let alike = |a: &Path, b: &Path| a.components().rev().zip(b.components().rev()).take_while(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str())).count();
@@ -76,7 +77,9 @@ pub fn find_files(dir: &Path, wanted: &[PathBuf], deep: bool) -> Vec<(PathBuf, P
             }
         }
     }
-    best.into_iter().map(|(w, (_, p))| (w.clone(), p)).collect()
+    let all: Vec<(&PathBuf, usize, PathBuf)> = best.into_iter().map(|(w, (k, p))| (w, k, p)).collect();
+    let only = |(w, k, p): &&(&PathBuf, usize, PathBuf)| p.to_str().is_some() && !all.iter().any(|(w2, k2, p2)| p2 == p && w2 != w && k2 >= k);
+    all.iter().filter(only).map(|(w, _, p)| ((*w).clone(), p.clone())).collect()
 }
 
 impl App {
@@ -98,8 +101,12 @@ impl App {
         }
     }
 
-    pub(super) fn apply_relink(&mut self, found: Vec<(PathBuf, PathBuf)>) {
-        self.status = if found.is_empty() { "No matching files found".into() } else { format!("Relinked {} file(s)", found.len()) };
+    pub(super) fn apply_relink(&mut self, mut found: Vec<(PathBuf, PathBuf)>) {
+        // Another card's file of the same name, which its own clip has already.
+        let all = found.len();
+        found.retain(|(old, new)| !self.media.iter().any(|m| !m.offline && m.path == *new && m.path != *old));
+        let taken = all - found.len();
+        self.status = if taken > 0 { format!("Relinked {} file(s); {taken} more are other clips' files already: use Replace File for those", found.len()) } else if found.is_empty() { "No matching files found".into() } else { format!("Relinked {} file(s)", found.len()) };
         for (old, new) in found {
             for i in (0..self.media.len()).filter(|&i| self.media[i].path == old).collect::<Vec<_>>() {
                 self.set_file(i, new.clone());
@@ -109,6 +116,9 @@ impl App {
 
     /// Use another file for a pool item, whatever it's called.
     pub(super) fn replace_file(&mut self, i: usize, new: PathBuf) {
+        if new.to_str().is_none() {
+            return self.status = format!("Can't use {}: rename it first, its name has a character that isn't valid", new.display());
+        }
         let m = &mut self.media[i];
         if m.name.eq_ignore_ascii_case(&name_of(&m.path)) {
             m.name = name_of(&new);

@@ -32,7 +32,7 @@ mod timelines;
 mod widgets;
 mod window;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -95,7 +95,10 @@ enum Msg {
     Track(Arc<AtomicBool>, compose::TrackMsg),
     Wave(PathBuf, Vec<u8>),
     /// Files found for clips whose own are gone: old and new path.
-    Relinked(Vec<(PathBuf, PathBuf)>),
+    /// What was found, and how many weren't.
+    Relinked(Vec<(PathBuf, PathBuf)>, usize),
+    /// These of the missing files are there.
+    Back(HashSet<(PathBuf, u64, Option<std::time::SystemTime>)>),
     /// How loud clips of timeline `tl` are.
     Loudness { tl: usize, found: Vec<(ClipRef, Clip, crate::loud::Loud)>, how: sound::Normalize },
     /// A frame of the pool clip under the pointer.
@@ -275,6 +278,7 @@ pub enum Dialog {
     NewProject(String),
     RenameProject { id: String, name: String },
     DeleteProject { id: String, name: String },
+    DeleteTimeline(usize),
     RenameBin { index: usize, name: String },
     /// A smart bin's name and rules. None: a new one.
     SmartBin { index: Option<usize>, bin: project::SmartBin },
@@ -352,6 +356,15 @@ pub struct App {
     leave: bool,
     /// A live save being written, and what `saved` is once it's done.
     saving: Option<std::thread::JoinHandle<std::io::Result<Project>>>,
+    /// Keeps other windows out of the open project.
+    lock: Option<std::fs::File>,
+    /// Missing files are looked for again now and then: when last, and which were there (each is read again once).
+    looked: Option<std::time::Instant>,
+    back: HashSet<(PathBuf, u64, Option<std::time::SystemTime>)>,
+    /// FFmpeg is being installed.
+    ffmpeg_coming: bool,
+    /// The pointer has left the spot where it went down on the timeline.
+    drag_moved: bool,
 
     bins: Vec<String>,
     bin_parent: Vec<usize>,
@@ -681,6 +694,11 @@ impl App {
             created: 0,
             saved: None,
             saving: None,
+            lock: None,
+            looked: None,
+            back: HashSet::new(),
+            ffmpeg_coming: false,
+            drag_moved: false,
             bins: vec!["Master".into()],
             bin_parent: vec![0],
             smart_bins: Vec::new(),
@@ -1067,13 +1085,20 @@ impl App {
     }
 
     pub fn open_project(&mut self, id: &str, ctx: &egui::Context) {
-        let p = match self.library.load(id) {
+        let again = self.open.as_deref() == Some(id);
+        if again && !self.save_project() {
+            return;
+        }
+        // Two windows would save over each other.
+        let lock = if again { Ok(None) } else { self.library.lock(id) };
+        let (p, lock) = match lock.and_then(|l| Ok((self.library.load(id)?, l))) {
             Ok(p) => p,
             Err(e) => return self.status = format!("Couldn't open the project: {e}"),
         };
         if !self.close_project(ctx) {
             return;
         }
+        self.lock = if again { self.library.lock(id).unwrap_or(None) } else { lock };
         self.bins = p.bins.clone();
         self.bin_parent = p.bin_parent.clone();
         self.smart_bins = p.smart_bins.clone();
@@ -1113,6 +1138,7 @@ impl App {
         self.restore_view();
         for path in self.media.iter().map(|m| m.path.clone()).filter(|p| !is_made(p)).collect::<Vec<_>>() {
             self.probes.remove(&path); // refresh thumbnails from disk
+            self.waves.remove(&path);
             self.request_probe(&path);
         }
         self.project_name = p.name.clone();
@@ -1143,6 +1169,7 @@ impl App {
         self.source_mon.reset(&self.audio);
         self.open = None;
         self.saved = None;
+        self.lock = None;
         self.media.clear();
         self.timeline = Timeline::default();
         self.undo.clear();
@@ -1159,6 +1186,7 @@ impl App {
         self.bin = 0;
         self.source = None;
         self.selected_media = None;
+        self.pool_sel.clear();
         self.selection.clear();
         self.imports.clear();
         self.relinking.clear();
@@ -1170,10 +1198,54 @@ impl App {
     // ---- media --------------------------------------------------------------------------------
 
     pub fn request_probe(&mut self, path: &Path) {
-        if !self.probes.contains_key(path) {
+        // One that failed gets another chance: it may have been in use, or FFmpeg wasn't here yet.
+        if !matches!(self.probes.get(path), Some(Probe::Pending | Probe::Ok { .. })) {
             self.probes.insert(path.to_path_buf(), Probe::Pending);
             let poster = self.media.iter().find(|m| m.path == path).and_then(|m| m.meta.poster);
             let _ = self.prober.send((path.to_path_buf(), poster));
+        }
+    }
+
+    /// Files that were missing may be back (a drive connected again): look on a thread, every few seconds.
+    fn look_for_missing(&mut self, ctx: &egui::Context) {
+        let coming = matches!(*crate::ff::STEP.lock().unwrap(), crate::ff::Step::Loading(_) | crate::ff::Step::Unpacking);
+        if std::mem::replace(&mut self.ffmpeg_coming, coming) && !coming {
+            // What nothing could read before gets another try.
+            self.back.clear();
+            (self.looked, self.browser.listed) = (None, None);
+        }
+        let gone: Vec<PathBuf> = self.media.iter().filter(|m| m.offline && !is_made(&m.path)).map(|m| m.path.clone()).collect();
+        let every = std::time::Duration::from_secs(3);
+        if gone.is_empty() {
+            return;
+        }
+        if self.looked.is_some_and(|l| l.elapsed() < every) {
+            return ctx.request_repaint_after(every);
+        }
+        // The answer moves this on; a drive that doesn't answer isn't asked twice.
+        self.looked = Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            // With size and time: one that's still being copied is read again when it has changed.
+            let there = |p: PathBuf| std::fs::metadata(&p).ok().map(|m| (p, m.len(), m.modified().ok()));
+            let _ = tx.send(Msg::Back(gone.into_iter().filter_map(there).collect()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn files_back(&mut self, found: HashSet<(PathBuf, u64, Option<std::time::SystemTime>)>) {
+        self.looked = Some(std::time::Instant::now());
+        let new: Vec<_> = found.difference(&self.back).cloned().collect();
+        self.back = found;
+        for new in new {
+            let p = new.0.clone();
+            if matches!(self.probes.get(&p), Some(Probe::Pending)) {
+                self.back.remove(&new); // it's being read: see what comes of it first
+                continue;
+            }
+            self.waves.remove(&p);
+            self.probes.remove(&p);
+            self.request_probe(&p);
         }
     }
 
@@ -1190,6 +1262,10 @@ impl App {
             }
             if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")) {
                 self.import_subtitles(&p);
+                continue;
+            }
+            if p.to_str().is_none() {
+                self.status = format!("Can't import {}: rename it first, its name has a character that isn't valid", p.display());
                 continue;
             }
             self.request_probe(&p);
@@ -1245,7 +1321,9 @@ impl App {
     }
 
     fn drain_imports(&mut self) {
-        while let Some((path, bin, then)) = self.imports.front().cloned() {
+        // A drag puts the timeline back to how it was when it began, and would take placed clips away again.
+        let held = self.drag.is_some() || self.look_before.is_some();
+        while let Some((path, bin, then)) = self.imports.front().cloned().filter(|i| !held || matches!(i.2, Then::Pool)) {
             match self.probes.get(&path) {
                 Some(Probe::Pending) | None => break,
                 Some(Probe::Failed(e)) => self.status = format!("Can't import {}: {e}", path.display()),
@@ -1322,6 +1400,7 @@ impl App {
             self.source = None;
         }
         self.selected_media = None;
+        self.pool_sel.clear();
         self.selection.clear();
         self.refresh_nests();
     }
@@ -1535,6 +1614,9 @@ impl App {
 
     /// Store an edited composition. Edits until the pointer is released make one undo step.
     pub fn set_comp(&mut self, r: ClipRef, mut comp: Comp) {
+        if self.is_locked(r) {
+            return;
+        }
         self.look_before.get_or_insert_with(|| self.timeline.clone());
         let fps = self.clip_fps(r);
         if let Some(c) = self.timeline.get_mut(r) {
@@ -1543,7 +1625,19 @@ impl App {
         }
     }
 
+    /// The clip's track is locked: says so, and nothing about the clip may change.
+    fn is_locked(&mut self, r: ClipRef) -> bool {
+        let locked = self.timeline.tracks(r.kind).get(r.track).is_none_or(|t| t.locked);
+        if locked {
+            self.status = "This clip's track is locked".into();
+        }
+        locked
+    }
+
     pub fn set_grade(&mut self, r: ClipRef, grade: Grade) {
+        if self.is_locked(r) {
+            return;
+        }
         self.look_before.get_or_insert_with(|| self.timeline.clone());
         if let Some(c) = self.timeline.get_mut(r) {
             c.grade = (grade != Grade::default()).then(|| Arc::new(grade)); // empty extra nodes are kept
@@ -1958,7 +2052,7 @@ impl App {
         let (dur, len, still) = (info.duration, info.clip_len(), info.still);
         let filling = matches!(how, SourceEdit::Replace | SourceEdit::RippleOverwrite | SourceEdit::FitToFill);
         let tl = if filling || how == SourceEdit::Append { (None, None) } else { (self.timeline.mark_in, self.timeline.mark_out) };
-        let (src_in, src_out, at) = three_point(self.source_marks, tl, self.timeline_mon.playhead, len, dur);
+        let (src_in, src_out, at) = three_point(self.source_marks, tl, self.edit_time(), len, dur);
         if src_out <= src_in {
             return self.status = "The source marks leave nothing to edit".into();
         }
@@ -1981,7 +2075,9 @@ impl App {
                 v = v.map(|v| if self.timeline.is_subtitles(Kind::Video, v) { self.timeline.video.len() } else { v });
             }
             SourceEdit::Replace => {
-                let first = self.source_mon.playhead - (self.timeline_mon.playhead - from);
+                let first = self.source_mon.playhead - (self.edit_time() - from);
+                // Frames of another rate: that's the file's first one.
+                let first = if (-self.source_fps().time_of(1)..0).contains(&first) { 0 } else { first };
                 clip = Clip { start: from, src_in: if still { 0 } else { first }, ..clip };
                 clip.src_out = clip.src_in + to - from;
                 if clip.src_in < 0 || clip.src_out > dur {
@@ -2025,6 +2121,14 @@ impl App {
         }
     }
 
+    /// The playhead where edits go: on a frame, or on the edge of a clip it's exactly at (a file's length needn't be whole
+    /// frames). While it plays, the playhead is anywhere in between.
+    fn edit_time(&self) -> i64 {
+        let t = self.timeline_mon.playhead;
+        let edge = self.timeline.video.iter().chain(&self.timeline.audio).flat_map(|tr| &tr.clips).any(|c| c.start == t || c.end() == t);
+        if edge { t } else { self.fps().snap(t) }
+    }
+
     pub fn source_active(&self) -> bool {
         self.page == Page::Media || (self.page == Page::Edit && self.source_focus && self.source.is_some())
     }
@@ -2048,7 +2152,8 @@ impl App {
     pub fn set_mark(&mut self, out: bool) {
         let (i, o) = self.marks();
         let (mon, _, fps) = self.active_monitor();
-        let (now, next) = (mon.playhead, fps.time_of(fps.frame_of(mon.playhead) + 1));
+        let (now, next) = (fps.snap(mon.playhead), fps.time_of(fps.frame_of(mon.playhead) + 1));
+        let now = if self.source_active() { now } else { self.edit_time() };
         self.put_marks(if out { (i.filter(|&i| i < next), Some(next)) } else { (Some(now), o.filter(|&o| o > now)) });
     }
 
@@ -2159,7 +2264,8 @@ impl App {
 
     fn handle_messages(&mut self, ctx: &egui::Context) {
         // What changes clips waits for a drag to end: the drag works from the clips as they were.
-        let busy = self.drag.is_some() || self.look_before.is_some();
+        // An open marker window goes by the marker's number.
+        let busy = self.drag.is_some() || self.look_before.is_some() || matches!(self.dialog, Some(Dialog::EditMarker { .. }));
         if !busy {
             std::mem::take(&mut self.msgs_held).into_iter().for_each(|m| self.tx.send(m).unwrap_or(()));
         }
@@ -2172,10 +2278,21 @@ impl App {
                         let img = egui::ColorImage::from_rgba_premultiplied([t.width, t.height], &t.rgba);
                         ctx.load_texture(path.display().to_string(), img, TextureOptions::LINEAR)
                     });
+                    let mut resized = false;
                     for m in self.media.iter_mut().filter(|m| m.path == path) {
                         m.thumb = thumb.clone();
                         m.thumb_px = px.as_ref().map(|t| Thumb { width: t.width, height: t.height, rgba: t.rgba.clone() });
-                        m.offline = false;
+                        if std::mem::take(&mut m.offline) {
+                            self.waves.remove(&path);
+                            self.source_mon.again();
+                            self.timeline_mon.again();
+                        }
+                        // Builds before 1.0 kept a sideways file's size, or one with stretched pixels, as it lies in the file.
+                        let size = (info.width, info.height);
+                        resized |= std::mem::replace(&mut m.info.width, size.0) != size.0 || std::mem::replace(&mut m.info.height, size.1) != size.1;
+                    }
+                    if resized {
+                        self.refresh_nests();
                     }
                     self.desk.forget(); // graded from the picture before this one
                     if self.relinking.remove(&path) {
@@ -2191,14 +2308,20 @@ impl App {
                     for m in self.media.iter_mut().filter(|m| m.path == path) {
                         m.offline = true;
                     }
-                    self.relinking.remove(&path);
+                    // Still `relinking`: its length is taken over once it can be read.
                     self.probes.insert(path, Probe::Failed(e));
                 }
                 Msg::Track(from, m) => self.on_track(from, m),
                 Msg::Wave(p, w) => {
                     self.waves.insert(p, Arc::new(w));
                 }
-                Msg::Relinked(found) => self.apply_relink(found),
+                Msg::Relinked(found, missing) => {
+                    self.apply_relink(found);
+                    if missing > 0 {
+                        self.status += &format!("; {missing} not found, or several files fit: use Replace File for those");
+                    }
+                }
+                Msg::Back(found) => self.files_back(found),
                 Msg::Beats(tl, found) => self.on_beats(tl, found),
                 Msg::LinedUp { tl, still, found } => self.on_lined_up(tl, still, found),
                 Msg::Graded(tl, found, failed) => self.on_graded(tl, found, failed),
@@ -2214,6 +2337,7 @@ impl App {
                 }
             }
         }
+        self.look_for_missing(ctx);
         self.drain_imports();
         self.ai_step(ctx);
     }
@@ -3046,6 +3170,15 @@ impl App {
                     }
                     done |= cancel;
                 }
+                Dialog::DeleteTimeline(i) => {
+                    ui.heading("Delete Timeline");
+                    ui.label(format!("Delete \"{}\"? This can't be undone. The clips stay in the media pool.", self.timelines.get(*i).map_or("", |t| &t.name)));
+                    let (ok, cancel) = buttons(ui, "Delete");
+                    if ok || enter {
+                        self.delete_timeline(*i);
+                    }
+                    done = ok || enter || cancel;
+                }
                 Dialog::RenameBin { index, name } => {
                     ui.heading("Rename Bin");
                     ui.text_edit_singleline(name).request_focus();
@@ -3268,7 +3401,9 @@ impl App {
                         self.status = "Searching…".into();
                         let (dir, missing, tx, ctx) = (dir.clone(), missing.clone(), self.tx.clone(), ctx.clone());
                         std::thread::spawn(move || {
-                            let _ = tx.send(Msg::Relinked(media::find_files(&dir, &missing, true)));
+                            let found = media::find_files(&dir, &missing, true);
+                            let left = missing.len() - found.len().min(missing.len());
+                            let _ = tx.send(Msg::Relinked(found, left));
                             ctx.request_repaint();
                         });
                         done = true;
@@ -3447,7 +3582,7 @@ impl eframe::App for App {
                 self.status = e;
                 // Perhaps a file went away.
                 for m in self.media.iter_mut().filter(|m| !is_made(&m.path)) {
-                    m.offline = !m.path.exists();
+                    m.offline |= !m.path.exists(); // `look_for_missing` notices when it's back
                 }
             }
         }
@@ -3498,7 +3633,10 @@ impl eframe::App for App {
         }
         crate::ff::CANCEL.store(true, Ordering::Relaxed);
         crate::update::CANCEL.store(true, Ordering::Relaxed);
-        if matches!(*crate::ff::STEP.lock().unwrap(), crate::ff::Step::Loading(_)) || matches!(*crate::update::STEP.lock().unwrap(), crate::update::Step::Loading(..)) {
+        crate::smart::CANCEL.store(true, Ordering::Relaxed);
+        crate::nvafx::CANCEL.store(true, Ordering::Relaxed);
+        let models = [&crate::smart::FAST, &crate::smart::BEST, &crate::smart::SPEECH].iter().any(|k| matches!(*k.download().lock().unwrap(), Some(Ok(_))));
+        if models || matches!(*crate::nvafx::STEP.lock().unwrap(), crate::nvafx::Step::Loading(_)) || matches!(*crate::ff::STEP.lock().unwrap(), crate::ff::Step::Loading(_)) || matches!(*crate::update::STEP.lock().unwrap(), crate::update::Step::Loading(..)) {
             std::thread::sleep(std::time::Duration::from_millis(300)); // for its downloader to stop
         }
         if let Some((.., stop)) = &self.render {
@@ -3547,8 +3685,16 @@ pub fn peaks(path: &std::path::Path) -> Vec<u8> {
     let Ok(mut d) = crate::decode::Decoder::open(path, None, crate::decode::VideoOut::Off, true) else { return Vec::new() };
     let per = (crate::mf::RATE / WAVE_RATE) as usize; // PCM frames per peak
     let (mut out, mut peak, mut n) = (Vec::new(), 0i32, 0usize);
+    let len = d.info.duration;
     while let Ok(Some(s)) = d.read(crate::decode::AUDIO) {
-        let Ok(pcm) = s.pcm() else { continue };
+        let Ok(mut pcm) = s.pcm() else { continue };
+        // Where it's heard: sound may start late, before the file's start (that isn't heard) or have holes.
+        let off = s.time.min(len) * crate::mf::RATE / crate::timeline::SEC - (out.len() * per + n) as i64;
+        if off > crate::mf::RATE / 100 {
+            pcm.splice(0..0, std::iter::repeat_n(0, off as usize * 4));
+        } else if off < 0 && out.is_empty() && n == 0 {
+            pcm.drain(..(-off as usize * 4).min(pcm.len()));
+        }
         for f in pcm.chunks_exact(4) {
             let l = i16::from_le_bytes([f[0], f[1]]) as i32;
             let r = i16::from_le_bytes([f[2], f[3]]) as i32;
@@ -3657,6 +3803,7 @@ mod tests {
         assert_eq!((r.app.pps, r.app.scroll, r.app.tl_glide), (100.0, 1.0, None));
         assert_eq!(r.ctx.global_style().animation_time, 0.0);
         assert!(!super::settings::Prefs::load(&library).animations, "the choice is kept");
+        drop(r); // it keeps its project locked
         std::fs::remove_dir_all(library).unwrap();
     }
 

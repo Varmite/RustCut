@@ -417,7 +417,7 @@ impl App {
             tl.solo.0 = false; // both halves are picked afterwards
             let over = -(tl.linked(r).iter().map(|x| x.start).min().unwrap_or(c.start) + dt);
             if over > 0 {
-                r = tl.trim(r, true, c.start + over, self.media[c.media].info.duration, fps.time_of(1));
+                r = tl.trim(r, true, c.start + over, |m| self.media[m].info.duration, fps.time_of(1));
                 if r.start != c.start + over {
                     continue;
                 }

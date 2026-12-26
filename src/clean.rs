@@ -82,7 +82,7 @@ const AFTER: usize = RATE as usize / 10;
 /// The next piece fades in over this much.
 const JOIN: usize = RATE as usize / 100;
 /// In a file name's hash: raise it when the same settings start to give another sound.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 // ---- the network -------------------------------------------------------------------------------
 

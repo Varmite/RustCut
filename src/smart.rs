@@ -358,6 +358,9 @@ pub fn fetch(url: &str, to: &std::path::Path, stop: &AtomicBool, report: impl Fn
     }
 }
 
+/// Stops the downloads of models, as the app closes.
+pub static CANCEL: AtomicBool = AtomicBool::new(false);
+
 /// Fetch a model's files (only ever because the user pressed the button). Runs until done.
 pub fn download(kit: &Kit) {
     let set = |v| *kit.download().lock().unwrap() = v;
@@ -368,8 +371,11 @@ pub fn download(kit: &Kit) {
         let (to, part) = (kit.place(file), kit.place(file).with_extension("part"));
         if !std::fs::read(&to).is_ok_and(|d| sha256(&d) == hash) {
             std::fs::create_dir_all(kit.dir())?;
-            let _ = std::fs::remove_file(&part);
-            let ok = fetch(&format!("https://huggingface.co/{source}/{file}"), &part, &AtomicBool::new(false), |here| set(Some(Ok((before + here) as f32 / total as f32))))?;
+            match std::fs::remove_file(&part) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e), // something is still writing it
+                _ => {}
+            }
+            let ok = fetch(&format!("https://huggingface.co/{source}/{file}"), &part, &CANCEL, |here| set(Some(Ok((before + here) as f32 / total as f32))))?;
             let good = ok && sha256(&std::fs::read(&part)?) == hash;
             if !good {
                 let _ = std::fs::remove_file(&part);

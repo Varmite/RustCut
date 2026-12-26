@@ -702,12 +702,11 @@ impl App {
         let frame = self.fps().time_of(1);
         // The end first: trimming the start with ripple moves it.
         for (t, left) in [(end, false), (start, true)] {
-            let (Some(t), Some(c)) = (t, self.timeline.get(r)) else { continue };
+            let Some(t) = t.filter(|_| self.timeline.get(r).is_some()) else { continue };
             if ripple {
                 self.timeline.ripple_trim(&[r], left, t, |m| lens[m], frame);
             } else {
-                let len = lens[c.media];
-                r = self.timeline.trim(r, left, t, len, frame);
+                r = self.timeline.trim(r, left, t, |m| lens[m], frame);
             }
         }
         let all = self.timeline.linked(r);

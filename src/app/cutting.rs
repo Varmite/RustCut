@@ -260,6 +260,11 @@ impl App {
         for &r in refs {
             let Some(group) = self.whole_link(r).filter(|_| !done.contains(&r)) else { continue };
             let sounds: Vec<&Clip> = group.iter().filter(|r| r.kind == Kind::Audio).filter_map(|&r| self.timeline.get(r)).filter(|c| c.rate.speed != 0.0 && !c.disabled).collect();
+            // A missing file isn't silence.
+            if group.iter().filter_map(|&r| self.timeline.get(r)).any(|c| self.media[c.media].offline) {
+                done.extend(group);
+                continue;
+            }
             done.extend(group);
             let clips = sounds.iter().map(|c| Some((*c, self.waves.get(&self.media[c.media].path).filter(|w| !w.is_empty())?.as_slice()))).collect::<Option<Vec<_>>>()?;
             out.push((r, self.prefs.silence.find(&clips, self.fps())));
@@ -360,8 +365,7 @@ impl App {
         } else if ripple {
             self.timeline.ripple_trim(&[who], left, to, |m| lens[m], frame);
         } else {
-            let len = self.timeline.get(who).map_or(0, |c| lens[c.media]);
-            self.timeline.trim(who, left, to, len, frame);
+            self.timeline.trim(who, left, to, |m| lens[m], frame);
         }
         self.reselect(&before);
         if picked && let Some(now) = super::edit::moved_to(&before, &self.timeline, who) {
@@ -440,8 +444,7 @@ impl App {
                 self.timeline.ripple_trim(&lead.iter().map(|c| c.0).collect::<Vec<_>>(), false, to, |m| lens[m], fps.time_of(1));
             }
             for &(r, _, to) in rest {
-                let len = before.get(r).map_or(0, |c| lens[c.media]);
-                self.timeline.trim(r, false, to, len, fps.time_of(1));
+                self.timeline.trim(r, false, to, |m| lens[m], fps.time_of(1));
             }
             short |= clips.iter().any(|&(r, _, to)| self.timeline.get(r).is_some_and(|c| c.end() != to));
         }

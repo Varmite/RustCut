@@ -602,7 +602,7 @@ impl App {
                 };
                 let node = if file == self.clip_file(r) { node } else { node.portable() };
                 let n = g.node_mut(sel);
-                *n = Grade { off: n.off, join: n.join, label: std::mem::take(&mut n.label), pos: n.pos, more: std::mem::take(&mut n.more), ..node };
+                *n = Grade { off: n.off, join: n.join, label: std::mem::take(&mut n.label), pos: n.pos, more: std::mem::take(&mut n.more), alpha: n.alpha, ..node };
             }
             "node_prev" | "node_next" => {
                 let n = g.more.len() + 1;

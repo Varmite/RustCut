@@ -21,6 +21,7 @@ mod matte;
 mod mcp;
 mod mf;
 mod monitor;
+mod mp4;
 mod motion;
 mod nest;
 mod nvafx;

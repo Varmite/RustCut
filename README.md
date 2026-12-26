@@ -2,8 +2,8 @@
 <h1 align="center">RustCut</h1>
 <p align="center">A video editor for Windows, written from scratch in Rust.</p>
 
-> **This is a beta.** Expect bugs, and keep copies of projects that matter to you. Please
-> [report what goes wrong](https://github.com/Varmite/RustCut/issues): what you clicked just before helps most.
+> RustCut is young. Something went wrong? Please [report it](https://github.com/Varmite/RustCut/issues): what you clicked
+> just before helps most. Copies of projects that matter are always a good idea.
 
 ![The Edit page](docs/edit.png)
 

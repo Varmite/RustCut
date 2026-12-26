@@ -91,7 +91,8 @@ pub fn get(name: &str) -> Option<Arc<Lut>> {
 
 /// Check a `.cube` file and copy it into `dir`. Returns its name there.
 pub fn import(src: &Path, dir: &Path) -> io::Result<String> {
-    let text = std::fs::read_to_string(src)?;
+    // Titles and comments come in any encoding; the numbers are plain.
+    let text = String::from_utf8_lossy(&std::fs::read(src)?).into_owned();
     Lut::parse(&text).map_err(io::Error::other)?;
     std::fs::create_dir_all(dir)?;
     let stem = src.file_stem().unwrap_or_default().to_string_lossy();
@@ -153,5 +154,18 @@ mod tests {
         assert_eq!(import(&src, &dest).unwrap(), "look.cube", "the same file again");
         std::fs::write(&src, swap(3)).unwrap();
         assert_eq!(import(&src, &dest).unwrap(), "look 2.cube");
+    }
+
+    /// Titles come in any encoding.
+    #[test]
+    fn a_title_in_another_encoding_is_fine() {
+        let dir = std::env::temp_dir().join("rustcut-test").join("lut-latin");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("caf.cube");
+        std::fs::write(&file, [b"TITLE \"Caf\xE9\"\n", swap(2).as_bytes()].concat()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(import(&file, &dir.join("in")).unwrap(), "caf.cube");
+        }
     }
 }

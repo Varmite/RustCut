@@ -195,8 +195,8 @@ impl Stack {
             let shown = match rate.speed {
                 s if need.pair => reels.present_pair(path, need.at + need.shift, s < 0.0),
                 s if s < 0.0 => reels.present_back(path, at.max(0)).map(|(f, a, _)| (f, a, None)),
-                _ if rate.is_slow() => reels.present_slow(path, at.max(0), rate.blend && rate.at(l.seg.src_in + t) < 1.0).map(|(f, a, _)| (f, a, None)),
-                _ => reels.present(path, at.max(0)).map(|(f, a, _)| (f.map(Arc::new), a, None)),
+                // It keeps the frame before: a file slower than the timeline shows each one several times.
+                _ => reels.present_slow(path, at.max(0), rate.is_slow() && rate.blend && rate.at(l.seg.src_in + t) < 1.0).map(|(f, a, _)| (f, a, None)),
             };
             let (f, start, next) = shown.map_err(|e| format!("{}: {e}", path.display()))?;
             // Before a source's first frame and past its last one, those frames hold.
@@ -411,6 +411,8 @@ pub struct Way {
 #[derive(Default)]
 struct State {
     segs: Vec<Seg>,
+    /// Forget what is shown.
+    again: bool,
     /// Goes up when `segs` change.
     version: u64,
     t: i64,
@@ -442,6 +444,14 @@ impl Player {
             (st.t, st.way) = (t, way);
             self.shared.1.notify_one();
         }
+    }
+
+    /// A file is back: what couldn't be shown is worth another try.
+    pub fn again(&self) {
+        let mut st = self.shared.0.lock().unwrap();
+        st.again = true;
+        st.version += 1;
+        self.shared.1.notify_one();
     }
 
     pub fn take_frame(&self) -> Option<Frame> {
@@ -877,6 +887,9 @@ fn run(shared: &(Mutex<State>, Condvar), ctx: &egui::Context) {
         let (job, seg, t, zero, way) = {
             let mut st = shared.0.lock().unwrap();
             loop {
+                if std::mem::take(&mut st.again) {
+                    shown = None;
+                }
                 if st.version != version {
                     version = st.version;
                     (blind, failed) = (None, None);
@@ -955,7 +968,8 @@ fn run(shared: &(Mutex<State>, Condvar), ctx: &egui::Context) {
                             f
                         }
                         Err(e) => {
-                            shown = Some(new(i64::MIN, i64::MAX, 1)); // don't retry until the request changes
+                            // Not again until it's asked for another moment, or half a second later while playing.
+                            shown = Some(new(t, t + if way.playing { SEC / 2 } else { 1 }, 1));
                             failed = Some(t + zero);
                             shared.0.lock().unwrap().error = Some(e);
                             ctx.request_repaint();

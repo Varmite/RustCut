@@ -535,7 +535,7 @@ impl App {
         section(ui, "Noise Removal");
         row(ui, "Cleaned sound", "Clips with noise removal keep their cleaned sound on disk; it's made again when needed", |ui| {
             ui.label(super::widgets::format_size(crate::clean::disk_use()));
-            if ui.button("Clear").clicked() {
+            if ui.add_enabled(self.render.is_none(), egui::Button::new("Clear")).on_disabled_hover_text("A render is using it").clicked() {
                 crate::clean::trim(0);
             }
         });

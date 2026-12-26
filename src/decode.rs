@@ -65,6 +65,11 @@ pub fn is_media(p: &Path) -> bool {
     [VIDEO_EXTS, AUDIO_EXTS, IMAGE_EXTS].iter().any(|l| l.contains(&e.as_str()))
 }
 
+/// By its name: a moving picture.
+pub fn is_video(p: &Path) -> bool {
+    VIDEO_EXTS.contains(&ext(p).as_str())
+}
+
 fn fail(msg: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, msg.to_string())
 }
@@ -172,6 +177,9 @@ impl Decoder {
             }
         }
         let p = ff::probe(path).map_err(|err| fail(if why.is_empty() { err.to_string() } else { format!("{err} (Windows: {why})") }))?;
+        if p.info.duration <= 0 {
+            return Err(fail("the file doesn't say how long it is. Saving it as an MP4 or MKV in another program first helps"));
+        }
         let (w, h, px) = match out {
             _ if p.info.width == 0 => (0, 0, Pixels::Rgba),
             VideoOut::Nv12 { width, height } => (width, height, Pixels::Nv12),
@@ -494,5 +502,53 @@ mod tests {
             let pcm: usize = std::iter::from_fn(|| d.read(AUDIO).unwrap()).map(|s| s.pcm().unwrap().len() / 4).sum();
             assert!((pcm as i64 - 3 * crate::mf::RATE).abs() < crate::mf::RATE / 10, "{name}: {pcm} PCM frames for 3 s");
         }
+    }
+
+    /// Phones film sideways and note it, and some cameras store pixels that aren't square: both are shown as FFmpeg does.
+    #[test]
+    fn pictures_are_upright_and_in_shape() {
+        let Some(tool) = ff::tool("ffmpeg") else { return eprintln!("FFmpeg not installed: skipped") };
+        mf::init_thread().unwrap();
+        let gpu = mf::Gpu::new().ok();
+        // Red top left, green top right, blue bottom left, grey bottom right.
+        let corners = "color=c=red:size=960x540:duration=1[a];color=c=0x00C000:size=960x540:duration=1[b];color=c=blue:size=960x540:duration=1[c];color=c=gray:size=960x540:duration=1[d];[a][b]hstack[t];[c][d]hstack[u];[t][u]vstack";
+        let mut bad = Vec::new();
+        for codec in ["libx264", "libx265", "prores_ks"] {
+            let ext = if codec == "prores_ks" { "mov" } else { "mp4" };
+            let mut args = vec!["-f", "lavfi", "-i", corners, "-c:v", codec];
+            if ext == "mp4" {
+                args.extend(["-pix_fmt", "yuv420p"]);
+            }
+            if codec == "libx265" {
+                args.extend(["-tag:v", "hvc1"]);
+            }
+            let flat = ff::tests::make(&format!("flat1080-{codec}.{ext}"), &args).unwrap();
+            let anamorphic = ff::tests::make(&format!("wide1080-{codec}.{ext}"), &[&args[..], &["-vf", "setsar=4/3"]].concat()).unwrap();
+            let mut files = vec![(anamorphic, (2560, 1080))];
+            for (turn, size) in [("90", (1080, 1920)), ("180", (1920, 1080)), ("270", (1080, 1920))] {
+                files.push((ff::tests::make(&format!("turned{turn}-{codec}.{ext}"), &["-display_rotation", turn, "-i", flat.to_str().unwrap(), "-c", "copy"]).unwrap(), size));
+            }
+            for (path, size) in files {
+                let (w, h) = (size.0 as usize / 8 * 2, size.1 as usize / 8 * 2);
+                let out = std::process::Command::new(&tool).args(["-v", "error", "-i"]).arg(&path).args(["-frames:v", "1", "-vf", &format!("scale={w}:{h}"), "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).output().unwrap();
+                let want = out.stdout;
+                assert_eq!(want.len(), w * h * 4, "{}", path.display());
+                for g in [None, gpu.as_ref()] {
+                    let mut d = Decoder::open(&path, g, VideoOut::Rgb { max_width: 4096 }, false).unwrap();
+                    let s = d.read(VIDEO).unwrap().unwrap();
+                    let (px, (dw, dh)) = (d.to_rgba(&s).unwrap(), (d.width as usize, d.height as usize));
+                    let info = (d.info.width, d.info.height);
+                    let off = [(1, 1), (3, 1), (1, 3), (3, 3)].iter().any(|&(x, y)| {
+                        let at = |p: &[u8], w: usize, h: usize| -> [i32; 3] { std::array::from_fn(|c| p[(y * h / 4 * w + x * w / 4) * 4 + c] as i32) };
+                        at(&px, dw, dh).iter().zip(at(&want, w, h)).any(|(a, b)| (a - b).abs() > 60) // (which matrix FFmpeg takes isn't what this is about)
+                    });
+                    if info != size || (dw, dh) != (size.0 as usize, size.1 as usize) || off {
+                        let seen = |p: &[u8], w: usize, h: usize| [(1, 1), (3, 1), (1, 3), (3, 3)].map(|(x, y)| p[(y * h / 4 * w + x * w / 4) * 4..][..3].to_vec());
+                        bad.push(format!("{} GPU {}: {info:?} {dw}x{dh} shows {:?}, not {:?}", path.file_name().unwrap().display(), g.is_some(), seen(&px, dw, dh), seen(&want, w, h)));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }

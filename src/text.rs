@@ -113,8 +113,10 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// The largest text block drawn, in pixels a side.
+/// The largest letters, and the widest line, drawn (at twice the size), and the most pixels a block of text has.
 const MAX: i32 = 6000;
+const WIDE: i32 = 32_000;
+const MOST: usize = 32_000_000;
 
 // Twice the size, scaled down after: smoother than GDI's own smoothing.
 const SCALE: f32 = 2.0;
@@ -208,39 +210,57 @@ fn draw(t: &Text, px: f32, outline: usize, room: usize, soft: usize) -> Option<M
         // Italics and tall letters reach outside their box a little.
         let pad = (outline as i32 + 2 + 3 * soft as i32) * scale as i32 + (size * 0.25) as i32;
         let pad = pad + pad % 2;
-        let w = (widths.iter().copied().max().unwrap_or(0).max(1) + 2 * pad).clamp(2, MAX) & !1;
-        let h = ((step * (lines.len() as i32 - 1)).max(0) + (size * 1.35) as i32 + 2 * pad).clamp(2, MAX) & !1;
-        let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
-        let mut bits = std::ptr::null_mut();
-        let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0);
-        let mask = bmp.ok().filter(|_| !bits.is_null()).map(|bmp| {
-            let old = SelectObject(dc, bmp.into());
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(0x00FF_FFFF));
-            for (i, l) in lines.iter().enumerate() {
-                let x = match t.align {
-                    Align::Left => pad,
-                    Align::Center => (w - widths[i]) / 2,
-                    Align::Right => w - pad - widths[i],
-                };
-                // Laid out as the whole line, so letters don't shift while they're being written.
-                let shown: String = l.chars().take(left).collect();
-                left -= shown.chars().count();
-                let _ = TextOutW(dc, x, pad + i as i32 * step, &wide(&shown));
+        let w = (widths.iter().copied().max().unwrap_or(0).max(1) + 2 * pad).clamp(2, WIDE) & !1;
+        let h = ((step * (lines.len() as i32 - 1)).max(0) + (size * 1.35) as i32 + 2 * pad).clamp(2, ((MOST * 4 / w as usize) as i32).max((size * 1.35) as i32 + 2 * pad)) & !1;
+        let mut m = Mask { w: w as usize / 2, h: h as usize / 2, pad: pad as usize / 2, fill: vec![0.0; w as usize / 2 * (h as usize / 2)], outline: Vec::new(), soft: Vec::new() };
+        let mut tm = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &mut tm);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0x00FF_FFFF));
+        // Line by line, each in a bitmap of its own: one for a film's credits would be too large for Windows.
+        let room = (size * 0.25) as i32 + 2;
+        for (i, l) in lines.iter().enumerate() {
+            let x = match t.align {
+                Align::Left => pad,
+                Align::Center => (w - widths[i]) / 2,
+                Align::Right => w - pad - widths[i],
+            };
+            let y = pad + i as i32 * step;
+            // Laid out as the whole line, so letters don't shift while they're being written.
+            let shown: String = l.chars().take(left).collect();
+            left -= shown.chars().count();
+            if shown.trim().is_empty() || y - room >= h {
+                continue;
             }
-            let _ = GdiFlush();
-            let data = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
-            let (w, h) = (w as usize, h as usize);
-            let fill = (0..(w / 2) * (h / 2)).map(|i| {
-                let (x, y) = (i % (w / 2) * 2, i / (w / 2) * 2);
-                [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|(dx, dy)| data[((y + dy) * w + x + dx) * 4] as f32).sum::<f32>() / 1020.0
-            });
-            let mask = Mask { w: w / 2, h: h / 2, pad: pad as usize / 2, fill: fill.collect(), outline: Vec::new(), soft: Vec::new() };
-            SelectObject(dc, old);
-            let _ = DeleteObject(bmp.into());
-            mask
-        });
-        mask
+            // Where its bitmap lies in the block: on whole pixels of the smaller mask.
+            let (ox, oy) = ((x - room) & !1, (y - room) & !1);
+            let lh = (tm.tmHeight.max((size * 1.35) as i32) + 2 * room + 3) & !1;
+            let full = (widths[i] + 2 * room + 3) & !1;
+            let most = WIDE.min(MOST as i32 * 2 / lh) & !1;
+            // Very large letters in pieces side by side.
+            for (ox, lw) in (0..full).step_by(most as usize).map(|d| (ox + d, (full - d).min(most))).filter(|p| p.0 < w && p.0 + p.1 > 0) {
+                let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: lw, biHeight: -lh, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+                let mut bits = std::ptr::null_mut();
+                let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok().filter(|_| !bits.is_null())?;
+                let old = SelectObject(dc, bmp.into());
+                let _ = TextOutW(dc, x - ox, y - oy, &wide(&shown));
+                let _ = GdiFlush();
+                let (lw, lh) = (lw as usize, lh as usize);
+                let data = std::slice::from_raw_parts(bits as *const u8, lw * lh * 4);
+                for by in 0..lh / 2 {
+                    let Some(row) = usize::try_from(oy / 2 + by as i32).ok().filter(|r| *r < m.h) else { continue };
+                    for bx in 0..lw / 2 {
+                        let Some(col) = usize::try_from(ox / 2 + bx as i32).ok().filter(|c| *c < m.w) else { continue };
+                        let v = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|(dx, dy)| data[((by * 2 + dy) * lw + bx * 2 + dx) * 4] as f32).sum::<f32>() / 1020.0;
+                        let o = &mut m.fill[row * m.w + col];
+                        *o = o.max(v);
+                    }
+                }
+                SelectObject(dc, old);
+                let _ = DeleteObject(bmp.into());
+            }
+        }
+        Some(m)
     })?;
     if outline > 0 {
         m.outline = grow(&m.fill, m.w, m.h, outline);
@@ -283,9 +303,11 @@ pub fn mask(t: &Text, px: f32, outline: usize, room: usize, soft: usize) -> Opti
     }
     let m = Arc::new(draw(t, px, outline, room, soft)?);
     let mut memo = MEMO.lock().unwrap();
-    // Captions are remembered by the word.
-    if memo.len() >= 256 {
-        memo.remove(0);
+    // Captions are remembered by the word. Animated titles make another one for each frame, large ones in 4K.
+    let bytes = |m: &Mask| 4 * (m.fill.len() + m.outline.len() + m.soft.len());
+    let mut all = bytes(&m) + memo.iter().map(|m| bytes(&m.1)).sum::<usize>();
+    while !memo.is_empty() && (memo.len() >= 256 || all > 128 << 20) {
+        all -= bytes(&memo.remove(0).1);
     }
     memo.push((key, m.clone()));
     Some(m)
@@ -412,6 +434,25 @@ mod tests {
             assert!(first > 0 && last + 1 < n && line[first] < 0.1 && line[last] < 0.1, "{} {}", line[first], line[last]);
         }
         assert!(i.px[180 * 640 + 320][3] > 0.99);
+    }
+
+    /// A film's credits and a long crawl in 4K, whole.
+    #[test]
+    fn long_texts_are_not_cut_off() {
+        let (w, h) = (3840, 2160);
+        let credits = Text { text: vec!["MMMM"; 70].join("\n"), size: 0.05, leading: 1.25, ..Text::default() };
+        let m = mask(&credits, 0.05 * h as f32, 0, 0, 0).unwrap();
+        let ink = |rows: std::ops::Range<usize>| m.fill[rows.start * m.w..rows.end * m.w].iter().sum::<f32>();
+        // 69 lines are 135 pixels further down than the first.
+        assert!(m.h > 69 * 135 && ink(0..200) > 0.9 * ink(m.h - 200..m.h) && ink(0..200) < 1.1 * ink(m.h - 200..m.h) && ink(0..200) > 1000.0, "{}", m.h);
+        let crawl = Text { text: "M".repeat(60), size: 0.05, bold: true, ..Text::default() };
+        let m = mask(&crawl, 0.05 * h as f32, 0, 0, 0).unwrap();
+        let side = |cols: std::ops::Range<usize>| (0..m.h).map(|y| m.fill[y * m.w..][cols.clone()].iter().sum::<f32>()).sum::<f32>();
+        assert!(m.w > w && side(0..200) > 1000.0 && side(m.w - 200..m.w) > 1000.0, "{}", m.w);
+        // Letters three quarters of the frame high.
+        let huge = render(&Text { text: "M".repeat(15), size: 0.75, bold: true, ..Text::default() }, w, h);
+        let ink = |x: usize| (0..h).map(|y| huge.px[y * w + x..][..w / 4].iter().map(|p| p[3]).sum::<f32>()).sum::<f32>();
+        assert!(ink(3 * w / 4) > 0.5 * ink(0) && ink(0) > 0.5 * ink(3 * w / 4) && ink(0) > 100_000.0, "{} {}", ink(0), ink(3 * w / 4));
     }
 
     #[test]

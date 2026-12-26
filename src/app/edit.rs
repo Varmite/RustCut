@@ -457,12 +457,16 @@ impl App {
             let mut blend = c.rate.blend;
             if ui.checkbox(&mut blend, "Smooth slow motion").on_hover_text("Blend each frame into the next instead of showing it several times").changed() {
                 let before = self.timeline.clone();
-                self.timeline.get_mut(r).unwrap().rate.blend = blend;
+                for &r in refs.iter().filter(|r| r.kind == Kind::Video) {
+                    if let Some(c) = self.timeline.get_mut(r).filter(|c| c.rate.is_slow()) {
+                        c.rate.blend = blend;
+                    }
+                }
                 self.commit(before);
             }
         }
         if !frozen && ui.button("Add Speed Point").on_hover_text("Change speed along the clip: put a point here and another one further on, then give each its speed").clicked() {
-            return self.add_speed_point(&[r]);
+            return self.add_speed_point(&refs);
         }
         ui.checkbox(&mut self.prefs.ripple_speed, "Move the clips after it").on_hover_text("Otherwise a clip that gets longer stops at the next one");
         if !frozen && r.kind == Kind::Video && ui.add(egui::Button::new("Freeze Frame").shortcut_text(self.keymap.label("freeze"))).on_hover_text("Hold the frame at the playhead for the whole clip").clicked() {
@@ -519,7 +523,9 @@ impl App {
             return;
         }
         // From how it was when the drag began: frames are rounded only once.
-        let base = self.look_before.get_or_insert_with(|| self.timeline.clone()).clone();
+        let now = self.timeline.clone();
+        let base = self.look_before.get_or_insert_with(|| now.clone()).clone();
+        let Some(r) = moved_to(&now, &base, r) else { return };
         let Some(mut points) = base.get(r).map(|c| if c.rate.points.is_empty() { Vec::new() } else { c.rate.file_points() }) else { return };
         if let Some((i, speed)) = set
             && let Some(p) = points.get_mut(i)
@@ -530,31 +536,26 @@ impl App {
             points.remove(i);
         }
         if !points.is_empty() {
-            self.timeline = self.with_points(base, r, back, &points, ease);
+            let mut tl = base;
+            tl.retime_all(&[r], self.prefs.ripple_speed, |tl, r, ripple| self.with_points(tl, r, ripple, back, &points, ease));
+            self.timeline = tl;
+            self.reselect(&now);
         }
     }
 
     /// `tl` with clip `r` (and its links) going through `points`: moments of its file and the speed there.
-    fn with_points(&self, mut tl: Timeline, r: ClipRef, back: bool, points: &[(i64, f64)], ease: bool) -> Timeline {
-        let (fps, Some(lead)) = (self.fps(), tl.get(r).cloned()) else { return tl };
-        tl.retime(r, |k, media| lead.ramp_for(k, media, back, points, ease), self.prefs.ripple_speed, |m| self.media[m].info.duration, |t| fps.snap(t + fps.time_of(1) / 2));
-        tl
+    fn with_points(&self, tl: &mut Timeline, r: ClipRef, ripple: bool, back: bool, points: &[(i64, f64)], ease: bool) {
+        let (fps, Some(lead)) = (self.fps(), tl.get(r).cloned()) else { return };
+        tl.retime(r, |k, media| lead.ramp_for(k, media, back, points, ease), ripple, |m| self.media[m].info.duration, |t| fps.snap(t + fps.time_of(1) / 2));
     }
 
-    /// Do `f` to each clip that has a speed and moves, later ones first (the earlier ones move them), as one undo step.
-    fn retime_clips(&mut self, refs: &[ClipRef], f: impl Fn(&Self, Timeline, ClipRef) -> Timeline) {
+    /// Do `f` to each clip that has a speed and moves, as one undo step.
+    fn retime_clips(&mut self, refs: &[ClipRef], f: impl Fn(&Self, &mut Timeline, ClipRef, bool)) {
         let before = self.timeline.clone();
-        let mut refs: Vec<ClipRef> = refs.iter().copied().filter(|&r| self.has_speed(r) && self.media[before.get(r).unwrap().media].info.duration > 0 && before.get(r).unwrap().rate.speed != 0.0).collect();
-        refs.sort_by_key(|r| std::cmp::Reverse(r.start));
-        let mut done = Vec::new();
-        for r in refs {
-            if !done.contains(&r) {
-                done.extend(before.with_links(r));
-                if let Some(r) = moved_to(&before, &self.timeline, r) {
-                    self.timeline = f(self, self.timeline.clone(), r);
-                }
-            }
-        }
+        let refs: Vec<ClipRef> = refs.iter().copied().filter(|&r| self.has_speed(r) && self.media[before.get(r).unwrap().media].info.duration > 0 && before.get(r).unwrap().rate.speed != 0.0).collect();
+        let mut tl = before.clone();
+        tl.retime_all(&refs, self.prefs.ripple_speed, |tl, r, ripple| f(self, tl, r, ripple));
+        self.timeline = tl;
         self.reselect(&before);
         self.commit(before);
     }
@@ -562,14 +563,14 @@ impl App {
     /// Put a speed point at the playhead, or in the middle of a clip that isn't under it. The clip stays as long as it is.
     pub fn add_speed_point(&mut self, refs: &[ClipRef]) {
         let now = self.fps().snap(self.timeline_mon.playhead);
-        self.retime_clips(refs, |app, tl, r| {
+        self.retime_clips(refs, |app, tl, r, ripple| {
             let c = tl.get(r).unwrap();
             let t = c.src_in + if (c.start..c.end()).contains(&now) { now - c.start } else { c.len() / 2 };
             let (at, speed, back, ease) = (c.rate.edge(t), c.rate.at(t), c.rate.speed < 0.0, c.rate.ease || c.rate.points.is_empty());
             let mut points = c.rate.file_points();
             let frame = Fps::of(&app.media[c.media].info).time_of(1);
             if points.iter().any(|p| (p.0 - at).abs() < frame) {
-                return tl;
+                return;
             }
             // One gentle change of speed becomes two: with the speed of the moment they'd take longer or shorter together.
             let before = points.iter().filter(|p| p.0 < at).max_by_key(|p| p.0);
@@ -588,17 +589,17 @@ impl App {
                 _ => speed,
             };
             points.push((at, speed));
-            app.with_points(tl, r, back, &points, ease)
+            app.with_points(tl, r, ripple, back, &points, ease);
         });
     }
 
     /// Give clips one of the ready-made ramps: speeds at even steps from their start to their end.
     pub fn speed_ramp(&mut self, refs: &[ClipRef], speeds: &[f64]) {
-        self.retime_clips(refs, |app, tl, r| {
+        self.retime_clips(refs, |app, tl, r, ripple| {
             let c = tl.get(r).unwrap();
             let (back, (a, b)) = (c.rate.speed < 0.0, (c.rate.edge(c.src_in), c.rate.edge(c.src_out)));
             let points: Vec<_> = speeds.iter().enumerate().map(|(i, v)| (a + (b - a) * i as i64 / (speeds.len() - 1) as i64, *v)).collect();
-            app.with_points(tl, r, back, &points, true)
+            app.with_points(tl, r, ripple, back, &points, true);
         });
     }
 
@@ -646,20 +647,18 @@ impl App {
         }
     }
 
+    fn speed_one(&self, tl: &mut Timeline, r: ClipRef, ripple: bool, speed: f64) {
+        let fps = self.fps();
+        tl.set_speed(r, speed, ripple, |m| self.media[m].info.duration, |t| fps.snap(t + fps.time_of(1) / 2));
+    }
+
     /// `tl` with clips at another speed (`speed`: from the one they have).
-    fn with_speed(&self, mut tl: Timeline, refs: &[ClipRef], speed: impl Fn(f64) -> f64) -> Timeline {
-        let (fps, before) = (self.fps(), tl.clone());
-        let mut refs: Vec<ClipRef> = refs.iter().copied().filter(|&r| self.has_speed(r)).collect();
-        refs.sort_by_key(|r| std::cmp::Reverse(r.start)); // later ones first: the earlier ones move them
-        let mut done = Vec::new();
-        for r in refs {
-            if !done.contains(&r) {
-                done.extend(before.with_links(r));
-                let Some(r) = moved_to(&before, &tl, r) else { continue };
-                let speed = speed(tl.get(r).map_or(1.0, |c| c.rate.speed));
-                tl.set_speed(r, speed, self.prefs.ripple_speed, |m| self.media[m].info.duration, |t| fps.snap(t + fps.time_of(1) / 2));
-            }
-        }
+    pub(super) fn with_speed(&self, mut tl: Timeline, refs: &[ClipRef], speed: impl Fn(f64) -> f64) -> Timeline {
+        let refs: Vec<ClipRef> = refs.iter().copied().filter(|&r| tl.get(r).is_some_and(|c| !c.adjust && !self.media[c.media].info.still)).collect();
+        tl.retime_all(&refs, self.prefs.ripple_speed, |tl, r, ripple| {
+            let speed = speed(tl.get(r).map_or(1.0, |c| c.rate.speed));
+            self.speed_one(tl, r, ripple, speed);
+        });
         tl
     }
 
@@ -683,13 +682,13 @@ impl App {
         if from.rate.points.is_empty() {
             return self.change_speed(&refs, from.rate.speed);
         }
-        self.retime_clips(&refs, |app, tl, r| {
+        self.retime_clips(&refs, |app, tl, r, ripple| {
             // Backwards a clip starts at the end of its stretch of the file.
             let back = from.rate.speed < 0.0;
             let begin = |c: &Clip| if back { c.file_range().1 } else { c.file_range().0 };
             let d = begin(tl.get(r).unwrap()) - begin(&from);
             let points: Vec<_> = from.rate.file_points().into_iter().map(|(t, v)| (t + d, v)).collect();
-            app.with_points(tl, r, from.rate.speed < 0.0, &points, from.rate.ease)
+            app.with_points(tl, r, ripple, from.rate.speed < 0.0, &points, from.rate.ease);
         });
     }
 
@@ -769,7 +768,7 @@ impl App {
     }
 
     fn selection_note(&self, ui: &mut egui::Ui, tab: usize) {
-        let (kind, what) = if tab == 0 { (Kind::Video, "changes go to all but shake and stabilization") } else { (Kind::Audio, "volume, pan and speed go to all") };
+        let (kind, what) = if tab == 0 { (Kind::Video, "changes go to all but shake, stabilization and the speed points' values") } else { (Kind::Audio, "volume, pan and speed go to all") };
         let first = self.selection.first().map_or_else(Vec::new, |&r| self.timeline.with_links(r)).into_iter().find(|r| r.kind == kind);
         let others = first.filter(|&r| tab < 2 && self.timeline.get(r).is_some_and(|c| !c.caption)).map_or(0, |r| self.selected_with(r).len());
         if others > 0 {
@@ -1083,8 +1082,11 @@ impl App {
             let row = row_at(p.y).filter(|r| !trimming && !locked(tl, r) && p.y > r.rect.center().y)?;
             let c = tl.tracks(row.kind)[row.track].cuts(|t| fps.snap(t)).into_iter().find(|c| (to_x(c.start) - 3.0..=to_x(c.end) + 3.0).contains(&p.x))?;
             let (start, end) = c.owner();
-            let edge = (p.x - to_x(c.start)).abs() < 6.0 || (p.x - to_x(c.end)).abs() < 6.0;
-            Some(((ClipRef { kind: row.kind, track: row.track, start }, end), edge))
+            let r = ClipRef { kind: row.kind, track: row.track, start };
+            // The end on the edge it belongs to stays there: only the other one can be dragged.
+            let on = tl.get(r).map_or(0, |k| if end { k.end() } else { k.start });
+            let edge = [c.start, c.end].iter().any(|&t| t != fps.snap(on) && t != on && (p.x - to_x(t)).abs() < 6.0);
+            Some(((r, end), edge))
         };
 
         // Where a key of a clip's volume is drawn, if it's inside the clip.
@@ -1217,9 +1219,11 @@ impl App {
                         let slide = row.is_some_and(|row| on_name(row, p.y));
                         self.drag = Some(Drag::Slip { r, grab: to_t(p.x), slide, before: self.timeline.clone() });
                     }
-                    Hit::Body(r) | Hit::Edge(r, _) if ctrl => match self.selection.iter().position(|&s| s == r) {
-                        Some(i) => {
-                            self.selection.remove(i);
+                    Hit::Body(r) | Hit::Edge(r, _) if ctrl => match self.timeline.with_links(r).iter().position(|s| self.selection.contains(s)) {
+                        // Its linked half goes too, or it would bring this one back.
+                        Some(_) => {
+                            let gone = self.timeline.with_links(r);
+                            self.selection.retain(|s| !gone.contains(s));
                         }
                         None if alt => self.selection.push(r),
                         None => self.selection.extend(self.timeline.linked(r)),
@@ -1252,6 +1256,12 @@ impl App {
 
         // ---- drag in progress ----
         let down = ui.input(|i| i.pointer.primary_down());
+        // A click changes nothing: snapping, or the handle's middle, would pull things over without the pointer moving.
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            self.drag_moved = false;
+        }
+        self.drag_moved |= ui.input(|i| i.pointer.press_origin()).zip(pointer).is_some_and(|(a, b)| a.distance(b) >= 3.0);
+        let still = !self.drag_moved;
         let mut band = None;
         match (self.drag.take(), pointer) {
             (Some(Drag::Scrub), Some(p)) if down => {
@@ -1261,14 +1271,14 @@ impl App {
             (Some(Drag::Move { grab, from, refs, half, before }), Some(p)) if down => {
                 if let Some(c) = before.get(from) {
                     let mut start = (c.start + to_t(p.x) - grab).max(0);
-                    if self.prefs.snapping {
+                    if self.prefs.snapping && !still {
                         let moving: HashSet<ClipRef> = refs.iter().flat_map(|&r| before.with_links(r)).collect();
                         let points = self.snap_points(&before, &moving);
                         let pull = [snap_to(&points, start, tol).map(|s| s - start), snap_to(&points, start + c.len(), tol).map(|e| e - start - c.len())];
                         start += pull.into_iter().flatten().min_by_key(|d| d.abs()).unwrap_or(0);
                     }
                     let (copy, straight) = ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
-                    let dt = if straight { 0 } else { fps.snap(start.max(0)) - c.start };
+                    let dt = if straight || still { 0 } else { fps.snap(start.max(0)) - c.start };
                     // The rows may have a track this very drag added: that counts as the last one there was.
                     let had = before.tracks(from.kind);
                     let target = row_at(p.y).filter(|r| r.kind == from.kind).map(|r| r.track.min(had.len() - 1)).filter(|&t| !had[t].locked).unwrap_or(from.track);
@@ -1288,6 +1298,7 @@ impl App {
                 self.timeline.solo.0 = true;
                 self.selection = vec![r];
             }
+            (Some(d @ (Drag::Trim { .. } | Drag::Fade { .. } | Drag::Cut { .. })), Some(_)) if down && still => self.drag = Some(d),
             (Some(Drag::Trim { r, left, off, how, before }), Some(p)) if down => {
                 if let Some(i) = before.tracks(r.kind)[r.track].clips.iter().position(|c| c.start == r.start) {
                     let mut t = to_t(p.x) - off; // below 0 gives back what a ripple took off the first clip
@@ -1300,7 +1311,7 @@ impl App {
                     let media_len = |m: usize| self.media[m].info.duration;
                     match how {
                         How::Plain => {
-                            tl.trim(r, left, t, media_len(before.tracks(r.kind)[r.track].clips[i].media), frame);
+                            tl.trim(r, left, t, media_len, frame);
                         }
                         How::Ripple => tl.ripple_trim(&[r], left, t, media_len, frame),
                         How::Roll => {
@@ -2343,9 +2354,13 @@ impl App {
                 ui.separator();
                 if ui.selectable_label(now < 0.0, "Backwards").clicked() {
                     if ramp {
-                        self.retime_clips(&timed, |app, tl, r| {
+                        self.retime_clips(&timed, |app, tl, r, ripple| {
                             let c = tl.get(r).unwrap().rate.clone();
-                            if c.points.is_empty() { app.with_speed(tl, &[r], |was| if now < 0.0 { was.abs() } else { -was.abs() }) } else { app.with_points(tl, r, now >= 0.0, &c.file_points(), c.ease) }
+                            if c.points.is_empty() {
+                                app.speed_one(tl, r, ripple, if now < 0.0 { c.speed.abs() } else { -c.speed.abs() });
+                            } else {
+                                app.with_points(tl, r, ripple, now >= 0.0, &c.file_points(), c.ease);
+                            }
                         });
                         ui.close();
                     } else {

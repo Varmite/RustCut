@@ -382,11 +382,20 @@ pub fn export(p: &Program, out: &Path, s: &Settings, progress: &AtomicI64, stop:
     let part = out.with_extension(format!("part.{}", s.ext()));
     // Sound for FFmpeg, and a picture it only has to pack, wait in files of their own.
     let (pcm, picture) = (out.with_extension("part.pcm"), out.with_extension("part.picture.mp4"));
-    let done = make(p, &part, &pcm, &picture, &s, progress, stop).and_then(|r| put(&part, out).map(|_| r).map_err(fail));
-    for f in [&part, &pcm, &picture] {
+    let done = make(p, &part, &pcm, &picture, &s, progress, stop);
+    for f in [&pcm, &picture] {
         let _ = std::fs::remove_file(f);
     }
-    done
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    let how = done?;
+    let Err(e) = put(&part, out) else { return Ok(how) };
+    // The old file is open in a player, say. What took so long to make stays, by another name.
+    let stem = out.file_stem().unwrap_or_default().to_string_lossy();
+    let other = (2..).map(|n| out.with_file_name(format!("{stem} ({n}).{}", s.ext()))).find(|f| !f.exists()).unwrap();
+    let at = if std::fs::rename(&part, &other).is_ok() { other } else { part };
+    Err(fail(format!("the render is done, but {} is in use ({e}): it was saved as {}", out.display(), at.display())))
 }
 
 fn fail(e: impl std::fmt::Display) -> Error {
@@ -776,7 +785,15 @@ fn frames(p: &Program, mut feed: Feed, gpu: Option<&Gpu>, (w, h): (usize, usize)
                 feed.sample(&s, count)?;
             }
         }
-        feed.black_until(end)?; // a source that ends early
+        // Sound longer than its picture: the last frame stays, as in the viewer.
+        let left = feed.slots_until(end);
+        if left > 0 && info.has_video() {
+            reels.rest();
+            if let (Some(f), at, _) = reels.present(path, seg.src_out - 1).map_err(fail)? {
+                feed.make(Box::new(move || pack(comp::process(f.rgba.into(), f.width, f.height, at, comp.as_deref(), None, grade.as_deref()), f.width, f.height)), left)?;
+            }
+        }
+        feed.black_until(end)?;
         offset = end;
     }
     // Sound that runs past the last picture (or a timeline with no picture) gets black frames under it.
@@ -1294,5 +1311,19 @@ pub(crate) mod tests {
             assert!(super::export(&p, &dir.join("x.out"), &s, &AtomicI64::new(0), &AtomicBool::new(true)).is_err());
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing left behind");
         }
+    }
+
+    /// Sound that goes on after the last picture is all there, with the picture held or black.
+    #[test]
+    fn sound_outlasting_the_picture_is_kept() {
+        let dir = std::env::temp_dir().join("rustcut-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("outlasted.mp4");
+        make_clip(&src, 3);
+        let seg = |secs: i64| Seg { path: Some(src.clone()), src_in: 0, src_out: secs * SEC, ..Seg::default() };
+        let out = dir.join("outlasting.mp4");
+        export(&Program { video: vec![seg(1)], audio: vec![vec![seg(3)]] }, &out, 4_000_000, None, &AtomicI64::new(0)).unwrap();
+        let (info, frames, _) = count_video_frames(&out);
+        assert!((info.duration - 3 * SEC).abs() < SEC / 10 && (89..=91).contains(&frames), "{} {frames}", info.duration);
     }
 }
