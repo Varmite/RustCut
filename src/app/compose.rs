@@ -935,6 +935,34 @@ impl App {
         self.inspect_node(ui, r, orig, id);
     }
 
+    /// The other selected clips with a picture, which a change of `r`'s transform on the Edit page changes too.
+    pub(super) fn selected_with(&self, r: ClipRef) -> Vec<ClipRef> {
+        let mut all: Vec<ClipRef> = Vec::new();
+        for c in self.selection.iter().flat_map(|&s| self.timeline.with_links(s)) {
+            if c.kind == Kind::Video && !all.contains(&c) && self.timeline.get(c).is_some_and(|c| !c.caption) {
+                all.push(c);
+            }
+        }
+        if self.page != super::Page::Edit || !all.contains(&r) {
+            return Vec::new();
+        }
+        all.retain(|c| *c != r);
+        all
+    }
+
+    /// `edit` the Inspector node (its id, and the time of its keys at the playhead) of those clips.
+    fn edit_selected_with(&mut self, r: ClipRef, edit: impl Fn(&mut crate::comp::Comp, u32, i64)) {
+        for c in self.selected_with(r) {
+            let mut comp = self.comp_of(c);
+            let id = comp.inspector();
+            let (was, t) = (comp.clone(), self.key_time(c, &comp.node(id).unwrap().op, self.timeline_mon.playhead));
+            edit(&mut comp, id, t);
+            if comp != was {
+                self.set_comp(c, comp);
+            }
+        }
+    }
+
     /// Settings of node `id` in clip `r`'s composition. Saves only if they differ from `orig`.
     pub(super) fn inspect_node(&mut self, ui: &mut egui::Ui, r: ClipRef, orig: crate::comp::Comp, id: u32) {
         let mut comp = orig.clone();
@@ -955,6 +983,7 @@ impl App {
         // Edit the values as they are at the playhead; `edit_at` turns changes to animated ones into keys.
         let kt = self.key_time(r, &node.op, self.timeline_mon.playhead);
         let mut op = node.op_at(kt).into_owned();
+        let (was, shutter) = (op.clone(), node.shutter);
         let mut reset = None;
         if clip_fx && section_head(ui, "Transform", "Position, size, rotation and flips back to default, keyframes too") {
             reset = Some(FxPart::Transform);
@@ -1255,10 +1284,12 @@ impl App {
         if let Some((g, _)) = node.groups().into_iter().find(|g| node.split.contains(g.0) && g.1.iter().any(|d| animated.iter().any(|a| a == d))) {
             ui.weak(format!("{g} is split: each part has its own keys and easing (Join in the Spline panel)."));
         }
+        let now = op.clone();
         node.edit_at(kt, op);
         if let Some(two) = two {
             node.use_sizes(two);
         }
+        let blur = Some(node.shutter).filter(|s| *s != shutter);
         if shape_key {
             node.toggle_key(SHAPE, kt);
         }
@@ -1276,6 +1307,21 @@ impl App {
         }
         if comp != orig {
             self.set_comp(r, comp);
+        }
+        let place = reset == Some(FxPart::Transform);
+        if clip_fx && (place || now != was || two != sizes || blur.is_some()) {
+            self.edit_selected_with(r, |c, id, t| {
+                if let Some(n) = c.node_mut(id) {
+                    n.follow(t, &was, &now);
+                    if let Some(two) = two.filter(|_| two != sizes) {
+                        n.use_sizes(two);
+                    }
+                    n.shutter = blur.unwrap_or(n.shutter);
+                }
+                if place {
+                    c.reset_clip_fx(FxPart::Transform);
+                }
+            });
         }
         if stop && let Some(j) = &self.track_job {
             j.stop.store(true, Ordering::Relaxed);
@@ -1533,6 +1579,7 @@ impl App {
             let n = to_n(p);
             let frame = self.clip_fps(r).time_of(1);
             let mut comp = orig.clone();
+            let mut moved = None;
             if let Some(node) = comp.node_mut(sel) {
                 // Centres go through `edit_at` so an animated centre gets a key here.
                 let mut edited = node.op_at(kt).into_owned();
@@ -1569,6 +1616,7 @@ impl App {
                     }
                     _ => {}
                 }
+                moved = Some((node.op_at(kt).into_owned(), edited.clone()));
                 node.edit_at(kt, edited);
                 match (&mut node.op, h) {
                     (Op::Tracker(p), Handle::Center) => {
@@ -1590,6 +1638,9 @@ impl App {
             }
             if comp != orig {
                 self.set_comp(r, comp);
+                if let Some((was, now)) = moved.filter(|m| matches!(m.0, Op::Inspector(_))) {
+                    self.edit_selected_with(r, |c, id, t| c.node_mut(id).into_iter().for_each(|n| n.follow(t, &was, &now)));
+                }
             }
         }
         if !ui.input(|i| i.pointer.any_down()) {

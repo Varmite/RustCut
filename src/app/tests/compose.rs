@@ -372,6 +372,17 @@ fn a_box_in_the_viewer_moves_clips_and_titles() {
     assert_eq!(r.app.undo.len(), undo + 3);
     (0..3).for_each(|_| r.app.undo());
     assert_eq!(fx(&r), None);
+    // With another clip selected too, both move.
+    r.app.split_at(SEC);
+    let second = ClipRef { start: SEC, ..CLIP };
+    r.app.selection = vec![CLIP, second];
+    r.step(vec![]);
+    let undo = r.app.undo.len();
+    r.drag(pic.center() + vec2(30.0, 20.0), pic.center() + vec2(30.0, 20.0) + pic.size() * 0.1);
+    let other = r.app.comp_of(second).nodes.iter().find_map(|n| if let Op::Inspector(f) = &n.op { Some(f.xform.clone()) } else { None });
+    assert!(fx(&r).is_some_and(|x| (x.center[0] - 0.6).abs() < 0.01) && other == fx(&r) && r.app.undo.len() == undo + 1, "{other:?}");
+    (0..2).for_each(|_| r.app.undo());
+    r.app.selection = vec![CLIP];
 
     // A title: its text, not the picture.
     let mut c = Comp::new();

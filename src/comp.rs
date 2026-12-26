@@ -1587,6 +1587,32 @@ impl Node {
         }
     }
 
+    /// It does the same to a picture before it's moved as after.
+    fn anywhere(&self) -> bool {
+        matches!(self.op, Op::Stretch { .. } | Op::ColorCorrect { .. } | Op::ColorSpace(_) | Op::Invert) && self.inputs.iter().skip(1).all(Option::is_none)
+    }
+
+    /// Take over what an edit changed in another clip's Inspector transform (`was` to `now`), and leave the rest as it is.
+    pub fn follow(&mut self, t: i64, was: &Op, now: &Op) {
+        let (Op::Inspector(a), Op::Inspector(b)) = (was, now) else { return };
+        let old = was.values();
+        let changed: Vec<_> = now.values().into_iter().filter(|v| PLACING.contains(&v.0) && !old.contains(v)).collect();
+        if changed.iter().any(|v| v.0.starts_with("Size") || v.0 == "Aspect") {
+            self.use_sizes(b.xform.sizes.is_some());
+        }
+        let mut op = self.op_at(t).into_owned();
+        changed.iter().for_each(|&(name, v)| op.set(name, v));
+        if let Some(x) = op.xform_mut() {
+            if a.xform.flip_h != b.xform.flip_h {
+                x.flip_h = b.xform.flip_h;
+            }
+            if a.xform.flip_v != b.xform.flip_v {
+                x.flip_v = b.xform.flip_v;
+            }
+        }
+        self.edit_at(t, op);
+    }
+
     /// Store an edit of the settings shown at `t`: a changed animated value becomes a key at `t`,
     /// everything else becomes the new setting.
     pub fn edit_at(&mut self, t: i64, mut edited: Op) {
@@ -2166,7 +2192,7 @@ impl Comp {
     }
 
     /// The Inspector and what comes after it, first to last, if the Inspector moves the picture and all the others only
-    /// move or fade it.
+    /// move or fade it, or do the same wherever it is (`anywhere`).
     fn placed(&self) -> Option<Vec<&Node>> {
         let (mut all, mut id) = (Vec::new(), self.node(self.output()?)?.inputs[0]);
         while all.len() < 64 {
@@ -2178,8 +2204,9 @@ impl Comp {
                     all.reverse();
                     return (!f.xform.is_still() || PLACING.iter().any(|k| n.anim.contains_key(*k))).then_some(all);
                 }
-                Op::Transform(_) | Op::Fade(_) if n.off => {}
+                _ if n.off => {}
                 Op::Transform(_) | Op::Fade(_) => all.push(n),
+                _ if n.anywhere() => all.push(n),
                 _ => return None,
             }
         }
@@ -2195,14 +2222,24 @@ impl Comp {
     /// of inside the clip's own. None if it doesn't move it.
     pub fn render_placed(&self, (w, h): (usize, usize), pics: Vec<Pic>, now: i64, t: i64, out: (usize, usize)) -> Option<Img> {
         let nodes = self.placed()?;
-        let op = nodes[0].op_at(t);
+        // Behind a Time Stretcher, things are where they were at the moment it shows.
+        let time = |n: &Node| nodes.iter().rev().take_while(|m| m.id != n.id).fold(t, |t, m| self.moment(m, t));
+        let op = nodes[0].op_at(time(nodes[0]));
         let (Some(i), Op::Inspector(f)) = (nodes[0].inputs[0].filter(|&i| self.gives(i, 0)), &*op) else { return Some(Img::new(out.0, out.1)) };
-        let mut src = cropped(self.render_with((w, h), pics, now, t, Some(i)), f);
+        // What doesn't mind where the picture is comes first, on the clip's own frame.
+        let (mut own, mut last) = (std::borrow::Cow::Borrowed(self), i);
+        for n in nodes.iter().filter(|n| n.anywhere()) {
+            if let Some(m) = own.to_mut().node_mut(n.id) {
+                m.inputs[0] = Some(last);
+            }
+            last = n.id;
+        }
+        let mut src = cropped(own.render_with((w, h), pics, now, t, Some(last)), f);
         let spot = Spot::fit((w, h), out);
-        let moves: Vec<&Node> = nodes.iter().copied().filter(|n| !matches!(n.op, Op::Fade(_))).collect();
+        let moves: Vec<&Node> = nodes.iter().copied().filter(|n| !matches!(n.op, Op::Fade(_)) && !n.anywhere()).collect();
         // `k`: how far through each one's exposure.
         let at = |k: f64, (sw, sh): (usize, usize)| {
-            let all = moves.iter().fold(IDENTITY, |m, n| mul(&self.placement(n, if n.shutter > 0 { n.open(t, k) } else { t }, w, h).0, &m));
+            let all = moves.iter().fold(IDENTITY, |m, n| mul(&self.placement(n, if n.shutter > 0 { n.open(time(n), k) } else { time(n) }, w, h).0, &m));
             let frame = [spot.w as f64, 0., spot.x as f64 - 0.5, 0., spot.h as f64, spot.y as f64 - 0.5, 0., 0., 1.];
             mul(&frame, &mul(&all, &invert(&track::to_pixels(sw, sh)).unwrap()))
         };
@@ -2214,7 +2251,7 @@ impl Comp {
         }
         let size = (src.w, src.h);
         let mut img = if moves.iter().any(|n| n.shutter > 0) { motion::expose_onto(src, |k| at(k, size), out, Edge::Clear) } else { motion::onto(&src, &at(0.5, size), out, Edge::Clear) };
-        let fade: f32 = nodes.iter().map(|n| if let Op::Fade(f) = n.op { crate::timeline::fade_gain(t, f) } else { 1.0 }).product();
+        let fade: f32 = nodes.iter().map(|n| if let Op::Fade(f) = n.op { crate::timeline::fade_gain(time(n), f) } else { 1.0 }).product();
         if fade < 1.0 {
             par_rows(&mut img.px, out.0, |_, row| row.iter_mut().for_each(|p| *p = p.map(|c| c * fade)));
         }
@@ -3414,6 +3451,17 @@ mod tests {
             if size > 1.0 {
                 assert!(covered(&new) as f32 > covered(&boxed) as f32 * 1.1, "{size}: {} {}", covered(&new), covered(&boxed));
             }
+            // After the Inspector: a Time Stretcher showing this moment all the time, one that's off, and a colour node.
+            let mut slow = c.clone();
+            let count = Count { from: 0, last: SEC, fps: (30, 1) };
+            let frame = t as f32 * 30.0 / SEC as f32;
+            for (op, off) in [(Op::Stretch { frame, fill: Fill::Nearest, count: Some(count) }, false), (Op::Blur { size: [9.0; 2], lock: true }, true), (Op::Invert, false), (Op::Invert, false)] {
+                let n = slow.add(op, [0.0; 2]);
+                slow.node_mut(n).unwrap().off = off;
+                slow.insert_after(id, n);
+            }
+            let slowed = slow.render_placed((w, h), pics(t), SEC, SEC, out).expect("still scaled as a whole");
+            assert!(slowed.px.iter().zip(&new.px).all(|(a, b)| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3)), "{size}");
             same(&new.graded(&window, spot, t), &old.graded(&window, Spot::all(w, h), t).fit(out.0, out.1), "window");
         }
     }

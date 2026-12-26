@@ -287,7 +287,7 @@ impl App {
         }
         ui.painter().hline(ui.clip_rect().x_range(), row.bottom() + 1.0, Stroke::new(1.0, LINE));
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            self.selection_note(ui);
+            self.selection_note(ui, tab);
             match (&clip, tab) {
                 (Some((r, _)), 0..=2) => self.clip_controls(ui, *r, tab),
                 _ => self.file_info(ui, media, clip.as_ref()),
@@ -744,8 +744,13 @@ impl App {
         ui.add(egui::Label::new(RichText::new(m.path.display().to_string()).weak().small()).wrap());
     }
 
-    fn selection_note(&self, ui: &mut egui::Ui) {
-        if self.selection.len() > 1 {
+    fn selection_note(&self, ui: &mut egui::Ui, tab: usize) {
+        let first = self.selection.first().map_or_else(Vec::new, |&r| self.timeline.with_links(r)).into_iter().find(|r| r.kind == Kind::Video);
+        let others = first.filter(|_| tab == 0).map_or(0, |r| self.selected_with(r).len());
+        if others > 0 {
+            ui.weak(format!("{} clips selected: Transform changes them all", others + 1));
+            ui.add_space(4.0);
+        } else if self.selection.len() > 1 {
             ui.weak(format!("{} clips selected: these settings are the first one's", self.selection.len()));
             ui.add_space(4.0);
         }

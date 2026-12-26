@@ -846,6 +846,12 @@ fn zooming_a_tall_clip_fills_the_bars() {
     f.xform.size = 2.0;
     r.app.set_comp(clip, comp);
     assert_eq!(colours(&r), "-rrbb-");
+    // A Time Stretcher after that doesn't cut it off at its own frame.
+    let mut comp = r.app.comp_of(clip);
+    let slow = comp.add(crate::comp::Op::Stretch { frame: 0.0, fill: crate::flow::Fill::Flow, count: None }, [0.0; 2]);
+    comp.insert_after(id, slow);
+    r.app.set_comp(clip, comp);
+    assert_eq!(colours(&r), "-rrbb-");
     // With a fade as well.
     r.app.timeline.get_mut(clip).unwrap().fade_in = SEC / 2;
     assert_eq!(colours(&r), "-rrbb-");
@@ -925,6 +931,65 @@ fn a_clip_is_sized_by_size_and_aspect_or_by_x_and_y() {
     r.find("Size Y");
     r.click_text("Use size and aspect");
     assert!(r.app.output_program() == before, "there and back");
+}
+
+#[test]
+fn a_transform_change_reaches_every_selected_clip() {
+    let mut r = rig("transform-all");
+    for i in 0..4 {
+        put(&mut r, 0, i * 2, (0, 2), 0, 0);
+    }
+    let clips: Vec<ClipRef> = (0..4).map(|i| r.app.timeline.at(Kind::Video, 0, i * 2 * SEC).unwrap()).collect();
+    let xform = |r: &Rig, i: usize| {
+        let mut c = r.app.comp_of(clips[i]);
+        let id = c.inspector();
+        c.node_mut(id).unwrap().op.xform_mut().unwrap().clone()
+    };
+    // The second is turned, sized by X and Y and has a moving position; the last isn't selected.
+    let mut c = r.app.comp_of(clips[1]);
+    let id = c.inspector();
+    let n = c.node_mut(id).unwrap();
+    n.op.xform_mut().unwrap().angle = 20.0;
+    n.op.xform_mut().unwrap().sizes = Some([3.0, 2.0]);
+    n.toggle_key("Center X", SEC);
+    r.app.set_comp(clips[1], c);
+    r.app.selection = clips[..3].to_vec();
+    r.step(vec![]);
+    r.step(vec![]);
+    let (steps, before) = (r.app.undo.len(), r.app.timeline.clone());
+    r.find("3 clips selected: Transform changes them all");
+    r.click_text("Flip horizontal");
+    assert_eq!([0, 1, 2, 3].map(|i| xform(&r, i).flip_h), [true, true, true, false]);
+    assert_eq!((xform(&r, 1).angle, xform(&r, 1).sizes, r.app.undo.len()), (20.0, Some([3.0, 2.0]), steps + 1), "only what changed, in one step");
+    let type_in = |r: &mut Rig, name: &str, was: &str, new: &str| {
+        let label = r.find(name);
+        let at = r.find_all(was).into_iter().filter(|p| p.x > label.x).min_by(|a, b| (a.y - label.y).abs().total_cmp(&(b.y - label.y).abs())).unwrap();
+        r.drag(at, at);
+        key(r, Key::A, Modifiers::COMMAND);
+        r.step(vec![egui::Event::Text(new.into())]);
+        key(r, Key::Enter, Modifiers::NONE);
+        r.step(vec![]);
+    };
+    // A size: the second one goes by size and aspect then, and keeps its aspect.
+    type_in(&mut r, "Size", "1.000", "2");
+    let size = |r: &Rig, i: usize| (xform(r, i).size, xform(r, i).aspect);
+    assert_eq!([0, 1, 2, 3].map(|i| size(&r, i)), [(2.0, 1.0), (2.0, 1.5), (2.0, 1.0), (1.0, 1.0)]);
+    assert_eq!(xform(&r, 1).angle, 20.0);
+    // A position: where it moves already, that's a key.
+    type_in(&mut r, "Position X", "0.500", "0.25");
+    let keys = r.app.comp_of(clips[1]).node(id).unwrap().anim["Center X"].keys.iter().map(|k| (k.t, k.v)).collect::<Vec<_>>();
+    assert_eq!(keys, [(0, 0.25), (SEC, 0.5)]);
+    assert_eq!([0, 2, 3].map(|i| xform(&r, i).center), [[0.25, 0.5], [0.25, 0.5], [0.5, 0.5]]);
+    // The switch goes for all as well. On another page only the clip worked on changes.
+    r.click_text("Use size and aspect");
+    assert_eq!([0, 1, 2, 3].map(|i| xform(&r, i).sizes), [Some([2.0, 2.0]), Some([3.0, 2.0]), Some([2.0, 2.0]), None]);
+    r.app.page = Page::Compose;
+    assert!(r.app.selected_with(clips[0]).is_empty());
+    r.app.page = Page::Edit;
+    while r.app.undo.len() > steps {
+        r.app.undo();
+    }
+    assert!(r.app.timeline == before);
 }
 
 #[test]
