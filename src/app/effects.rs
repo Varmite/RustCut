@@ -689,7 +689,9 @@ impl App {
             let end = t - c.start > c.end() - t;
             self.set_cut(self.edge(r, end), item.name);
         } else {
-            self.add_effect(&[r], i);
+            // On one of the selected clips, it's for all of them.
+            let refs: Vec<ClipRef> = std::iter::once(r).chain(self.selected_with(r)).collect();
+            self.add_effect(&refs, i);
         }
     }
 

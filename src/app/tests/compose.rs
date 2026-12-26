@@ -134,6 +134,17 @@ fn added_nodes_wire_themselves_up() {
     for a in &c.nodes {
         assert!(c.nodes.iter().all(|b| a.id == b.id || (a.pos[0] - b.pos[0]).abs() >= 144.0 || (a.pos[1] - b.pos[1]).abs() >= 24.0), "{} lies on another node", a.name);
     }
+    // The Edit page's own step stays last.
+    let mut own = c.clone();
+    let last = own.inspector();
+    let blur = Op::catalog().into_iter().find(|(_, op)| op.label() == "Blur").unwrap().1;
+    for (op, sel) in [(blur, id(&own, "MediaOut")), (Op::Text(Default::default()), last)] {
+        crate::app::compose::add_node(&mut own, op, Some(sel), [0.0; 2]);
+    }
+    let name = |i: Option<u32>| i.and_then(|i| own.node(i)).map(|n| n.name.as_str());
+    let merge = own.node(last).unwrap().inputs[0];
+    assert_eq!((own.node(id(&own, "MediaOut")).unwrap().inputs[0], name(merge)), (Some(last), Some("Merge2")));
+    assert_eq!(name(own.node(merge.unwrap()).unwrap().inputs[0]), Some("Blur1"));
     // By hand: a loose Background's output onto Text's output.
     let mut c = comp(&r);
     c.add(Op::Background { color: [1.0; 4] }, [600.0, 240.0]);

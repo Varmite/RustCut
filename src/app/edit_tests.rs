@@ -26,6 +26,34 @@ fn put(r: &mut Rig, media: usize, at: i64, src: (i64, i64), v: usize, a: usize) 
     assert!(r.app.place_media(media, src.0 * SEC, src.1 * SEC, at * SEC, false, Some(v), Some(a)), "{}", r.app.status);
 }
 
+/// Scroll the inspector down until `text` shows.
+fn scroll_to(r: &mut Rig, text: &str) {
+    for _ in 0..30 {
+        if !r.find_all(text).is_empty() {
+            return;
+        }
+        wheel(r, Modifiers::NONE, egui::pos2(1500.0, 400.0), -60.0);
+    }
+    panic!("no {text:?} in the inspector");
+}
+
+/// Type a value into the inspector, where `was` is shown beside `name`.
+fn type_in(r: &mut Rig, name: &str, was: &str, new: &str) {
+    scroll_to(r, name);
+    let y = r.find(name).y;
+    if y > 400.0 {
+        wheel(r, Modifiers::NONE, egui::pos2(1500.0, 400.0), 300.0 - y); // its value may still be under the edge
+    }
+    let label = r.find(name);
+    let at = r.find_all(was).into_iter().filter(|p| p.x > label.x && (p.y - label.y).abs() < 8.0).min_by(|a, b| a.x.total_cmp(&b.x));
+    let at = at.unwrap_or_else(|| panic!("{name} doesn't say {was}"));
+    r.drag(at, at);
+    key(r, Key::A, Modifiers::COMMAND);
+    r.step(vec![egui::Event::Text(new.into())]);
+    key(r, Key::Enter, Modifiers::NONE);
+    r.step(vec![]);
+}
+
 /// A track's clips: pool item, start and end in seconds.
 fn row(r: &Rig, kind: Kind, track: usize) -> Vec<(usize, f64, f64)> {
     let s = |t: i64| (t as f64 / SEC as f64 * 1000.0).round() / 1000.0;
@@ -957,32 +985,36 @@ fn a_transform_change_reaches_every_selected_clip() {
     r.step(vec![]);
     r.step(vec![]);
     let (steps, before) = (r.app.undo.len(), r.app.timeline.clone());
-    r.find("3 clips selected: Transform changes them all");
+    r.find("3 clips selected: changes go to all but shake and stabilization");
     r.click_text("Flip horizontal");
     assert_eq!([0, 1, 2, 3].map(|i| xform(&r, i).flip_h), [true, true, true, false]);
     assert_eq!((xform(&r, 1).angle, xform(&r, 1).sizes, r.app.undo.len()), (20.0, Some([3.0, 2.0]), steps + 1), "only what changed, in one step");
-    let type_in = |r: &mut Rig, name: &str, was: &str, new: &str| {
-        let label = r.find(name);
-        let at = r.find_all(was).into_iter().filter(|p| p.x > label.x).min_by(|a, b| (a.y - label.y).abs().total_cmp(&(b.y - label.y).abs())).unwrap();
-        r.drag(at, at);
-        key(r, Key::A, Modifiers::COMMAND);
-        r.step(vec![egui::Event::Text(new.into())]);
-        key(r, Key::Enter, Modifiers::NONE);
-        r.step(vec![]);
-    };
     // A size: the second one goes by size and aspect then, and keeps its aspect.
     type_in(&mut r, "Size", "1.000", "2");
     let size = |r: &Rig, i: usize| (xform(r, i).size, xform(r, i).aspect);
     assert_eq!([0, 1, 2, 3].map(|i| size(&r, i)), [(2.0, 1.0), (2.0, 1.5), (2.0, 1.0), (1.0, 1.0)]);
     assert_eq!(xform(&r, 1).angle, 20.0);
     // A position: where it moves already, that's a key.
-    type_in(&mut r, "Position X", "0.500", "0.25");
+    // It's shown in the timeline's pixels from the middle; a quarter to the left here.
+    let quarter = r.app.clip_size(clips[0])[0] / 4.0;
+    type_in(&mut r, "Position X", "0", &format!("-{quarter}"));
     let keys = r.app.comp_of(clips[1]).node(id).unwrap().anim["Center X"].keys.iter().map(|k| (k.t, k.v)).collect::<Vec<_>>();
     assert_eq!(keys, [(0, 0.25), (SEC, 0.5)]);
     assert_eq!([0, 2, 3].map(|i| xform(&r, i).center), [[0.25, 0.5], [0.25, 0.5], [0.5, 0.5]]);
     // The switch goes for all as well. On another page only the clip worked on changes.
     r.click_text("Use size and aspect");
     assert_eq!([0, 1, 2, 3].map(|i| xform(&r, i).sizes), [Some([2.0, 2.0]), Some([3.0, 2.0]), Some([2.0, 2.0]), None]);
+    // So do the clip's other settings.
+    let fx = |r: &Rig, i: usize| {
+        let mut c = r.app.comp_of(clips[i]);
+        let id = c.inspector();
+        let crate::comp::Op::Inspector(f) = c.node(id).unwrap().op.clone() else { unreachable!() };
+        (f.crop[0], f.opacity)
+    };
+    type_in(&mut r, "Crop Left", "0", &quarter.to_string());
+    assert_eq!([0, 1, 2, 3].map(|i| fx(&r, i).0), [0.25, 0.25, 0.25, 0.0]);
+    type_in(&mut r, "Opacity", "100.0", "40");
+    assert_eq!([0, 1, 2, 3].map(|i| fx(&r, i).1), [0.4, 0.4, 0.4, 1.0]);
     r.app.page = Page::Compose;
     assert!(r.app.selected_with(clips[0]).is_empty());
     r.app.page = Page::Edit;
@@ -990,6 +1022,46 @@ fn a_transform_change_reaches_every_selected_clip() {
         r.app.undo();
     }
     assert!(r.app.timeline == before);
+}
+
+/// Volume, speed and dropped effects, too; a clip that isn't selected keeps its own.
+#[test]
+fn sound_speed_and_effects_reach_every_selected_clip() {
+    let mut r = rig("settings-all");
+    for i in 0..3 {
+        put(&mut r, 0, i * 3, (0, 2), 0, 0);
+    }
+    let of = |r: &Rig, k: Kind| r.app.timeline.tracks(k)[0].clips.iter().map(|c| ClipRef { kind: k, track: 0, start: c.start }).collect::<Vec<_>>();
+    let sounds = of(&r, Kind::Audio);
+    r.app.selection = sounds[..2].to_vec();
+    r.app.panels.inspector_tab = 1;
+    r.step(vec![]);
+    r.step(vec![]);
+    let steps = r.app.undo.len();
+    r.find("2 clips selected: volume, pan and speed go to all");
+    type_in(&mut r, "Volume (dB)", "0.00", "-12");
+    assert_eq!(r.app.timeline.audio[0].clips.iter().map(|c| c.volume).collect::<Vec<_>>(), [-12.0, -12.0, 0.0]);
+    assert_eq!(r.app.undo.len(), steps + 1);
+    // One already plays at half speed: turning round keeps that. The clips stay selected as they move.
+    let pictures = of(&r, Kind::Video);
+    r.app.change_speed(&pictures[1..2], 0.5);
+    let pictures = of(&r, Kind::Video);
+    r.app.selection = pictures[..2].to_vec();
+    r.app.panels.inspector_tab = 0;
+    let speeds = |r: &Rig| r.app.timeline.video[0].clips.iter().map(|c| c.rate.speed).collect::<Vec<_>>();
+    for (i, want) in [[-1.0, -0.5, 1.0], [-2.0, -2.0, 1.0]].into_iter().enumerate() {
+        r.step(vec![]);
+        scroll_to(&mut r, "Play backwards");
+        if i == 0 { r.click_text("Play backwards") } else { type_in(&mut r, "Speed (%)", "100.0", "200") }
+        assert_eq!(speeds(&r), want);
+        assert_eq!(r.app.selection, of(&r, Kind::Video)[..2]);
+    }
+    // An effect let go on one of them is for both.
+    let i = super::effects::library().iter().position(|x| x.name == "Sepia").unwrap();
+    let at = r.app.selection[1];
+    r.app.drop_effect(i, Some(at), None, at.start);
+    let effects = r.app.timeline.video[0].clips.iter().map(|c| c.comp.as_ref().is_some_and(|c| c.nodes.iter().any(|n| matches!(n.op, crate::comp::Op::Fx(_))))).collect::<Vec<_>>();
+    assert_eq!(effects, [true, true, false]);
 }
 
 #[test]

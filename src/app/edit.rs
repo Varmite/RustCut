@@ -362,8 +362,18 @@ impl App {
             }
             if new != *c {
                 self.look_before.get_or_insert_with(|| self.timeline.clone()); // one undo step per drag
+                let (pan, new_pan, now) = (c.pan, new.pan, self.timeline_mon.playhead);
                 if let Some(c) = self.timeline.get_mut(a) {
                     *c = new;
+                }
+                for r in self.selected_with(a) {
+                    let Some(c) = self.timeline.get_mut(r) else { continue };
+                    if vol != was {
+                        c.set_volume((c.src_in + now - c.start).clamp(c.src_in, (c.src_out - 1).max(c.src_in)), vol);
+                    }
+                    if new_pan != pan {
+                        c.pan = new_pan;
+                    }
                 }
             }
             self.clean_ui(ui, a);
@@ -390,8 +400,10 @@ impl App {
         });
         if new != old {
             self.look_before.get_or_insert_with(|| self.timeline.clone());
-            if let Some(c) = self.timeline.get_mut(r) {
-                c.blend = new;
+            for r in self.selected_with(r).into_iter().chain([r]) {
+                if let Some(c) = self.timeline.get_mut(r) {
+                    c.blend = new;
+                }
             }
         }
     }
@@ -428,6 +440,7 @@ impl App {
         let (mut percent, mut back) = (if frozen { 100.0 } else { (old.abs() * 100.0) as f32 }, old < 0.0);
         let reset = super::widgets::section_head(ui, "Speed", "Normal speed, forwards");
         let shown = percent;
+        let refs: Vec<ClipRef> = self.selected_with(r).into_iter().chain([r]).collect();
         if frozen {
             ui.weak("Frozen on one frame. Reset plays it again.");
         } else if ramp {
@@ -453,14 +466,21 @@ impl App {
         }
         ui.checkbox(&mut self.prefs.ripple_speed, "Move the clips after it").on_hover_text("Otherwise a clip that gets longer stops at the next one");
         if !frozen && r.kind == Kind::Video && ui.add(egui::Button::new("Freeze Frame").shortcut_text(self.keymap.label("freeze"))).on_hover_text("Hold the frame at the playhead for the whole clip").clicked() {
-            self.freeze_clips(&[r]);
+            self.freeze_clips(&refs);
         } else if reset {
-            self.change_speed(&[r], 1.0);
+            self.change_speed(&refs, 1.0);
         } else if !ramp && (percent != shown || back != (old < 0.0)) {
             // From how it was when the drag began, so the clip doesn't lose anything on the way.
-            let speed = percent as f64 / 100.0 * if back { -1.0 } else { 1.0 };
-            let base = self.look_before.get_or_insert_with(|| self.timeline.clone()).clone();
-            self.timeline = self.with_speed(base, &[r], speed);
+            let (turn, set) = (back != (old < 0.0), (percent != shown).then_some(percent as f64 / 100.0));
+            let now = self.timeline.clone();
+            let base = self.look_before.get_or_insert_with(|| now.clone()).clone();
+            // The selected clips have moved since then. Frozen ones and speed ramps stay as they are.
+            let refs: Vec<ClipRef> = refs.into_iter().filter_map(|r| moved_to(&now, &base, r)).filter(|&r| base.get(r).is_some_and(|c| c.rate.speed != 0.0 && c.rate.points.is_empty())).collect();
+            self.timeline = self.with_speed(base, &refs, |was| {
+                let way = if if turn { back } else { was < 0.0 } { -1.0 } else { 1.0 };
+                set.unwrap_or(was.abs()) * way
+            });
+            self.reselect(&now);
         }
     }
 
@@ -618,13 +638,16 @@ impl App {
         }
         if new != old {
             self.look_before.get_or_insert_with(|| self.timeline.clone());
-            if let Some(c) = self.timeline.get_mut(r) {
-                c.zoom = new;
+            for r in self.selected_with(r).into_iter().chain([r]) {
+                if let Some(c) = self.timeline.get_mut(r) {
+                    c.zoom = new;
+                }
             }
         }
     }
 
-    fn with_speed(&self, mut tl: Timeline, refs: &[ClipRef], speed: f64) -> Timeline {
+    /// `tl` with clips at another speed (`speed`: from the one they have).
+    fn with_speed(&self, mut tl: Timeline, refs: &[ClipRef], speed: impl Fn(f64) -> f64) -> Timeline {
         let (fps, before) = (self.fps(), tl.clone());
         let mut refs: Vec<ClipRef> = refs.iter().copied().filter(|&r| self.has_speed(r)).collect();
         refs.sort_by_key(|r| std::cmp::Reverse(r.start)); // later ones first: the earlier ones move them
@@ -633,6 +656,7 @@ impl App {
             if !done.contains(&r) {
                 done.extend(before.with_links(r));
                 let Some(r) = moved_to(&before, &tl, r) else { continue };
+                let speed = speed(tl.get(r).map_or(1.0, |c| c.rate.speed));
                 tl.set_speed(r, speed, self.prefs.ripple_speed, |m| self.media[m].info.duration, |t| fps.snap(t + fps.time_of(1) / 2));
             }
         }
@@ -642,7 +666,7 @@ impl App {
     /// Play clips at `speed` times normal (negative: backwards), as one undo step.
     pub fn change_speed(&mut self, refs: &[ClipRef], speed: f64) {
         let before = self.timeline.clone();
-        self.timeline = self.with_speed(before.clone(), refs, speed);
+        self.timeline = self.with_speed(before.clone(), refs, |_| speed);
         self.reselect(&before);
         self.commit(before);
     }
@@ -745,10 +769,11 @@ impl App {
     }
 
     fn selection_note(&self, ui: &mut egui::Ui, tab: usize) {
-        let first = self.selection.first().map_or_else(Vec::new, |&r| self.timeline.with_links(r)).into_iter().find(|r| r.kind == Kind::Video);
-        let others = first.filter(|_| tab == 0).map_or(0, |r| self.selected_with(r).len());
+        let (kind, what) = if tab == 0 { (Kind::Video, "changes go to all but shake and stabilization") } else { (Kind::Audio, "volume, pan and speed go to all") };
+        let first = self.selection.first().map_or_else(Vec::new, |&r| self.timeline.with_links(r)).into_iter().find(|r| r.kind == kind);
+        let others = first.filter(|&r| tab < 2 && self.timeline.get(r).is_some_and(|c| !c.caption)).map_or(0, |r| self.selected_with(r).len());
         if others > 0 {
-            ui.weak(format!("{} clips selected: Transform changes them all", others + 1));
+            ui.weak(format!("{} clips selected: {what}", others + 1));
             ui.add_space(4.0);
         } else if self.selection.len() > 1 {
             ui.weak(format!("{} clips selected: these settings are the first one's", self.selection.len()));
@@ -2320,7 +2345,7 @@ impl App {
                     if ramp {
                         self.retime_clips(&timed, |app, tl, r| {
                             let c = tl.get(r).unwrap().rate.clone();
-                            if c.points.is_empty() { app.with_speed(tl, &[r], if now < 0.0 { c.speed.abs() } else { -c.speed.abs() }) } else { app.with_points(tl, r, now >= 0.0, &c.file_points(), c.ease) }
+                            if c.points.is_empty() { app.with_speed(tl, &[r], |was| if now < 0.0 { was.abs() } else { -was.abs() }) } else { app.with_points(tl, r, now >= 0.0, &c.file_points(), c.ease) }
                         });
                         ui.close();
                     } else {

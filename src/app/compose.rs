@@ -121,10 +121,18 @@ fn wire_in(comp: &mut Comp, id: u32, sel: Option<u32>) {
     let to = sel.filter(|&s| if shape { comp.node(s).and_then(mask).is_some() } else { !op.inputs().is_empty() || !comp.is_shape(s) });
     let Some(n) = to.and_then(|s| comp.node(s)) else { return };
     let (s, mask, generator) = (n.id, mask(n), op.inputs().is_empty());
+    // The Edit page's crop and position come last: the new node works on the picture before them.
+    let before = n.inputs.first().copied().flatten().filter(|_| matches!(n.op, Op::Inspector(_)));
     let at = comp.free_spot(id, [snap(n.pos[0] + if generator { 0.0 } else { 24.0 }), snap(n.pos[1] + 72.0)]);
     comp.node_mut(id).unwrap().pos = at;
     if shape {
         comp.connect(id, s, mask.unwrap_or(0));
+    } else if let Some(src) = before {
+        if generator {
+            comp.merge_into(id, src, s, 0);
+        } else {
+            comp.insert_into(id, src, s, 0);
+        }
     } else if generator {
         comp.merge_over(s, id);
     } else {
@@ -935,28 +943,30 @@ impl App {
         self.inspect_node(ui, r, orig, id);
     }
 
-    /// The other selected clips with a picture, which a change of `r`'s transform on the Edit page changes too.
+    /// The other selected clips of `r`'s kind, which a change of `r` in the inspector changes too (not on Compose and Color).
     pub(super) fn selected_with(&self, r: ClipRef) -> Vec<ClipRef> {
         let mut all: Vec<ClipRef> = Vec::new();
         for c in self.selection.iter().flat_map(|&s| self.timeline.with_links(s)) {
-            if c.kind == Kind::Video && !all.contains(&c) && self.timeline.get(c).is_some_and(|c| !c.caption) {
+            if c.kind == r.kind && !all.contains(&c) && self.timeline.get(c).is_some_and(|c| !c.caption) {
                 all.push(c);
             }
         }
-        if self.page != super::Page::Edit || !all.contains(&r) {
+        if !matches!(self.page, super::Page::Edit | super::Page::Sound) || !all.contains(&r) {
             return Vec::new();
         }
         all.retain(|c| *c != r);
         all
     }
 
-    /// `edit` the Inspector node (its id, and the time of its keys at the playhead) of those clips.
-    fn edit_selected_with(&mut self, r: ClipRef, edit: impl Fn(&mut crate::comp::Comp, u32, i64)) {
+    /// `edit` the Inspector node of those clips: its id, the time of its keys at the playhead, and `Node::follow`'s `k`.
+    fn edit_selected_with(&mut self, r: ClipRef, edit: impl Fn(&mut crate::comp::Comp, u32, i64, [f32; 2])) {
+        let [w, h] = self.clip_size(r);
         for c in self.selected_with(r) {
+            let own = self.clip_size(c);
             let mut comp = self.comp_of(c);
             let id = comp.inspector();
             let (was, t) = (comp.clone(), self.key_time(c, &comp.node(id).unwrap().op, self.timeline_mon.playhead));
-            edit(&mut comp, id, t);
+            edit(&mut comp, id, t, [w / own[0].max(1.0), h / own[1].max(1.0)]);
             if comp != was {
                 self.set_comp(c, comp);
             }
@@ -1211,6 +1221,7 @@ impl App {
         let defaults = op.default_values();
         let sizes = op.xform_mut().map(|x| x.sizes.is_some());
         let mut two = sizes;
+        let own = self.clip_size(r);
         for p in op.params() {
             if let ("Size" | "Size X", Some(two)) = (p.name, &mut two) {
                 ui.horizontal(|ui| {
@@ -1267,7 +1278,22 @@ impl App {
                     ui.add(egui::DragValue::new(p.value).speed(0.2).range(p.range).max_decimals(2)).on_hover_text("Drag, or click to type");
                     return;
                 }
-                dial(ui, label, p.value, p.range, log, default);
+                // The Inspector shows the timeline's pixels, counted from the middle and upwards, and percent.
+                let (mid, k) = match p.name {
+                    "Center X" if clip_fx => (0.5, own[0]),
+                    "Center Y" if clip_fx => (0.5, -own[1]),
+                    "Crop Left" | "Crop Right" if clip_fx => (0.0, own[0]),
+                    "Crop Top" | "Crop Bottom" if clip_fx => (0.0, own[1]),
+                    "Opacity" if clip_fx => (0.0, 100.0),
+                    _ => (0.0, 1.0),
+                };
+                let show = |v: f32| (v - mid) * k + 0.0; // + 0.0: no "-0"
+                let (a, b, mut v) = (show(*p.range.start()), show(*p.range.end()), show(*p.value));
+                let shown = v;
+                dial(ui, label, &mut v, a.min(b)..=a.max(b), log, show(default));
+                if v != shown {
+                    *p.value = mid + v / k;
+                }
             });
         }
         if op.inputs() == ["Mask"] && node.inputs[0].is_some() {
@@ -1308,18 +1334,17 @@ impl App {
         if comp != orig {
             self.set_comp(r, comp);
         }
-        let place = reset == Some(FxPart::Transform);
-        if clip_fx && (place || now != was || two != sizes || blur.is_some()) {
-            self.edit_selected_with(r, |c, id, t| {
+        if clip_fx && (reset.is_some() || now != was || two != sizes || blur.is_some()) {
+            self.edit_selected_with(r, |c, id, t, k| {
                 if let Some(n) = c.node_mut(id) {
-                    n.follow(t, &was, &now);
+                    n.follow(t, &was, &now, k);
                     if let Some(two) = two.filter(|_| two != sizes) {
                         n.use_sizes(two);
                     }
                     n.shutter = blur.unwrap_or(n.shutter);
                 }
-                if place {
-                    c.reset_clip_fx(FxPart::Transform);
+                if let Some(part) = reset {
+                    c.reset_clip_fx(part);
                 }
             });
         }
@@ -1639,7 +1664,7 @@ impl App {
             if comp != orig {
                 self.set_comp(r, comp);
                 if let Some((was, now)) = moved.filter(|m| matches!(m.0, Op::Inspector(_))) {
-                    self.edit_selected_with(r, |c, id, t| c.node_mut(id).into_iter().for_each(|n| n.follow(t, &was, &now)));
+                    self.edit_selected_with(r, |c, id, t, k| c.node_mut(id).into_iter().for_each(|n| n.follow(t, &was, &now, k)));
                 }
             }
         }

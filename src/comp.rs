@@ -1592,16 +1592,25 @@ impl Node {
         matches!(self.op, Op::Stretch { .. } | Op::ColorCorrect { .. } | Op::ColorSpace(_) | Op::Invert) && self.inputs.iter().skip(1).all(Option::is_none)
     }
 
-    /// Take over what an edit changed in another clip's Inspector transform (`was` to `now`), and leave the rest as it is.
-    pub fn follow(&mut self, t: i64, was: &Op, now: &Op) {
+    /// Take over what an edit changed in another clip's Inspector (`was` to `now`), and leave the rest as it is.
+    /// `k`: how much wider and higher that clip is than this one, so a move or crop is as many pixels here.
+    pub fn follow(&mut self, t: i64, was: &Op, now: &Op, k: [f32; 2]) {
         let (Op::Inspector(a), Op::Inspector(b)) = (was, now) else { return };
         let old = was.values();
-        let changed: Vec<_> = now.values().into_iter().filter(|v| PLACING.contains(&v.0) && !old.contains(v)).collect();
+        let changed: Vec<_> = now.values().into_iter().filter(|v| !old.contains(v)).collect();
         if changed.iter().any(|v| v.0.starts_with("Size") || v.0 == "Aspect") {
             self.use_sizes(b.xform.sizes.is_some());
         }
         let mut op = self.op_at(t).into_owned();
-        changed.iter().for_each(|&(name, v)| op.set(name, v));
+        for &(name, v) in &changed {
+            op.set(name, match name {
+                "Center X" => 0.5 + (v - 0.5) * k[0],
+                "Center Y" => 0.5 + (v - 0.5) * k[1],
+                "Crop Left" | "Crop Right" => (v * k[0]).min(1.0),
+                "Crop Top" | "Crop Bottom" => (v * k[1]).min(1.0),
+                _ => v,
+            });
+        }
         if let Some(x) = op.xform_mut() {
             if a.xform.flip_h != b.xform.flip_h {
                 x.flip_h = b.xform.flip_h;

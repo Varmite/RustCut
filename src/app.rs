@@ -1516,6 +1516,15 @@ impl App {
         Some(if own { place(vec2(m.info.width as f32, m.info.height as f32), img) } else { img })
     }
 
+    /// How big a clip's picture is on the timeline before it's moved or scaled, in the timeline's pixels.
+    pub fn clip_size(&self, r: ClipRef) -> [f32; 2] {
+        let [w, h] = self.canvas().unwrap_or([1920, 1080]).map(|v| v as f32);
+        let all = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h));
+        let Some(m) = self.timeline.get(r).map(|c| &self.media[c.media]).filter(|m| !is_generator(&m.path) && m.info.has_video()) else { return [w, h] };
+        let place = if self.timeline.fill { crate::monitor::fill } else { crate::monitor::fit };
+        place(vec2(m.info.width as f32, m.info.height as f32), all).size().into()
+    }
+
     pub fn comp_of(&self, r: ClipRef) -> Comp {
         self.timeline.get(r).and_then(|c| c.comp.as_deref().cloned()).unwrap_or_default()
     }
