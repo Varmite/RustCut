@@ -1,8 +1,9 @@
-//! Pictures between two frames, for slow motion: both frames are moved along the picture's own movement (optical flow)
-//! to where things are at that moment, and mixed. What only one of them shows, because something moved over it, comes
-//! from that one alone.
+//! Pictures between two frames, for slow motion and Smooth Cut. The movement between both is found for the whole picture at
+//! once (every place looks for its match, and neighbours have to agree on a price), then carried to the moment wanted, where
+//! both frames are moved to it and mixed. What only one of them shows, because something moved over it, comes from that one.
+//! Everything is weighed, nothing decided pixel by pixel: where it goes wrong the picture gets soft, not torn.
 
-use crate::carry::{Motion, Plane, Planes};
+use crate::carry::{Plane, Planes};
 use crate::comp::{Img, par_chunks, par_rows};
 use crate::player::Frame;
 use serde::{Deserialize, Serialize};
@@ -53,23 +54,30 @@ impl Look for Frame {
 type V = [f32; 2];
 
 /// Movement is known for squares of this many pixels.
-const B: usize = 8;
-/// How many movements are considered for one square.
-const MOST: usize = 4;
+const B: usize = 4;
+/// It's carried to the moment wanted in squares of this many.
+const D: usize = 2;
+/// How far the first search goes each way, in pixels of the small pictures it looks at (about a fifteenth of the height).
+const R: usize = 20;
+const SIDE: usize = 2 * R + 1;
+/// Badly matched: brightness this far off, a pixel.
+const BAD: f32 = crate::carry::BAD;
 
 /// How two frames relate. It holds for every moment between them.
 struct Flow {
-    a: Plane,
-    b: Plane,
-    /// How far each square of the first goes, and of the second went, with how badly that matches.
-    there: Vec<(V, f32)>,
-    back: Vec<(V, f32)>,
-    /// How many squares go along with each of those: the background is usually the larger part of the picture.
-    sizes: [Vec<f32>; 2],
-    /// Matches this bad are nothing to go by: more than the picture's own noise explains.
-    bad: f32,
+    /// For each square of the first where it goes, and of the second where it came from.
+    ways: [Way; 2],
     /// Two different scenes.
     cut: bool,
+    /// It was found on pictures this many times smaller.
+    small: usize,
+}
+
+/// One frame's movement to the other, in squares of `D`.
+struct Way {
+    to: Vec<V>,
+    /// How much each counts where several arrive: what's hidden in the other frame has no match there.
+    sure: Vec<f32>,
 }
 
 /// The picture `k` (0..1) of the way from `a` to `b`, which are the same size.
@@ -79,11 +87,17 @@ pub fn between<T: Look>(a: &T, b: &T, k: f32, fill: Fill) -> Img {
         Fill::Blend => return mix(a, b, k),
         Fill::Flow | Fill::Ai => {}
     }
-    let flow = find(a, b);
+    let flow = find(a, b, 1);
     if flow.cut {
         return between(a, b, k, Fill::Nearest);
     }
     (fill == Fill::Ai).then(|| crate::enhance::between(a, b, k)).flatten().unwrap_or_else(|| flow.at(a, b, k))
+}
+
+/// The picture `k` of the way from the end of one shot to the start of another (Smooth Cut): what's in both moves from its
+/// place in the one to that in the other, the rest fades. `fast`: the movement is looked for on pictures half as big.
+pub fn morph(a: &Img, b: &Img, k: f32, fast: bool) -> Img {
+    find(a, b, if fast { 2 } else { 1 }).at(a, b, k)
 }
 
 fn mix<T: Look>(a: &T, b: &T, k: f32) -> Img {
@@ -99,20 +113,25 @@ fn mix<T: Look>(a: &T, b: &T, k: f32) -> Img {
 }
 
 /// The flow between two pictures: made once, however many moments between them are asked for, by however many threads.
-fn find<T: Look>(a: &T, b: &T) -> Arc<Flow> {
-    let (w, h) = a.size();
+fn find<T: Look>(a: &T, b: &T, small: usize) -> Arc<Flow> {
+    let (fw, fh) = a.size();
+    let (w, h) = (fw.div_ceil(small), fh.div_ceil(small));
     type Kept = Vec<(u64, Arc<OnceLock<Arc<Flow>>>)>;
     static KEPT: Mutex<Kept> = Mutex::new(Vec::new());
     // Not as the eye weighs them: in blue light or under water there would be next to nothing to go by.
     let [la, lb] = [a, b].map(|i| {
         let mut out = vec![0u8; w * h];
         par_chunks(&mut out, w, |y, row| row.iter_mut().enumerate().for_each(|(x, o)| {
-            let p = i.px(y * w + x);
-            *o = ((0.35 * p[0] + 0.35 * p[1] + 0.3 * p[2]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let mut sum = 0.0;
+            for n in 0..small * small {
+                let p = i.px((y * small + n / small).min(fh - 1) * fw + (x * small + n % small).min(fw - 1));
+                sum += 0.35 * p[0] + 0.35 * p[1] + 0.3 * p[2];
+            }
+            *o = ((sum / (small * small) as f32).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         }));
         out
     });
-    let key = [&la, &lb].iter().fold(w as u64, |h, l| l.chunks(8).fold(h, |h, c| (h.rotate_left(5) ^ c.iter().fold(0, |v, b| v << 8 | *b as u64)).wrapping_mul(0x517C_C1B7_2722_0A95)));
+    let key = [&la, &lb].iter().fold((w * 4 + small) as u64, |h, l| l.chunks(8).fold(h, |h, c| (h.rotate_left(5) ^ c.iter().fold(0, |v, b| v << 8 | *b as u64)).wrapping_mul(0x517C_C1B7_2722_0A95)));
     let slot = {
         let mut kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
         let slot = kept.iter().position(|e| e.0 == key).map_or_else(Default::default, |i| kept.remove(i).1);
@@ -120,328 +139,433 @@ fn find<T: Look>(a: &T, b: &T) -> Arc<Flow> {
         kept.truncate(6);
         kept[0].1.clone()
     };
-    slot.get_or_init(|| Arc::new(Flow::new(la, lb, w, h))).clone()
+    slot.get_or_init(|| Arc::new(Flow { small, ..Flow::new(la, lb, w, h) })).clone()
 }
 
 impl Flow {
     fn new(a: Vec<u8>, b: Vec<u8>, w: usize, h: usize) -> Flow {
-        let (mut a, mut b) = (Planes::from_luma(a, w, h), Planes::from_luma(b, w, h));
-        let all = vec![true; w.div_ceil(B) * h.div_ceil(B)];
-        let [there, back] = [(&a, &b), (&b, &a)].map(|(p, q)| even(&p.0[0], &q.0[0], Motion::find(p, q).finer(p, q, &all).to));
-        // What's hidden in the other frame matches something there all the same, but that isn't the way back from it.
-        let (cw, ch) = (w.div_ceil(B), h.div_ceil(B));
-        let both = |one: &[(V, f32)], other: &[(V, f32)]| -> Vec<(V, f32)> {
-            one.iter().enumerate().map(|(i, &(v, off))| {
-                let at = |c: usize, v: f32, n: usize| (c as f32 + v / B as f32).clamp(0.0, (n - 1) as f32);
-                let (x, y) = (at(i % cw, v[0], cw), at(i / cw, v[1], ch));
-                let far = [(x.floor(), y.floor()), (x.ceil(), y.floor()), (x.floor(), y.ceil()), (x.ceil(), y.ceil())].map(|(x, y)| apart(other[y as usize * cw + x as usize].0.map(|v| -v), v)).into_iter().fold(f32::MAX, f32::min);
-                (v, if far < 2.5 + 0.08 * v[0].hypot(v[1]) { off } else { f32::MAX })
-            }).collect()
-        };
-        let (there, back) = (both(&there, &back), both(&back, &there));
-        let mut off: Vec<f32> = there.iter().chain(&back).map(|b| b.1).collect();
-        let mid = off.len() / 2;
-        let noise = *off.select_nth_unstable_by(mid, f32::total_cmp).1;
-        let bad = (2.5 * noise).clamp(9.0, 2.5 * crate::carry::BAD); // at most: half of them may match nothing
-        let cut = off.iter().filter(|o| **o > crate::carry::BAD).count() * 5 > off.len() * 3;
-        let sizes = [groups(&there, bad, cw, ch), groups(&back, bad, cw, ch)];
-        Flow { a: a.0.swap_remove(0), b: b.0.swap_remove(0), there, back, sizes, bad, cut }
+        let (a, b) = (Planes::from_luma(a, w, h), Planes::from_luma(b, w, h));
+        let cells = search(&a, &b);
+        let off = |c: &[(V, f32)]| c.iter().filter(|c| c.1 > BAD).count();
+        let cut = (off(&cells[0]) + off(&cells[1])) * 5 > (cells[0].len() + cells[1].len()) * 3;
+        let to = [(&a, &cells[0]), (&b, &cells[1])].map(|(p, c)| spread(&p.0[0], c));
+        let (dw, dh) = (w.div_ceil(D), h.div_ceil(D));
+        let sure = [(&a, &b, 0), (&b, &a, 1)].map(|(p, q, i)| {
+            let (p, q, to, back) = (&p.0[0], &q.0[0], &to[i], &to[1 - i]);
+            let mut out = vec![0f32; dw * dh];
+            par_chunks(&mut out, dw, |y, row| {
+                for (x, o) in row.iter_mut().enumerate() {
+                    let v = to[y * dw + x];
+                    let at = [(x * D) as f32 + 0.5, (y * D) as f32 + 0.5];
+                    let off = [[-1.5, 0.0], [1.5, 0.0], [0.0, -1.5], [0.0, 1.5]].iter().map(|d| (p.at(at[0] + d[0], at[1] + d[1]) - q.at(at[0] + d[0] + v[0], at[1] + d[1] + v[1])).abs()).sum::<f32>() / 4.0;
+                    // The way back should lead here again.
+                    let (tx, ty) = (((at[0] + v[0]) / D as f32).clamp(0.0, dw as f32 - 1.0) as usize, ((at[1] + v[1]) / D as f32).clamp(0.0, dh as f32 - 1.0) as usize);
+                    let u = back[ty * dw + tx];
+                    let astray = (v[0] + u[0]).hypot(v[1] + u[1]) / (1.0 + 0.05 * v[0].hypot(v[1]));
+                    *o = (-(off / 10.0) - (astray / 3.0).min(3.0)).exp().max(1e-3);
+                }
+            });
+            // One square that happens to match among many that don't is no more sure than they are.
+            let near = mean(&out, dw, dh, 6);
+            out.iter_mut().zip(near).for_each(|(o, n)| *o = (*o * n * n).max(1e-4));
+            out
+        });
+        let [ta, tb] = to;
+        let [sa, sb] = sure;
+        Flow { ways: [Way { to: ta, sure: sa }, Way { to: tb, sure: sb }], cut, small: 1 }
     }
 
     fn at<T: Look>(&self, a: &T, b: &T, k: f32) -> Img {
         let (w, h) = a.size();
-        let (cw, ch) = (w.div_ceil(B), h.div_ceil(B));
-        let cells = self.cells(k, cw, ch);
+        let (dw, dh) = (w.div_ceil(self.small).div_ceil(D), h.div_ceil(self.small).div_ceil(D));
+        let (scale, side) = (self.small as f32, (self.small * D) as f32);
+        let (first, second) = std::thread::scope(|s| {
+            let first = s.spawn(|| self.ways[0].carry(k, dw, dh));
+            let second = self.ways[1].carry(1.0 - k, dw, dh);
+            (first.join().unwrap(), second)
+        });
         let mut out = Img::new(w, h);
-        par_chunks(&mut out.px, w * B, |cy, rows| {
-            for cx in 0..cw {
-                self.cell(a, b, k, &cells, [cx, cy, cw, ch], rows);
+        par_rows(&mut out.px, w, |y, row| {
+            for (x, o) in row.iter_mut().enumerate() {
+                let (px, py) = (x as f32, y as f32);
+                let (gx, gy) = ((px + 0.5) / side - 0.5, (py + 0.5) / side - 0.5);
+                let (p, q) = (look(&first, dw, dh, gx, gy), look(&second, dw, dh, gx, gy));
+                let (ka, kb) = ((1.0 - k) * p[2], k * q[2]);
+                let kb = kb / (ka + kb).max(1e-9);
+                let from = |img: &T, v: [f32; 3], k: f32| sharp(img, px - k * scale * v[0], py - k * scale * v[1]);
+                *o = if kb < 0.004 {
+                    from(a, p, k)
+                } else if kb > 0.996 {
+                    from(b, q, 1.0 - k)
+                } else {
+                    let (p, q) = (from(a, p, k), from(b, q, 1.0 - k));
+                    std::array::from_fn(|c| p[c] + (q[c] - p[c]) * kb)
+                };
+                *o = o.map(|v| v.max(0.0));
+                o[3] = if o[3] > 0.999 { 1.0 } else { o[3] };
             }
         });
         out
     }
+}
 
-    /// For each square of the picture at `k`: the movements that pass through it, likeliest first.
-    fn cells(&self, k: f32, cw: usize, ch: usize) -> Vec<Cell> {
-        let mut cells = vec![Cell::default(); cw * ch];
-        for (moves, sizes, way, k) in [(&self.there, &self.sizes[0], 1.0, k), (&self.back, &self.sizes[1], -1.0, 1.0 - k)] {
-            for (i, &(v, off)) in moves.iter().enumerate().filter(|m| m.1.1 <= self.bad) {
-                // The square lands on up to four of the grid's.
-                let at = [(i % cw) as f32 + v[0] * k / B as f32, (i / cw) as f32 + v[1] * k / B as f32];
-                let (x, y) = (at[0].floor(), at[1].floor());
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let part = |d: i32, f: f32| if d == 0 { 1.0 - f } else { f };
-                    let (cx, cy, share) = (x as i64 + dx as i64, y as i64 + dy as i64, part(dx, at[0] - x) * part(dy, at[1] - y));
-                    if share > 0.05 && (0..cw as i64).contains(&cx) && (0..ch as i64).contains(&cy) {
-                        cells[cy as usize * cw + cx as usize].add(v.map(|v| v * way), share / (off + 1.5), sizes[i]);
-                    }
+/// Between the squares: the movement, and how much this frame has to say there.
+fn look(f: &[[f32; 3]], w: usize, h: usize, x: f32, y: f32) -> [f32; 3] {
+    let (x, y) = (x.clamp(0.0, (w - 1) as f32), y.clamp(0.0, (h - 1) as f32));
+    let (x0, y0, fx, fy) = (x as usize, y as usize, x.fract(), y.fract());
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (a, b, c, d) = (f[y0 * w + x0], f[y0 * w + x1], f[y1 * w + x0], f[y1 * w + x1]);
+    std::array::from_fn(|i| {
+        let (p, q) = (a[i] + (b[i] - a[i]) * fx, c[i] + (d[i] - c[i]) * fx);
+        p + (q - p) * fy
+    })
+}
+
+impl Way {
+    /// Each square goes `k` of its way. For every square of the picture there: the movement of what arrived, and how much
+    /// of it is covered (what isn't, was hidden in this frame).
+    fn carry(&self, k: f32, w: usize, h: usize) -> Vec<[f32; 3]> {
+        // Movement by weight, weight, cover.
+        let mut sum = vec![[0f32; 4]; w * h];
+        for (i, (v, sure)) in self.to.iter().zip(&self.sure).enumerate() {
+            let (x, y) = ((i % w) as f32 + v[0] * k / D as f32, (i / w) as f32 + v[1] * k / D as f32);
+            let (x0, y0) = (x.floor(), y.floor());
+            let (fx, fy) = (x - x0, y - y0);
+            for (dx, dy, part) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
+                let (x, y) = (x0 as i64 + dx, y0 as i64 + dy);
+                if x >= 0 && y >= 0 && x < w as i64 && y < h as i64 {
+                    let (o, much) = (&mut sum[y as usize * w + x as usize], part * sure);
+                    *o = [o[0] + v[0] * much, o[1] + v[1] * much, o[2] + much, o[3] + part];
                 }
             }
         }
-        // Nothing lands where something was uncovered or came in at the side: what passes beside it goes for that too.
-        let mut empty: Vec<usize> = (0..cells.len()).filter(|&i| cells[i].n == 0).collect();
-        while !empty.is_empty() && empty.len() < cells.len() {
-            let found: Vec<(usize, Cell)> = empty.iter().map(|&i| {
-                let mut c = Cell::default();
-                around(i, cw, ch, |j| cells[j].moves().for_each(|(v, much, size)| c.add(v, much * 0.5, size)));
-                (i, c)
-            }).collect();
-            found.into_iter().for_each(|(i, c)| cells[i] = c);
-            empty.retain(|&i| cells[i].n == 0);
-        }
-        cells
-    }
-
-    fn cell<T: Look>(&self, a: &T, b: &T, k: f32, cells: &[Cell], [cx, cy, cw, ch]: [usize; 4], rows: &mut [[f32; 4]]) {
-        let (w, h) = a.size();
-        let (x0, y0) = (cx * B, cy * B);
-        let (nx, ny) = (B.min(w - x0), B.min(h - y0));
-        // What passes through here or beside it.
-        let mut all = Cell::default();
-        around(cy * cw + cx, cw, ch, |j| cells[j].moves().for_each(|(v, much, size)| all.add(v, if j == cy * cw + cx { much * 4.0 } else { much }, size)));
-        // And what goes on where those come from: something else may have been in front there.
-        let mid = [(x0 + nx / 2) as f32, (y0 + ny / 2) as f32];
-        for (v, ..) in all.moves().collect::<Vec<_>>() {
-            for (moves, sizes, way, k) in [(&self.there, &self.sizes[0], 1.0, -k), (&self.back, &self.sizes[1], -1.0, 1.0 - k)] {
-                let at = |c: usize, n: usize| (((mid[c] + k * v[c]).max(0.0) as usize) / B).min(n - 1);
-                let i = at(1, ch) * cw + at(0, cw);
-                around(i, cw, ch, |i| {
-                    if moves[i].1 <= self.bad {
-                        all.add(moves[i].0.map(|v| v * way), 1e-4, sizes[i]);
-                    }
-                });
-            }
-        }
-        // Each eases into the like movement of the squares around it, so turning and zooming pictures stay whole.
-        let n = all.n.max(1);
-        let ways: [Way; MOST] = std::array::from_fn(|i| if i < n { Way::new(all.list[i].0, cells, [cx, cy, cw, ch]) } else { Way::default() });
-        let mut put = |x: usize, y: usize, v: V, k: f32, kb: f32| {
-            let (px, py) = ((x0 + x) as f32, (y0 + y) as f32);
-            let (p, q) = (sharp(a, px - k * v[0], py - k * v[1]), sharp(b, px + (1.0 - k) * v[0], py + (1.0 - k) * v[1]));
-            let mut o: [f32; 4] = std::array::from_fn(|c| (p[c] + (q[c] - p[c]) * kb).max(0.0));
-            o[3] = if o[3] > 0.999 { 1.0 } else { o[3] };
-            rows[y * w + x0 + x] = o;
-        };
-        if n == 1 {
-            for y in 0..ny {
-                (0..nx).for_each(|x| put(x, y, ways[0].at(x as f32, y as f32), k, k));
-            }
-            return;
-        }
-        // How far the two frames differ along each movement.
-        let place = |i: usize| ((i % R) as f32 - 1.0, (i / R) as f32 - 1.0);
-        let along = |f: &dyn Fn(f32, f32, V) -> f32, way: &Way| {
-            let mut off = [0f32; R * R];
-            off.iter_mut().enumerate().for_each(|(i, o)| {
-                let (x, y) = place(i);
-                *o = f(x0 as f32 + x, y0 as f32 + y, way.at(x, y));
-            });
-            smooth(&off)
-        };
-        let off: [[f32; B * B]; MOST] = std::array::from_fn(|i| if i < n { along(&|x, y, v| (self.a.at(x - k * v[0], y - k * v[1]) - self.b.at(x + (1.0 - k) * v[0], y + (1.0 - k) * v[1])).abs(), &ways[i]) } else { [f32::MAX; B * B] });
-        let best: [usize; B * B] = std::array::from_fn(|p| (0..n).min_by(|&i, &j| (off[i][p] + 0.4 * i as f32).total_cmp(&(off[j][p] + 0.4 * j as f32))).unwrap());
-        let good = 0.6 * self.bad;
-        // Where none fits, one of the frames has something else in front there. What's in front fits somewhere in the other
-        // frame, moving its own way; what it hides doesn't fit anywhere, and goes the way the larger part of the picture goes.
-        let hidden = (0..B * B).any(|p| off[best[p]][p] > good).then(|| {
-            let lone = |way: usize, first: bool| {
-                let f = |x: f32, y: f32, v: V| {
-                    let (from, to, k, s) = if first { (&self.a, &self.b, -k, 1.0) } else { (&self.b, &self.a, 1.0 - k, -1.0) };
-                    let (px, py) = (x + k * v[0], y + k * v[1]);
-                    let own = from.at(px, py);
-                    (0..n).map(|j| {
-                        let u = if j == way { v } else { ways[j].at(x - x0 as f32, y - y0 as f32) };
-                        (own - to.at(px + s * u[0], py + s * u[1])).abs()
-                    }).fold(f32::MAX, f32::min)
-                };
-                along(&f, &ways[way])
-            };
-            let way = (0..n).max_by(|&i, &j| all.list[i].2.total_cmp(&all.list[j].2)).unwrap();
-            (way, lone(way, true), lone(way, false))
-        });
-        for y in 0..ny {
-            for x in 0..nx {
-                let p = y * B + x;
-                let (mut way, mut kb) = (best[p], k);
-                if let Some((behind, in_a, in_b)) = hidden.as_ref().filter(|_| off[best[p]][p] > good) {
-                    way = *behind;
-                    // How much of what's around that place in a frame is known to go another way.
-                    let v = ways[way].at(x as f32, y as f32);
-                    let front = |moves: &[(V, f32)], way: f32, k: f32| {
-                        let at = |c: usize, i: usize, n: usize| (((i as f32 + k * v[c]).max(0.0) as usize) / B).min(n - 1);
-                        let (mut other, mut all) = (0.0, 1e-6);
-                        around(at(1, y0 + y, ch) * cw + at(0, x0 + x, cw), cw, ch, |i| {
-                            if moves[i].1 <= self.bad {
-                                all += 1.0;
-                                other += (apart(moves[i].0.map(|u| u * way), v) > 2.0) as u8 as f32;
-                            }
-                        });
-                        other / all
-                    };
-                    let sure = ((in_b[p] - in_a[p]) / good + 2.0 * (front(&self.there, 1.0, -k) - front(&self.back, -1.0, 1.0 - k))).clamp(-1.0, 1.0);
-                    kb += (if sure > 0.0 { 1.0 - k } else { k }) * sure;
-                }
-                put(x, y, ways[way].at(x as f32, y as f32), k, kb);
-            }
-        }
+        let cover = mean(&sum.iter().map(|o| o[3].min(1.5)).collect::<Vec<_>>(), w, h, 1);
+        let sure = mean(&sum.iter().map(|o| o[2]).collect::<Vec<_>>(), w, h, 2);
+        let mut sum = steady(sum, w, h);
+        fill(&mut sum, w, h);
+        sum.iter().zip(cover.iter().zip(sure)).map(|(o, (c, sure))| {
+            let t = ((c - 0.25) / 0.5).clamp(0.0, 1.0);
+            [o[0], o[1], (t * t * (3.0 - 2.0 * t) * (0.1 + sure)).max(1e-3)]
+        }).collect()
     }
 }
 
-/// A square and one pixel around it.
-const R: usize = B + 2;
-
-/// The mean of the 3x3 around each pixel.
-fn smooth(off: &[f32; R * R]) -> [f32; B * B] {
-    let mut out = [0f32; B * B];
-    for (i, o) in out.iter_mut().enumerate() {
-        let c = (i / B) * R + i % B;
-        *o = (0..3).map(|r| off[c + r * R] + off[c + r * R + 1] + off[c + r * R + 2]).sum::<f32>() / 9.0;
-    }
+/// Where nothing sure arrived, the sure movements around it have the say.
+fn steady(sum: Vec<[f32; 4]>, w: usize, h: usize) -> Vec<[f32; 4]> {
+    let all = around(&sum, w, h, 4, |a, b| std::array::from_fn(|c| a[c] + b[c]));
+    let mut out = sum;
+    out.iter_mut().zip(all).for_each(|(o, all)| {
+        // Its own counts for most when it's sure, next to nothing when not.
+        let own = 10.0 * (o[2] / o[3].max(0.3)).powi(2);
+        *o = std::array::from_fn(|c| if c == 3 { o[3].max(all[3] / 81.0) } else { o[c] * own + all[c] / 81.0 });
+    });
     out
 }
 
-/// How many squares belong to the same moving thing as each: those beside each other go nearly the same way.
-fn groups(moves: &[(V, f32)], bad: f32, cw: usize, ch: usize) -> Vec<f32> {
-    let mut sizes = vec![0f32; moves.len()];
-    let (mut seen, mut group) = (vec![false; moves.len()], Vec::new());
-    for i in 0..moves.len() {
-        if seen[i] || moves[i].1 > bad {
-            continue;
+/// The sum of the square around each, `far` to every side.
+fn around<T: Copy + Default + Send + Sync>(of: &[T], w: usize, h: usize, far: usize, add: impl Fn(T, T) -> T + Sync) -> Vec<T> {
+    let (mut across, mut out) = (of.to_vec(), of.to_vec());
+    par_chunks(&mut across, w, |y, row| {
+        let from = &of[y * w..][..w];
+        row.iter_mut().enumerate().for_each(|(x, o)| *o = from[x.saturating_sub(far)..(x + far + 1).min(w)].iter().copied().fold(T::default(), &add));
+    });
+    par_chunks(&mut out, w, |y, row| {
+        row.fill(T::default());
+        for y in y.saturating_sub(far)..(y + far + 1).min(h) {
+            row.iter_mut().zip(&across[y * w..][..w]).for_each(|(o, p)| *o = add(*o, *p));
         }
-        seen[i] = true;
-        group.clear();
-        group.push(i);
-        let mut n = 0;
-        while let Some(&i) = group.get(n) {
-            n += 1;
-            around(i, cw, ch, |j| {
-                if !seen[j] && moves[j].1 <= bad && apart(moves[i].0, moves[j].0) < 1.0 {
-                    seen[j] = true;
-                    group.push(j);
+    });
+    out
+}
+
+fn mean(of: &[f32], w: usize, h: usize, far: usize) -> Vec<f32> {
+    let n = ((2 * far + 1) * (2 * far + 1)) as f32;
+    around(of, w, h, far, |a, b| a + b).into_iter().map(|v| v / n).collect()
+}
+
+/// Weighted sums become means; where nothing is, what's around it goes on.
+fn fill(sum: &mut [[f32; 4]], w: usize, h: usize) {
+    if w > 1 || h > 1 {
+        let (sw, sh) = (w.div_ceil(2), h.div_ceil(2));
+        if sum.iter().any(|o| o[3] < 0.25) {
+            let mut small = vec![[0f32; 4]; sw * sh];
+            for (i, o) in sum.iter().enumerate() {
+                let s = &mut small[i / w / 2 * sw + i % w / 2];
+                (0..4).for_each(|c| s[c] += o[c]);
+            }
+            fill(&mut small, sw, sh);
+            let small: Vec<[f32; 3]> = small.iter().map(|s| [s[0], s[1], 0.0]).collect();
+            for (i, o) in sum.iter_mut().enumerate().filter(|(_, o)| o[3] < 0.25) {
+                let v = look(&small, sw, sh, (i % w) as f32 / 2.0 - 0.25, (i / w) as f32 / 2.0 - 0.25);
+                *o = [v[0], v[1], 1.0, 1.0];
+            }
+        }
+    }
+    for o in sum.iter_mut() {
+        let n = o[2].max(1e-9);
+        *o = [o[0] / n, o[1] / n, 1.0, 1.0];
+    }
+}
+
+/// Where each square (`B` pixels) of one picture is in the other, and how badly it matches there; both ways.
+fn search(a: &Planes, b: &Planes) -> [Vec<(V, f32)>; 2] {
+    let level = a.0.iter().position(|p| p.w * p.h <= 520 * 300).unwrap_or(a.0.len() - 1);
+    let mut both = agree([&a.0[level], &b.0[level]], [rough(&a.0[level], &b.0[level]), rough(&b.0[level], &a.0[level])]);
+    for level in (0..=level).rev() {
+        let (a, b) = (&a.0[level], &b.0[level]);
+        let [p, q] = both;
+        both = agree([a, b], [finer(a, b, p, level == 0), finer(b, a, q, level == 0)]);
+    }
+    both
+}
+
+/// What goes one way should come back the other: what doesn't was hidden or mistaken, and goes along with what's around it.
+fn agree(p: [&Plane; 2], both: [Vec<(V, f32)>; 2]) -> [Vec<(V, f32)>; 2] {
+    let (cw, ch) = cells(p[0]);
+    [0, 1].map(|i| {
+        let (moves, back) = (&both[i], &both[1 - i]);
+        let much: Vec<f32> = moves.iter().enumerate().map(|(c, &(v, off))| {
+            let at = |c: usize, v: f32, n: usize| (c as f32 + v / B as f32).clamp(0.0, (n - 1) as f32);
+            let (x, y) = (at(c % cw, v[0], cw), at(c / cw, v[1], ch));
+            let astray = [(x.floor(), y.floor()), (x.ceil(), y.floor()), (x.floor(), y.ceil()), (x.ceil(), y.ceil())].map(|(x, y)| {
+                let u = back[y as usize * cw + x as usize].0;
+                (v[0] + u[0]).abs().max((v[1] + u[1]).abs())
+            }).into_iter().fold(f32::MAX, f32::min);
+            (-(astray - 1.0).clamp(0.0, 5.0)).exp() / (off + 2.0)
+        }).collect();
+        tidy(p[i], moves, &much, cw, ch)
+    })
+}
+
+fn cells(p: &Plane) -> (usize, usize) {
+    (p.w.div_ceil(B), p.h.div_ceil(B))
+}
+
+/// Every movement within reach, for every square, and the ones that go together best along lines through the whole picture
+/// (semi-global matching: going another way than the neighbour costs a little, going somewhere else entirely costs more).
+fn rough(a: &Plane, b: &Plane) -> Vec<(V, f32)> {
+    const N: usize = SIDE * SIDE;
+    const W: usize = 8;
+    let (cw, ch) = cells(a);
+    // The other picture with room around it.
+    let pad = R + W;
+    let bw = b.w + 2 * pad;
+    let mut wide = vec![0u8; bw * (b.h + 2 * pad)];
+    wide.chunks_exact_mut(bw).enumerate().for_each(|(y, row)| {
+        let from = &b.px[y.saturating_sub(pad).min(b.h - 1) * b.w..][..b.w];
+        row[..pad].fill(from[0]);
+        row[pad..pad + b.w].copy_from_slice(from);
+        row[pad + b.w..].fill(from[b.w - 1]);
+    });
+    let at = |x: isize, y: isize| a.px[y.clamp(0, a.h as isize - 1) as usize * a.w + x.clamp(0, a.w as isize - 1) as usize];
+    let mut cost = vec![0u16; cw * ch * N];
+    par_chunks(&mut cost, N * cw, |cy, row| {
+        for (cx, out) in row.chunks_exact_mut(N).enumerate() {
+            let (x, y) = ((cx * B) as isize - 2, (cy * B) as isize - 2);
+            let own: [[u8; W]; W] = std::array::from_fn(|j| std::array::from_fn(|i| at(x + i as isize, y + j as isize)));
+            for (n, o) in out.iter_mut().enumerate() {
+                let (dx, dy) = ((n % SIDE) as isize - R as isize, (n / SIDE) as isize - R as isize);
+                let from = ((y + dy + pad as isize) * bw as isize + x + dx + pad as isize) as usize;
+                let mut sum = 0u16;
+                for (j, own) in own.iter().enumerate() {
+                    let row: &[u8; W] = wide[from + j * bw..][..W].try_into().unwrap();
+                    sum += own.iter().zip(row).map(|(p, q)| p.abs_diff(*q) as u16).sum::<u16>();
                 }
-            });
+                *o = sum / 4 + ((dx * dx + dy * dy) as u16) / 32;
+            }
         }
-        group.iter().for_each(|&i| sizes[i] = n as f32);
-    }
-    sizes
-}
-
-/// The movements through one square, likeliest first, with how likely and the size of what goes that way.
-#[derive(Clone, Copy, Default)]
-struct Cell {
-    list: [(V, f32, f32); MOST],
-    n: usize,
-}
-
-impl Cell {
-    fn moves(&self) -> impl Iterator<Item = (V, f32, f32)> {
-        self.list[..self.n].iter().copied()
-    }
-
-    /// Movements less than a pixel apart are one.
-    fn add(&mut self, v: V, much: f32, size: f32) {
-        let like = self.list[..self.n].iter().position(|(u, ..)| apart(*u, v) < 1.0);
-        let mut i = match like {
-            Some(i) => {
-                let (u, m, s) = &mut self.list[i];
-                *s = s.max(size);
-                let part = much / (*m + much);
-                (0..2).for_each(|c| u[c] += (v[c] - u[c]) * part);
-                *m += much;
-                i
-            }
-            None if self.n < MOST => {
-                self.list[self.n] = (v, much, size);
-                self.n += 1;
-                self.n - 1
-            }
-            None if self.list[MOST - 1].1 < much => {
-                self.list[MOST - 1] = (v, much, size);
-                MOST - 1
-            }
-            None => return,
-        };
-        while i > 0 && self.list[i - 1].1 < self.list[i].1 {
-            self.list.swap(i - 1, i);
-            i -= 1;
-        }
-    }
-}
-
-fn apart(a: V, b: V) -> f32 {
-    (a[0] - b[0]).abs().max((a[1] - b[1]).abs())
-}
-
-/// A movement at a square's four corners.
-#[derive(Clone, Copy, Default)]
-struct Way([V; 4]);
-
-impl Way {
-    fn new(v: V, cells: &[Cell], [cx, cy, cw, ch]: [usize; 4]) -> Way {
-        Way(std::array::from_fn(|c| {
-            let (x, y) = (cx + c % 2, cy + c / 2);
-            let (mut sum, mut all) = ([v[0] * 1e-6, v[1] * 1e-6], 1e-6);
-            for (x, y) in [(x.wrapping_sub(1), y.wrapping_sub(1)), (x, y.wrapping_sub(1)), (x.wrapping_sub(1), y), (x, y)] {
-                if x < cw && y < ch {
-                    let near = cells[y * cw + x].moves().filter(|(u, ..)| apart(*u, v) < 2.0).min_by(|a, b| apart(a.0, v).total_cmp(&apart(b.0, v)));
-                    if let Some((u, ..)) = near {
-                        sum = [sum[0] + u[0], sum[1] + u[1]];
-                        all += 1.0;
-                    }
+    });
+    let light = |c: usize| at(((c % cw) * B + 2) as isize, ((c / cw) * B + 2) as isize) as i32;
+    // Along lines of cells `from + i * step`, there and back.
+    let lines = |out: &mut [u16], len: usize, cell: &(dyn Fn(usize, usize) -> usize + Sync)| {
+        par_chunks(out, N * len, |line, out| {
+            let (mut last, mut next) = (vec![0u16; N], vec![0u16; N]);
+            for back in [false, true] {
+                last.fill(0);
+                let mut before = cell(line, if back { len - 1 } else { 0 });
+                for i in 0..len {
+                    let i = if back { len - 1 - i } else { i };
+                    let c = cell(line, i);
+                    // A jump is likelier where the picture has an edge.
+                    let jump = (260 / (1 + (light(c) - light(before)).unsigned_abs() as u16 / 12)).max(60);
+                    before = c;
+                    step(&last, &mut next, &cost[c * N..][..N], jump);
+                    out[i * N..][..N].iter_mut().zip(&next).for_each(|(o, n)| *o = o.saturating_add(*n));
+                    std::mem::swap(&mut last, &mut next);
                 }
             }
-            sum.map(|s| s / all)
-        }))
-    }
-
-    fn at(&self, x: f32, y: f32) -> V {
-        let (x, y) = ((x + 0.5) / B as f32, (y + 0.5) / B as f32);
-        std::array::from_fn(|c| {
-            let (a, b) = (self.0[0][c] + (self.0[1][c] - self.0[0][c]) * x, self.0[2][c] + (self.0[3][c] - self.0[2][c]) * x);
-            a + (b - a) * y
-        })
-    }
-}
-
-/// The squares in the 3x3 around square `i`.
-fn around(i: usize, cw: usize, ch: usize, mut f: impl FnMut(usize)) {
-    let (x, y) = (i % cw, i / cw);
-    for y in y.saturating_sub(1)..(y + 2).min(ch) {
-        (x.saturating_sub(1)..(x + 2).min(cw)).for_each(|x| f(y * cw + x));
-    }
-}
-
-/// A square that matches as well the way most around it go, goes that way: in even areas and along edges anything fits.
-fn even(a: &Plane, b: &Plane, moves: Vec<(V, f32)>) -> Vec<(V, f32)> {
-    let (cw, ch) = (a.w.div_ceil(B), a.h.div_ceil(B));
-    let mut out = moves.clone();
+        });
+    };
+    let (mut across, mut down) = (vec![0u16; cw * ch * N], vec![0u16; cw * ch * N]);
+    lines(&mut across, cw, &|line, i| line * cw + i);
+    lines(&mut down, ch, &|line, i| i * cw + line);
+    let mut out = vec![([0f32; 2], 0f32); cw * ch];
     par_chunks(&mut out, cw, |cy, row| {
         for (cx, o) in row.iter_mut().enumerate() {
-            let mut near = [([0f32; 2], 0f32); 9];
-            let mut n = 0;
-            around(cy * cw + cx, cw, ch, |j| {
-                near[n] = moves[j];
-                n += 1;
-            });
-            let far = |v: V| near[..n].iter().map(|(u, off)| ((u[0] - v[0]).abs() + (u[1] - v[1]).abs()).min(16.0) / (off + 1.5)).sum::<f32>();
-            let v = near[..n].iter().map(|m| m.0).min_by(|a, b| far(*a).total_cmp(&far(*b))).unwrap();
-            if v == o.0 {
-                continue;
-            }
-            let off = |v: V| {
-                let mut sum = 0.0;
-                for y in (0..B).step_by(2) {
-                    for x in (0..B).step_by(2) {
-                        let (x, y) = ((cx * B + x) as f32, (cy * B + y) as f32);
-                        sum += (a.at(x, y) - b.at(x + v[0], y + v[1])).abs();
+            let (p, q) = (&across[(cy * cw + cx) * N..][..N], &down[(cx * ch + cy) * N..][..N]);
+            let n = (0..N).min_by_key(|&n| p[n] as u32 + q[n] as u32).unwrap();
+            *o = ([(n % SIDE) as f32 - R as f32, (n / SIDE) as f32 - R as f32], cost[(cy * cw + cx) * N + n] as f32 / 16.0);
+        }
+    });
+    out
+}
+
+/// One step of `rough` along a line: the best way to each movement from those of the cell before, plus what it costs here.
+fn step(last: &[u16], next: &mut [u16], cost: &[u16], jump: u16) {
+    const LITTLE: u16 = 30;
+    let low = last.iter().copied().min().unwrap_or(0);
+    let most = low + jump;
+    for y in 0..SIDE {
+        let row = &last[y * SIDE..][..SIDE];
+        let out = &mut next[y * SIDE..][..SIDE];
+        out.iter_mut().zip(row).for_each(|(o, l)| *o = (*l).min(most));
+        for near in [y.checked_sub(1), Some(y + 1).filter(|y| *y < SIDE)].into_iter().flatten() {
+            out.iter_mut().zip(&last[near * SIDE..][..SIDE]).for_each(|(o, l)| *o = (*o).min(l + LITTLE));
+        }
+        out[1..].iter_mut().zip(row).for_each(|(o, l)| *o = (*o).min(l + LITTLE));
+        out.iter_mut().zip(&row[1..]).for_each(|(o, l)| *o = (*o).min(l + LITTLE));
+        out.iter_mut().zip(&cost[y * SIDE..][..SIDE]).for_each(|(o, c)| *o = *o - low + c);
+    }
+}
+
+/// The same at a picture's own size, from what a picture half as big found (or this one). `exact`: to a part of a pixel.
+fn finer(a: &Plane, b: &Plane, before: Vec<(V, f32)>, exact: bool) -> Vec<(V, f32)> {
+    let (cw, ch) = cells(a);
+    let same = before.len() == cw * ch;
+    let (pw, ph) = if same { (cw, ch) } else { ((a.w / 2).div_ceil(B), (a.h / 2).div_ceil(B)) };
+    let scale = if same { 1.0 } else { 2.0 };
+    let parent = |x: isize, y: isize| before[y.clamp(0, ph as isize - 1) as usize * pw + x.clamp(0, pw as isize - 1) as usize].0.map(|v| v * scale);
+    let mut out = vec![([0f32; 2], 0f32); cw * ch];
+    par_chunks(&mut out, cw, |cy, row| {
+        for (cx, o) in row.iter_mut().enumerate() {
+            let (x, y) = ((cx * B) as i32 - 2, (cy * B) as i32 - 2);
+            let own: [[u8; 8]; 8] = std::array::from_fn(|j| block(a, x, y + j as i32));
+            let off = |v: [i32; 2]| -> u32 { (0..8).map(|j| own[j].iter().zip(block(b, x + v[0], y + j as i32 + v[1])).map(|(p, q)| p.abs_diff(q) as u32).sum::<u32>()).sum() };
+            let (px, py) = if same { (cx as isize, cy as isize) } else { (cx as isize / 2, cy as isize / 2) };
+            // Its own parent, and the ones on its side: next to an edge the right one may be there.
+            let (sx, sy) = (if cx % 2 == 0 { -1 } else { 1 }, if cy % 2 == 0 { -1 } else { 1 });
+            let near = [parent(px, py), parent(px + sx, py), parent(px, py + sy), parent(px + sx, py + sy), parent(px - sx, py), parent(px, py - sy)];
+            let far = |v: V| near.iter().map(|u| ((u[0] - v[0]).abs() + (u[1] - v[1]).abs()).min(8.0)).sum::<f32>() * 6.0;
+            let mut best = (f32::MAX, [0i32; 2]);
+            let check = |v: [i32; 2], best: &mut (f32, [i32; 2])| {
+                let much = far(v.map(|v| v as f32));
+                if much < best.0 {
+                    let all = off(v) as f32 + much;
+                    if all < best.0 {
+                        *best = (all, v);
                     }
                 }
-                sum / (B * B / 4) as f32
             };
-            let (own, its) = (off(o.0), off(v));
-            if its <= own * 1.1 + 0.7 {
-                *o = (v, o.1);
+            for (i, v) in near.iter().enumerate() {
+                let v = v.map(|v| v.round() as i32);
+                if i == 0 || v != near[0].map(|v| v.round() as i32) {
+                    check(v, &mut best);
+                }
             }
+            for _ in 0..2 {
+                let at = best.1;
+                for d in [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]] {
+                    check([at[0] + d[0], at[1] + d[1]], &mut best);
+                }
+                if best.1 == at {
+                    break;
+                }
+            }
+            let v = best.1;
+            let c = off(v) as f32;
+            let mut fine = v.map(|v| v as f32);
+            if exact {
+                // The lowest point of the curve through this and its neighbours.
+                for k in 0..2 {
+                    let side = |d: i32| off(if k == 0 { [v[0] + d, v[1]] } else { [v[0], v[1] + d] }) as f32;
+                    let (l, r) = (side(-1), side(1));
+                    let bend = l.max(r) - c;
+                    // Differences rise in straight lines from the lowest point: where two such lines meet.
+                    if bend > 24.0 && l >= c && r >= c {
+                        fine[k] += ((l - r) / (2.0 * bend)).clamp(-c / bend, c / bend); // a perfect match is where it is
+                    }
+                }
+            }
+            *o = (fine, c / 64.0);
+        }
+    });
+    out
+}
+
+/// Eight pixels of a row, those past the edges like the last.
+#[inline(always)]
+fn block(p: &Plane, x: i32, y: i32) -> [u8; 8] {
+    let row = &p.px[y.clamp(0, p.h as i32 - 1) as usize * p.w..][..p.w];
+    if x >= 0 && x as usize + 8 <= p.w {
+        return row[x as usize..][..8].try_into().unwrap();
+    }
+    std::array::from_fn(|i| row[(x + i as i32).clamp(0, p.w as i32 - 1) as usize])
+}
+
+/// Each square takes the movement in the middle of those around it, the ones that look alike and match well counting more.
+fn tidy(a: &Plane, moves: &[(V, f32)], much: &[f32], cw: usize, ch: usize) -> Vec<(V, f32)> {
+    let light = light(a, cw);
+    let mut out = moves.to_vec();
+    par_chunks(&mut out, cw, |cy, row| {
+        for (cx, o) in row.iter_mut().enumerate() {
+            let own = light(cy * cw + cx);
+            let mut near = [([0f32; 2], 0f32); 25];
+            let mut n = 0;
+            for y in cy.saturating_sub(2)..(cy + 3).min(ch) {
+                for x in cx.saturating_sub(2)..(cx + 3).min(cw) {
+                    let c = y * cw + x;
+                    near[n] = (moves[c].0, much[c] / (1.0 + (light(c) - own).abs() / 8.0));
+                    n += 1;
+                }
+            }
+            let near = &near[..n];
+            if near.iter().all(|m| m.0 == near[0].0) {
+                continue;
+            }
+            let far = |v: V| near.iter().map(|(u, much)| ((u[0] - v[0]).abs() + (u[1] - v[1]).abs()) * much).sum::<f32>();
+            // Mostly they all go much the same way.
+            let v = if near.iter().all(|(u, _)| (u[0] - o.0[0]).abs().max((u[1] - o.0[1]).abs()) < 0.75) { o.0 } else { near.iter().map(|m| (far(m.0), m.0)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap().1 };
+            // And the mean of those that go nearly that way, or zooms and turns come in steps.
+            let (mut sum, mut all) = ([0f32; 2], 0f32);
+            for (u, much) in near.iter().filter(|(u, _)| (u[0] - v[0]).abs().max((u[1] - v[1]).abs()) < 1.5) {
+                sum = [sum[0] + u[0] * much, sum[1] + u[1] * much];
+                all += much;
+            }
+            o.0 = sum.map(|s| s / all);
+        }
+    });
+    out
+}
+
+/// How bright the middle of a square is.
+fn light(p: &Plane, cw: usize) -> impl Fn(usize) -> f32 + Sync + '_ {
+    move |c| p.at((c % cw * B) as f32 + 1.5, (c / cw * B) as f32 + 1.5)
+}
+
+/// From squares of `B` to ones of `D`: each takes the movement of those around it that look like it, so it changes where the
+/// picture has its edges.
+fn spread(p: &Plane, cells: &[(V, f32)]) -> Vec<V> {
+    let (cw, ch) = self::cells(p);
+    let light = light(p, cw);
+    let lights: Vec<f32> = (0..cw * ch).map(light).collect();
+    let (dw, dh) = (p.w.div_ceil(D), p.h.div_ceil(D));
+    let mut out = vec![[0f32; 2]; dw * dh];
+    par_chunks(&mut out, dw, |y, row| {
+        for (x, o) in row.iter_mut().enumerate() {
+            let own = p.at((x * D) as f32 + 0.5, (y * D) as f32 + 0.5);
+            let (gx, gy) = (((x * D) as f32 + 1.0) / B as f32 - 0.5, ((y * D) as f32 + 1.0) / B as f32 - 0.5);
+            let (x0, y0) = (gx.floor() as isize, gy.floor() as isize);
+            let (mut sum, mut all) = ([0f32; 2], 0f32);
+            for cy in y0..=y0 + 1 {
+                for cx in x0..=x0 + 1 {
+                    let part = (1.0 - (cx as f32 - gx).abs()) * (1.0 - (cy as f32 - gy).abs());
+                    let c = cy.clamp(0, ch as isize - 1) as usize * cw + cx.clamp(0, cw as isize - 1) as usize;
+                    let much = (part + 0.02) / (1.0 + ((lights[c] - own) / 6.0).powi(2));
+                    sum = [sum[0] + cells[c].0[0] * much, sum[1] + cells[c].0[1] * much];
+                    all += much;
+                }
+            }
+            *o = sum.map(|s| s / all);
         }
     });
     out
@@ -537,6 +661,49 @@ mod tests {
                 assert!(between(&a, &b, 0.3, Fill::Flow).px.iter().flatten().all(|v| v.is_finite()));
             }
         }
+    }
+
+    /// `FILM=<folder of <n>.rgba frames, 1920x1080> cargo test flow_on_film -- --ignored --nocapture`: frames of real film
+    /// made again from those around them, written beside them.
+    #[test]
+    #[ignore]
+    fn flow_on_film() {
+        let Ok(dir) = std::env::var("FILM") else { return };
+        let (w, h) = (1920, 1080);
+        let get = |n: usize| std::fs::read(format!("{dir}/{n}.rgba")).ok().map(|rgba| Frame { width: w, height: h, rgba, on_gpu: false });
+        let fills: &[Fill] = if std::env::var("AI").is_ok() { &[Fill::Ai] } else { &[Fill::Blend, Fill::Flow] };
+        for start in (0..400).step_by(20) {
+            for gap in [2, 4] {
+                let (Some(a), Some(b), Some(m)) = (get(start), get(start + gap), get(start + gap / 2)) else { continue };
+                let m = Img::from_rgba(&m.rgba, w, h);
+                for fill in fills {
+                    let t = std::time::Instant::now();
+                    let made = between(&a, &b, 0.5, *fill);
+                    let ms = t.elapsed().as_millis();
+                    println!("{start}+{gap} {fill:?}: {:.2} dB, {ms} ms", like(&made, &m));
+                    std::fs::write(format!("{dir}/{start}-{gap}-{fill:?}.raw"), made.to_rgba()).unwrap();
+                }
+            }
+        }
+    }
+
+    /// Someone sitting a bit further along after the cut slides there, and what's behind them stays: no two of them, faded.
+    #[test]
+    fn a_smooth_cut_moves_what_both_shots_show() {
+        let (w, h) = (640, 360);
+        let person = |t: usize| Img::from_rgba(&walker(w, h, t, 3.0).0, w, h);
+        for (fast, better) in [(false, 9.0), (true, 7.0)] {
+            for (jump, k, middle) in [(8, 0.5, 4), (12, 0.25, 3), (12, 0.75, 9)] {
+                let (a, b, truth) = (person(16), person(16 + jump), person(16 + middle));
+                let (morph, fade) = (like(&morph(&a, &b, k, fast), &truth), like(&mix(&a, &b, k), &truth));
+                println!("jump of {jump}, at {k}, fast {fast}: {morph:.1} dB, fade {fade:.1} dB");
+                assert!(morph > fade + better, "{jump} at {k}, fast {fast}: {morph} against {fade}");
+            }
+        }
+        // Two shots with nothing in common just fade.
+        let (a, b) = (scene(w, h, 0.0), Img { w, h, px: vec![[0.9, 0.1, 0.1, 1.0]; w * h] });
+        assert!(like(&morph(&a, &b, 0.5, false), &mix(&a, &b, 0.5)) > 17.0);
+        assert!(morph(&a, &b, 0.01, false).px.iter().zip(&a.px).all(|(p, q)| (0..3).all(|c| (p[c] - q[c]).abs() < 0.3)));
     }
 
     /// `cargo test --release flow_speed -- --ignored --nocapture`: a 1080p clip at a quarter of its speed, from file to picture.

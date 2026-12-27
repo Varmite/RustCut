@@ -24,7 +24,7 @@ only, so it needs no administrator. Uninstalling leaves your projects where they
 - **Media**: bins, smart bins that fill themselves by rules, thumbnails, skimming, relinking, several timelines in a project, live save with backups.
 - **Edit**: tracks for picture, sound and subtitles; trimming, rolling, slipping and sliding, also from the keyboard; compound clips; an index of every clip and marker; speed changes and speed ramps with smooth
   slow motion; dynamic zoom; cutting at scene changes and removing silence; about 190 transitions, titles, generators and
-  effects.
+  effects, among them Smooth Cut, which hides jump cuts by morphing one shot into the next.
 - **Captions**: English speech is written down on your own PC, for the selected clips or the whole timeline, and becomes captions in
   the style you like: karaoke, highlighted words, one word at a time, and everything about them can be changed.
 - **Compose**: a node graph for each clip, with masks, keying, tracking, motion blur, keyframed slow motion with optical flow (Time Stretcher), trails and keyframes.

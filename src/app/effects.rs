@@ -886,6 +886,9 @@ impl App {
             });
         }
         fx_settings(ui, &mut t.fx);
+        if t.fx.name == "Smooth Cut" {
+            ui.add(egui::Label::new(RichText::new("Hides a jump cut in one shot, such as an interview: each frame before the cut turns into the one after it. Best kept to 2-6 frames, with a background that stays still.").weak().small()).wrap());
+        }
         if t.fx.spec().is_some_and(fx::travels) {
             super::compose::shutter_ui(ui, &mut t.fx.shutter, fps);
         }
@@ -1075,6 +1078,13 @@ fn fx_settings(ui: &mut egui::Ui, f: &mut Fx) {
                 ui.label("Direction");
                 for (k, d) in ["Left", "Right", "Up", "Down"].iter().enumerate() {
                     ui.selectable_value(v, k as f32, *d);
+                }
+            });
+        } else if *name == "Mode" {
+            ui.horizontal(|ui| {
+                ui.label("Mode");
+                for (k, text, tip) in [(0.0, "Faster", "Looks for the movement on smaller pictures"), (1.0, "Better", "Follows fine detail; takes longer")] {
+                    ui.selectable_value(v, k, text).on_hover_text(tip);
                 }
             });
         } else {

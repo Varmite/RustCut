@@ -176,6 +176,7 @@ pub static SPECS: &[Spec] = &[
     trans("Dissolve", "Blur Dissolve", &[("Blur", 0.0, 0.2, 0.05)], &[]),
     trans("Dissolve", "Dip to Color", &[], &[("Color", BLACK)]),
     trans("Dissolve", "Flash", &[("Brightness", 0.0, 4.0, 1.5)], &[("Color", WHITE)]),
+    trans("Dissolve", "Smooth Cut", &[("Mode", 0.0, 1.0, 1.0)], &[]),
     trans("Dissolve", "Noise Dissolve", &[("Scale", 0.5, 20.0, 5.0), ("Softness", 0.0, 1.0, 0.1)], &[]),
     trans("Iris", "Oval Iris", &[SOFT, CX, CY], &[]),
     trans("Iris", "Square Iris", &[SOFT, CX, CY], &[]),
@@ -1388,6 +1389,7 @@ pub fn transition(fx: &Fx, a: &Img, b: &Img, k: f32, open: f32, t: i64) -> Img {
             let (a, b) = (blur(a, r, r), blur(b, r, r));
             paint(w, h, |x, y| mix(a.px[y * w + x], b.px[y * w + x], smoothstep(0.25, 0.75, k)))
         }
+        "Smooth Cut" => crate::flow::morph(a, b, k, p(0) < 0.5),
         "Dip to Color" => {
             let c = fx.c(0);
             each(&|_, _, a, b| if k < 0.5 { mix(a, c, k * 2.0) } else { mix(c, b, k * 2.0 - 1.0) })

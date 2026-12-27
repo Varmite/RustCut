@@ -2617,3 +2617,22 @@ fn ai_upscale_is_a_switch_on_the_clip() {
     scroll_to(&mut r, "Dynamic Zoom");
     assert!(r.find_all("AI Upscale").is_empty(), "it's 4K already");
 }
+
+/// Smooth Cut goes on a cut like any transition, and its mode is picked in the inspector.
+#[test]
+fn smooth_cut_has_two_modes() {
+    let mut r = rig("smooth-cut");
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    put(&mut r, 0, 4, (5, 9), 0, 0);
+    r.app.selection.clear();
+    r.app.timeline_mon.playhead = 4 * SEC;
+    r.app.prefs.std_video = "Smooth Cut".into();
+    r.app.add_transition(&[Kind::Video]);
+    let fx = |r: &Rig| r.app.timeline.video[0].clips[1].trans_in.clone().unwrap().fx;
+    assert_eq!((fx(&r).name.as_str(), fx(&r).p(0)), ("Smooth Cut", 1.0));
+    r.step(vec![]);
+    r.click_text("Faster");
+    assert_eq!(fx(&r).p(0), 0.0);
+    r.app.undo();
+    assert_eq!(fx(&r).p(0), 1.0);
+}

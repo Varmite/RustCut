@@ -11,7 +11,7 @@ pub struct Planes(pub Vec<Plane>);
 pub struct Plane {
     pub w: usize,
     pub h: usize,
-    px: Vec<u8>,
+    pub px: Vec<u8>,
 }
 
 impl Planes {
