@@ -536,6 +536,7 @@ pub struct App {
     /// The clip those keys are in: another one can have the same nodes.
     key_clip: Option<ClipRef>,
     key_drag: Option<keys::KeyDrag>,
+    handle_drag: Option<keys::HandleDrag>,
     /// The box being dragged round keys: in the Spline panel?, where it began, and what was selected before.
     key_box: Option<(bool, egui::Pos2, Vec<keys::KeySel>)>,
     /// The part of the clip the key panels show (0..1), and which clip that's for; how far the rows are scrolled.
@@ -763,6 +764,7 @@ impl App {
             key_sel: Vec::new(),
             key_clip: None,
             key_drag: None,
+            handle_drag: None,
             key_box: None,
             key_view: None,
             key_scroll: 0.0,
@@ -876,13 +878,30 @@ impl App {
                 app.comp_sel = app.comp_of(r).nodes.last().map(|n| n.id);
                 app.timeline_mon.playhead = at;
             }
-            // RUSTCUT_SHOW=duck, paste, duration, timeline, ramp or zoom: that window, or that on the clip.
+            // RUSTCUT_SHOW=duck, paste, duration, timeline, ramp, zoom or curve (a Time Stretcher's, on the Compose page): that window, or that on the clip.
             let first = app.selection.clone();
             match std::env::var("RUSTCUT_SHOW").as_deref() {
                 Ok("duck") => app.dialog = Some(Dialog::Duck(app.heard(), None, None)),
                 Ok("paste") => (app.clip_board, app.dialog) = (app.timeline.copy(&first), Some(Dialog::PasteAttributes)),
                 Ok("duration") => app.dialog = Some(Dialog::ClipDuration(String::new())),
                 Ok("timeline") => app.ask_timeline(app.current_tl, true),
+                Ok("curve") => {
+                    if let Some(&r) = first.iter().find(|r| r.kind == crate::timeline::Kind::Video) {
+                        let mut c = app.comp_of(r);
+                        let out = c.output();
+                        let id = compose::add_node(&mut c, crate::comp::Op::Stretch { frame: 0.0, fill: crate::flow::Fill::Flow, count: None }, out, [0.0; 2]);
+                        app.set_comp(r, c);
+                        let mut c = app.comp_of(r);
+                        let curve = c.node_mut(id).and_then(|n| n.anim.get_mut(crate::comp::FRAME)).filter(|c| c.keys.len() > 1);
+                        if let Some(curve) = curve {
+                            let far = (curve.keys[1].t - curve.keys[0].t) as f32;
+                            curve.pull(0, 1, [far * 0.5, 0.0], false);
+                            app.key_sel = curve.keys.iter().map(|k| (id, vec![crate::comp::FRAME.to_string()], k.t)).collect();
+                        }
+                        app.set_comp(r, c);
+                        (app.comp_sel, app.show_spline, app.key_clip) = (Some(id), true, Some(r));
+                    }
+                }
                 Ok("ramp") => app.speed_ramp(&first, &[2.0, 0.4, 2.0]),
                 Ok("zoom") => {
                     if let Some(c) = first.first().and_then(|&r| app.timeline.get_mut(r)) {
@@ -3515,7 +3534,7 @@ impl eframe::App for App {
             self.source_mon.pause(&audio);
         }
         for mon in [&mut self.timeline_mon, &mut self.source_mon, &mut self.node_mon] {
-            mon.safe = self.prefs.safe_areas;
+            (mon.safe, mon.keep_up) = (self.prefs.safe_areas, self.prefs.keep_up);
             if std::mem::replace(&mut mon.small, self.prefs.playback) != self.prefs.playback {
                 CACHE.clear(); // its frames have the other size
             }

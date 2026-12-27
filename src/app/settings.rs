@@ -44,6 +44,8 @@ pub struct Prefs {
     pub safe_areas: bool,
     /// Viewers play this many times smaller than usual (1 to 4).
     pub playback: usize,
+    /// Effects too heavy to play smoothly are shown smaller while playing.
+    pub keep_up: bool,
     /// Changing a clip's speed moves the clips after it along.
     pub ripple_speed: bool,
     /// Where the Deliver page puts files (None: the Videos folder).
@@ -108,7 +110,7 @@ pub const TRACK_RANGE: std::ops::RangeInclusive<f32> = 28.0..=260.0;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { cache: cache::Settings::default(), layout: None, ui_scale: 1.0, animations: true, live_save: true, backups: true, autosave_min: 5, snapping: true, linked: true, follow_selection: false, track_h: None, clip_pictures: true, waveforms: true, safe_areas: false, playback: 1, ripple_speed: true, render_dir: None, still_secs: 5.0, trans_secs: 1.0, std_video: "Cross Dissolve".into(), std_audio: "Equal Power Fade".into(), favorites: Default::default(), render: Default::default(), render_presets: Default::default(), normalize: Default::default(), panels: Default::default(), open: Default::default(), welcomed: false, offered: 0, fetch_ffmpeg: true, check_updates: true, silence: Default::default(), paste: Default::default(), ripple_duration: true, duck: Default::default(), captions: Default::default(), caption_styles: Default::default(), smart_best: false, ai: false }
+        Self { cache: cache::Settings::default(), layout: None, ui_scale: 1.0, animations: true, live_save: true, backups: true, autosave_min: 5, snapping: true, linked: true, follow_selection: false, track_h: None, clip_pictures: true, waveforms: true, safe_areas: false, playback: 1, keep_up: true, ripple_speed: true, render_dir: None, still_secs: 5.0, trans_secs: 1.0, std_video: "Cross Dissolve".into(), std_audio: "Equal Power Fade".into(), favorites: Default::default(), render: Default::default(), render_presets: Default::default(), normalize: Default::default(), panels: Default::default(), open: Default::default(), welcomed: false, offered: 0, fetch_ffmpeg: true, check_updates: true, silence: Default::default(), paste: Default::default(), ripple_duration: true, duck: Default::default(), captions: Default::default(), caption_styles: Default::default(), smart_best: false, ai: false }
     }
 }
 
@@ -514,6 +516,7 @@ impl App {
         row(ui, "Playback resolution", super::widgets::RESOLUTION_TIP, |ui| {
             choice(ui, "playback-size", &mut p.playback, &super::widgets::RESOLUTIONS.map(|(n, name)| (n, name.to_string())));
         });
+        row(ui, "Heavy effects", "Where effects take too long to play smoothly, the picture is made smaller until you stop. Renders are never affected.", |ui| ui.checkbox(&mut p.keep_up, "Lower the resolution while playing"));
         section(ui, "Render Cache");
         row(ui, "Cache mode", "None: never. Smart: clips with a composition or grade, plus flagged ones. User: only clips you flag (right-click ▸ Render Cache Clip).", |ui| {
             let opts: Vec<(cache::Mode, String)> = cache::Mode::ALL.iter().map(|&(m, n)| (m, n.to_string())).collect();

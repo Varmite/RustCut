@@ -280,6 +280,10 @@ fn pump(
             }
             *played += free;
         }
+        // The device has plenty now: a good time to open the file after the next cut.
+        if tick % 10 == 0 {
+            sources.iter().zip(decoders.iter_mut()).any(|(s, d)| s.open_next(d));
+        }
         if !started {
             unsafe { o.client.Start()? }; // after the first fill, so playback starts without a gap
             started = true;
@@ -502,6 +506,22 @@ impl Source {
     pub(crate) fn new(segs: Vec<Seg>, t: i64) -> Self {
         let track = segs.iter().find_map(|s| s.track.as_ref()).map(|t| (Chain::new(&t.fx), Equalizer::default()));
         Self { track, segs, pos: t * RATE / SEC, cur: None, want: None, eos: false, pending: Vec::new(), held: None, fx: None, eq: Equalizer::default(), stretch: Stretch::default() }
+    }
+
+    /// Open a file that's heard within the next 3 seconds, if one isn't yet: at the cut itself the sound would have to wait for it.
+    fn open_next(&self, decoders: &mut Decoders) -> bool {
+        let (now, mut at) = (self.pos * SEC / RATE, 0);
+        for s in &self.segs {
+            if at > now + 3 * SEC {
+                break;
+            }
+            if at > now && let Some(p) = s.path.as_ref().filter(|p| !decoders.contains_key(*p)) {
+                decoders.insert(p.clone(), Decoder::open(p, None, VideoOut::Off, true).ok().filter(|d| d.audio));
+                return true;
+            }
+            at += s.src_out - s.src_in;
+        }
+        false
     }
 
     /// Exactly `frames` PCM frames; silence where there is no audio or past the end.
@@ -781,7 +801,7 @@ mod tests {
         let ratio = loudness(&two) / loudness(&one);
         assert!((1.9..2.1).contains(&ratio), "two identical tracks should be twice as loud: {ratio}");
         // Volume keys: from 0 dB at the clip's start down to -40 dB at its end, so quieter all the way.
-        let key = |t, v| crate::anim::Key { t, v, interp: crate::anim::Interp::Linear };
+        let key = |t, v| crate::anim::Key { t, v, interp: crate::anim::Interp::Linear, bend: [None; 2] };
         let falling = Seg { volume_keys: crate::anim::Curve { keys: vec![key(SEC / 2, 0.0), key(SEC, -40.0)] }, ..tone.clone() };
         // A track's effects run over everything on it, and on through the gap after a clip.
         let on = |fx: &str| {

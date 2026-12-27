@@ -1423,6 +1423,41 @@ fn time_stretcher_works_end_to_end() {
     let keys: Vec<(i64, f32)> = c.node(id).unwrap().anim["Source Frame"].keys.iter().map(|k| (k.t, k.v)).collect();
     assert!(keys.len() == 2 && keys[0] == (0, 0.0) && keys[1].1 == 39.0 && (keys[1].0 - 39 * frame).abs() < 100, "{keys:?}");
     assert!(off(&still(&r, 21 * frame), 21.0) < 4.0);
+    // The first key's handle, a third of the way along the line, pulled down flat: it starts slowly. One undo step.
+    {
+        r.app.comp_sel = Some(id);
+        (0..2).for_each(|_| r.step(vec![]));
+        let button = r.find("Edit Curve");
+        click(&mut r, button);
+        (0..2).for_each(|_| r.step(vec![]));
+        let picked = r.app.key_sel.clone();
+        assert!(r.app.show_spline && picked.len() == 2, "{picked:?}");
+        let (low, high) = (r.find("-3.90"), r.find("42.90"));
+        let y = |v: f32| low.y + (high.y - low.y) * (v + 3.9) / 46.8;
+        let mut x = std::collections::HashMap::new();
+        for i in 0..2000 {
+            let at = low.x + 30.0 + i as f32 * 2.0;
+            click(&mut r, egui::pos2(at, y(35.0)));
+            let f = r.app.fps().frame_of(r.app.timeline_mon.playhead);
+            x.entry(f).or_insert(at);
+            if f >= 15 {
+                break;
+            }
+        }
+        r.app.key_sel = picked;
+        (0..2).for_each(|_| r.step(vec![]));
+        let undo = r.app.undo.len();
+        r.drag(egui::pos2(x[&13], y(13.0)), egui::pos2(x[&13], y(0.0)));
+        let curve = r.app.comp_of(CLIP).node(id).unwrap().anim["Source Frame"].clone();
+        let [t, v] = curve.keys[0].bend[1].expect("the handle moved");
+        assert!((t / frame as f32 - 13.0).abs() < 1.0 && v.abs() < 1.0 && curve.keys[1].bend == [None; 2], "{t} {v} {curve:?}");
+        assert_eq!(r.app.undo.len(), undo + 1);
+        let slow = curve.value(12 * frame).unwrap();
+        assert!((3.0..9.0).contains(&slow) && off(&still(&r, 12 * frame), slow) < 8.0, "{slow}: {}", off(&still(&r, 12 * frame), slow));
+        r.app.undo();
+        r.app.show_spline = false;
+        r.step(vec![]);
+    }
     let n = c.node_mut(id).unwrap();
     let mut op = n.op_at(20 * frame).into_owned();
     let Op::Stretch { frame: number, .. } = &mut op else { unreachable!() };

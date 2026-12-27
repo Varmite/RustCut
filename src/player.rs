@@ -5,7 +5,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use eframe::egui;
@@ -522,6 +523,8 @@ pub struct Way {
     pub playing: bool,
     /// The playback resolution: this many times smaller than usual (0 is 1). Left alone, a picture gets its full size.
     pub small: usize,
+    /// While playing, looks that take too long are made smaller, so they keep up.
+    pub keep_up: bool,
 }
 
 #[derive(Default)]
@@ -593,6 +596,10 @@ fn want(segs: &[Seg], t: i64) -> Option<(&Seg, i64)> {
     None
 }
 
+/// For the lookout: give up on the way to a frame once that number is reached (`Lookout::gone`), and until then leave the graphics
+/// card's decoder to what's playing half of the time.
+type Quit = (Arc<AtomicU64>, u64, std::time::Instant);
+
 pub struct Open {
     dec: Decoder,
     /// Time of the last sample read; None forces a seek.
@@ -608,6 +615,7 @@ pub struct Open {
     /// The last stretch decoded for `present_back`: frames with their start and end.
     back: Vec<(Arc<Frame>, i64, i64)>,
     used: std::time::Instant,
+    quit: Option<Quit>,
 }
 
 /// This many decoders stay open however long ago they were used, others close after `UNUSED`: a 4K file takes over 200 MB.
@@ -620,11 +628,12 @@ pub struct Reels {
     max_width: u32,
     small: u32,
     open: HashMap<PathBuf, Vec<Open>>,
+    quit: Option<Quit>,
 }
 
 impl Reels {
     pub fn new(gpu: Option<Gpu>, max_width: u32) -> Self {
-        Self { gpu, max_width, small: 1, open: HashMap::new() }
+        Self { gpu, max_width, small: 1, open: HashMap::new(), quit: None }
     }
 
     /// Decoding `n` times smaller than that.
@@ -793,7 +802,7 @@ impl Reels {
             // Past the limit the count stays above it, so the CPU decoder is kept.
             list[i] = Open::new(path, None, (self.max_width, self.small), SLOW_LIMIT + 1)?;
         }
-        (list[i].busy, list[i].used) = (true, std::time::Instant::now());
+        (list[i].busy, list[i].used, list[i].quit) = (true, std::time::Instant::now(), self.quit.clone());
         let r = f(&mut list[i]);
         if r.is_err() {
             self.open.remove(path);
@@ -814,7 +823,7 @@ fn between(f: &Frame, next: &Frame, k: f32) -> Arc<Frame> {
 
 impl Open {
     fn new(path: &Path, gpu: Option<&Gpu>, (max_width, n): (u32, u32), slow: u32) -> windows::core::Result<Self> {
-        Ok(Self { dec: Decoder::open(path, gpu, VideoOut::Small { max_width, n }, false)?, last: None, ahead: None, slow, busy: false, held: None, back: Vec::new(), used: std::time::Instant::now() })
+        Ok(Self { dec: Decoder::open(path, gpu, VideoOut::Small { max_width, n }, false)?, last: None, ahead: None, slow, busy: false, held: None, back: Vec::new(), used: std::time::Instant::now(), quit: None })
     }
 }
 
@@ -879,6 +888,11 @@ impl Raw {
         // Looks are keyed by the frame's own source time, as the trackers saw it.
         let Some(Shot { frame: f, start: at, .. }) = frames.first() else { return black() };
         Frame { rgba: comp::process(Cow::Borrowed(&f.rgba), f.width, f.height, *at, seg.comp.as_deref(), seg.view, seg.grade.as_deref()), ..**f }
+    }
+
+    /// How long it's on screen, in seconds.
+    fn up(&self) -> f32 {
+        self.b.saturating_sub(self.a).clamp(SEC / 120, SEC / 24) as f32 / SEC as f32
     }
 
     /// How many times smaller the picture may get and still be worth looking at.
@@ -964,8 +978,134 @@ enum Job {
     Whole,
 }
 
+/// This far ahead of the playhead, what isn't being decoded yet is opened and wound to its place on a thread of its own: that takes
+/// up to seconds, and the pictures made ahead last for an eighth of one.
+const LOOKOUT: i64 = 5 * SEC;
+/// How finely it looks, and how many of them wait at most.
+const STEP: i64 = SEC / 30;
+const WAITING: usize = 4;
+
+/// What was asked of the lookout: the segment, where in it, how many times smaller, whether to time its look, and its number.
+struct Ask {
+    seg: Seg,
+    t: i64,
+    level: usize,
+    gauge: bool,
+    id: u64,
+    /// From here on it can't take its time.
+    hurry: std::time::Instant,
+}
+
+/// What it has ready: its decoders, standing just after the frames they gave, those, and how long the look takes.
+struct Ready {
+    id: u64,
+    open: HashMap<PathBuf, Vec<Open>>,
+    raw: Option<Raw>,
+    cost: Option<f32>,
+}
+
+/// Media Foundation's objects may be used from any thread that called `mf::init_thread`, by one at a time: these are handed over whole.
+struct Handed<T>(T);
+unsafe impl<T> Send for Handed<T> {}
+
+impl<T> Handed<T> {
+    fn get(self) -> T {
+        self.0
+    }
+}
+
+struct Lookout {
+    ask: Sender<Ask>,
+    ready: Receiver<Handed<Ready>>,
+    /// The last number asked for, and the last one that's no use any more.
+    last: u64,
+    gone: Arc<AtomicU64>,
+    /// Asked and not used yet, in order: the segment, where in it, the number, and when it plays.
+    waiting: VecDeque<(Seg, i64, u64, i64)>,
+    /// How far on the timeline it has looked, and whether what's there is being decoded by then.
+    seen: Option<i64>,
+    flows: bool,
+}
+
+impl Lookout {
+    fn new(gpu: Option<Gpu>) -> Self {
+        let ((ask, asked), (give, ready), gone) = (channel::<Ask>(), channel(), Arc::new(AtomicU64::new(0)));
+        let (old, gpu) = (gone.clone(), Handed(gpu));
+        std::thread::spawn(move || {
+            let gpu = gpu.get();
+            if mf::init_thread().is_err() {
+                return;
+            }
+            comp::set_threads((comp::cores() / MAKERS).max(1));
+            for a in asked {
+                if a.id <= old.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let mut reels = Reels::new(gpu.clone(), PREVIEW_WIDTH).smaller(a.level);
+                reels.quit = Some((old.clone(), a.id, a.hurry));
+                let mut raw = Raw::load(&mut reels, a.level, &a.seg, a.t).ok();
+                let cost = raw.as_mut().filter(|_| a.gauge).map(|r| {
+                    let from = std::time::Instant::now();
+                    r.show(&a.seg, a.t, 2);
+                    r.small = None;
+                    from.elapsed().as_secs_f32() * 4.0
+                });
+                if give.send(Handed(Ready { id: a.id, open: reels.open, raw, cost })).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { ask, ready, last: 0, gone, waiting: VecDeque::new(), seen: None, flows: true }
+    }
+
+    /// An edit, a jump or a stop: what was asked for is no use any more.
+    fn forget(&mut self) {
+        if self.seen.take().is_some() {
+            self.gone.store(self.last, Ordering::Relaxed);
+            self.waiting.clear();
+            self.flows = true;
+        }
+    }
+}
+
+/// Whether the decoders that made `a` at `ta` go straight on to `b` at `tb`.
+fn runs_on(a: &Seg, ta: i64, b: &Seg, tb: i64) -> bool {
+    let places = |s: &Seg, t: i64| match (&s.stack, &s.path) {
+        (None, Some(p)) => vec![(p.clone(), t)],
+        _ => Raw::sources(s, t).into_iter().map(|(p, at, ..)| (p, at)).collect(),
+    };
+    let from = places(a, ta);
+    places(b, tb).iter().filter(|(p, _)| !is_generator(p)).all(|(p, t)| from.iter().any(|(q, at)| p == q && (t - at).abs() < SEC / 5))
+}
+
+/// How long a look takes a maker at full size (seconds), and how many times smaller it's made so that playing keeps up.
+#[derive(Clone, Copy)]
+struct Heavy {
+    cost: f32,
+    n: usize,
+}
+
+impl Heavy {
+    /// `frame`: how long a picture is up. The makers get three quarters of the time there is.
+    fn need(cost: f32, frame: f32) -> usize {
+        (cost / (frame * MAKERS as f32 * 0.75)).sqrt().ceil().max(1.0) as usize
+    }
+
+    fn new(cost: f32, frame: f32) -> Self {
+        Self { cost, n: Self::need(cost, frame) }
+    }
+
+    /// Larger again only when there's plenty of time for it, or the picture would keep changing between two sizes.
+    fn took(&mut self, cost: f32, frame: f32) {
+        self.cost += (cost - self.cost) * 0.2;
+        self.n = self.n.clamp(Self::need(self.cost, frame), Self::need(self.cost * 1.6, frame));
+    }
+}
+
 struct Worker {
     gpu: Option<Gpu>,
+    lookout: Option<Lookout>,
+    heavy: Arc<Mutex<HashMap<u64, Heavy>>>,
     /// Decoders by how many times smaller than usual they decode.
     reels: HashMap<usize, Reels>,
     raw: Option<Raw>,
@@ -978,7 +1118,66 @@ impl Worker {
         self.raw.as_ref().is_some_and(|r| r.level <= level && r.holds(seg, t))
     }
 
+    fn new() -> Self {
+        Self { gpu: Gpu::new().ok(), lookout: None, heavy: Default::default(), reels: HashMap::new(), raw: None, cost: std::time::Duration::ZERO }
+    }
+
+    /// Have what plays within `LOOKOUT` opened in time: whatever begins there, and what comes after pictures from the cache.
+    fn look_ahead(&mut self, segs: &[Seg], now: i64, level: usize) {
+        let look = self.lookout.get_or_insert_with(|| Lookout::new(self.gpu.clone()));
+        let end = (now + LOOKOUT).min(total(segs) - 2);
+        // Left out, or in the cache by now.
+        while let Some(w) = look.waiting.pop_front_if(|w| w.3 < now - SEC / 2) {
+            look.gone.store(w.2, Ordering::Relaxed);
+        }
+        loop {
+            let at = look.seen.map_or(now, |s| s.max(now));
+            let Some((s, t)) = want(segs, at).filter(|_| at < end && look.waiting.len() < WAITING) else { return };
+            let next = (at + STEP).min(at + s.src_out - t);
+            let Some((s2, t2)) = want(segs, next) else { return };
+            let key = cache::key(s2, level);
+            let made = s2.path.is_none() && s2.stack.is_none() || s2.cache && key.is_some_and(|k| CACHE.find(k, t2).is_some());
+            if !made && !(look.flows && (std::ptr::eq(s, s2) || runs_on(s, s.src_out - 1, s2, t2))) {
+                // Between two steps the cached ones may have ended a little earlier.
+                let t = (t2 - STEP).max(s2.src_in);
+                let gauge = (s2.stack.is_some() || s2.comp.is_some() || s2.grade.is_some()) && key.is_some_and(|k| !self.heavy.lock().unwrap().contains_key(&k));
+                look.last += 1;
+                let hurry = std::time::Instant::now() + std::time::Duration::from_nanos((next - now - 3 * SEC / 2).max(0) as u64 * 100);
+                look.waiting.push_back((s2.clone(), t, look.last, next));
+                let _ = look.ask.send(Ask { seg: s2.clone(), t, level, gauge, id: look.last, hurry });
+            }
+            (look.seen, look.flows) = (Some(next), !made);
+        }
+    }
+
+    /// Take over what the lookout has for `seg` at `t`, if it was asked for that; waits for it if it's still at it.
+    fn relieve(&mut self, seg: &Seg, t: i64, level: usize) {
+        let Some(look) = &mut self.lookout else { return };
+        let Some(i) = look.waiting.iter().rposition(|(s, at, ..)| (*at..at + SEC).contains(&t) && s == seg) else { return };
+        let Some((_, _, id, _)) = look.waiting.drain(..=i).next_back() else { return };
+        // It answers in order; those before were passed by.
+        look.gone.store(id - 1, Ordering::Relaxed);
+        while let Ok(r) = look.ready.recv().map(Handed::get) {
+            if r.id != id {
+                continue;
+            }
+            let reels = self.reels.entry(level).or_insert_with(|| Reels::new(self.gpu.clone(), PREVIEW_WIDTH).smaller(level));
+            for (path, mut open) in r.open {
+                open.iter_mut().for_each(|o| (o.busy, o.used, o.quit) = (false, std::time::Instant::now(), None));
+                reels.open.entry(path).or_default().append(&mut open);
+            }
+            if let (Some(c), Some(k), Some(raw)) = (r.cost, cache::key(seg, level), &r.raw) {
+                self.heavy.lock().unwrap().entry(k).or_insert(Heavy::new(c, raw.up()));
+            }
+            self.raw = r.raw.or(self.raw.take());
+            return;
+        }
+    }
+
     fn load(&mut self, seg: &Seg, t: i64, level: usize) -> Result<&mut Raw, String> {
+        if !self.holds(seg, t, level) {
+            self.relieve(seg, t, level);
+        }
         if !self.holds(seg, t, level) {
             self.raw = None; // its memory first
             let reels = self.reels.entry(level).or_insert_with(|| Reels::new(self.gpu.clone(), PREVIEW_WIDTH).smaller(level));
@@ -989,7 +1188,8 @@ impl Worker {
 
     /// Begin the picture at `t` on a thread of its own: `make` is called when it's finished, with how long it took. Decoding is done
     /// here, in order. The picture's place for the result, the range it covers, how many times smaller it is and its size in bytes.
-    fn begin(&mut self, seg: &Seg, t: i64, level: usize, made: impl FnOnce(std::time::Duration) + Send + 'static) -> Result<(Arc<OnceLock<Frame>>, i64, i64, usize, usize), String> {
+    /// `keep_up`: smaller still if its look takes too long.
+    fn begin(&mut self, seg: &Seg, t: i64, level: usize, keep_up: bool, made: impl FnOnce(std::time::Duration) + Send + 'static) -> Result<(Arc<OnceLock<Frame>>, i64, i64, usize, usize), String> {
         let pic = Arc::new(OnceLock::new());
         if seg.path.is_none() && seg.stack.is_none() {
             let _ = pic.set(black());
@@ -1005,17 +1205,26 @@ impl Worker {
                 made(from.elapsed());
             });
         };
-        let key = seg.cache.then(|| cache::key(seg, level)).flatten();
+        let look = cache::key(seg, level);
+        let key = look.filter(|_| seg.cache);
         if let Some((f, a, b)) = key.and_then(|k| CACHE.find(k, t)) {
             go(Box::new(move || f.frame()));
             return Ok((pic, a, b, level, AHEAD.1 / AHEAD.0));
         }
         let r = self.load(seg, t, level)?;
-        let (a, b, n, bytes) = (r.a, r.b, r.level, r.frames.first().map_or(0, |s| s.frame.rgba.len()));
+        let (up, most) = (r.up(), r.most());
         let mut r = Raw { of: Vec::new(), frames: r.frames.clone(), small: None, ..*r };
+        let heavy = self.heavy.clone();
+        let small = look.filter(|_| keep_up).and_then(|k| heavy.lock().unwrap().get(&k).map(|h| h.n)).unwrap_or(1).min(most);
+        let (a, b, n, bytes) = (r.a, r.b, r.level * small, r.frames.first().map_or(0, |s| s.frame.rgba.len()) / (small * small));
         let seg = seg.clone();
         go(Box::new(move || {
-            let f = r.show(&seg, t, 1);
+            let from = std::time::Instant::now();
+            let f = r.show(&seg, t, small);
+            if let Some(k) = look {
+                let (cost, mut all) = (from.elapsed().as_secs_f32() * (small * small) as f32, heavy.lock().unwrap());
+                all.entry(k).or_insert(Heavy::new(cost, up)).took(cost, up);
+            }
             if let Some(k) = key.filter(|_| n == level) {
                 CACHE.put(k, a, b.min(a + SEC), &f, true);
             }
@@ -1025,10 +1234,11 @@ impl Worker {
     }
 
     /// The picture at `t` with the range it covers and how many times smaller it is. `last`: how much the one on screen is.
-    fn picture(&mut self, seg: &Seg, t: i64, level: usize, quick: bool, last: usize) -> Result<(Frame, i64, i64, usize), String> {
+    fn picture(&mut self, seg: &Seg, t: i64, way: Way, last: usize) -> Result<(Frame, i64, i64, usize), String> {
         if seg.path.is_none() && seg.stack.is_none() {
             return Ok((black(), i64::MIN, i64::MAX, 1)); // a gap: one black frame covers it all
         }
+        let (level, quick) = (way.small, way.quick);
         // Pictures on the way to a value aren't worth keeping, nor pushing others out for.
         let key = (seg.cache && !quick).then(|| cache::key(seg, level)).flatten();
         // A cached frame needs no decode and no processing.
@@ -1036,13 +1246,19 @@ impl Worker {
             return Ok((f, a, b, level));
         }
         let cost = self.cost;
+        // Catching up while playing: no larger than those made ahead.
+        let keep_up = cache::key(seg, level).filter(|_| way.playing && way.keep_up).and_then(|k| self.heavy.lock().unwrap().get(&k).map(|h| h.n)).unwrap_or(1);
         let r = self.load(seg, t, level)?;
         // Never back up in size during one drag, or the picture would flicker between two.
-        let n = if quick { (cost.div_duration_f32(QUICK).sqrt().ceil() as usize).max(last.div_ceil(r.level)).clamp(1, r.most()) } else { 1 };
+        let n = if quick { (cost.div_duration_f32(QUICK).sqrt().ceil() as usize).max(last.div_ceil(r.level)).clamp(1, r.most()) } else { keep_up.min(r.most()) };
         let from = std::time::Instant::now();
         let out = r.show(seg, t, n);
-        let (a, b, n, cost) = (r.a, r.b, n * r.level, from.elapsed() * (n * n) as u32);
+        let (a, b, n, cost, up) = (r.a, r.b, n * r.level, from.elapsed() * (n * n) as u32, r.up());
         self.cost = cost;
+        // What the first ones made ahead go by: a maker has fewer threads.
+        if let Some(k) = cache::key(seg, level) {
+            self.heavy.lock().unwrap().entry(k).or_insert(Heavy::new(cost.as_secs_f32() * MAKERS as f32, up));
+        }
         if let Some(k) = key.filter(|_| n == level) {
             CACHE.put(k, a, b.min(a + SEC), &out, true);
         }
@@ -1055,11 +1271,11 @@ fn run(shared: &Arc<(Mutex<State>, Condvar)>, ctx: &egui::Context) {
         shared.0.lock().unwrap().error = Some(format!("Media Foundation failed to start: {e}"));
         return;
     }
-    let mut worker = Worker { gpu: Gpu::new().ok(), reels: HashMap::new(), raw: None, cost: std::time::Duration::ZERO };
+    let mut worker = Worker::new();
     let mut shown: Option<Shown> = None;
     let mut ahead: VecDeque<Coming> = VecDeque::new();
     // How long the last picture made ahead took, in ticks, and the playhead when it was last looked at.
-    let (lag, mut was) = (Arc::new(AtomicI64::new(0)), 0);
+    let (lag, mut was, mut looked) = (Arc::new(AtomicI64::new(0)), 0, std::time::Instant::now());
     // What's on screen isn't from before an edit or a jump.
     let mut current = false;
     // Timeline times that can't be decoded ahead, or whole: not tried again until something changes.
@@ -1084,13 +1300,19 @@ fn run(shared: &Arc<(Mutex<State>, Condvar)>, ctx: &egui::Context) {
                     continue;
                 };
                 let steady = way.playing && !way.quick;
-                current &= now >= was && now - was < SEC / 2;
-                was = now;
+                // Not a jump if it's only this that took long.
+                let passed = looked.elapsed().as_nanos() as i64 / 100;
+                current &= now >= was && now - was < passed + SEC / 2;
+                (was, looked) = (now, std::time::Instant::now());
                 if !current || !steady {
                     ahead.clear();
+                    worker.lookout.iter_mut().for_each(Lookout::forget);
                 }
-                let here = shown.as_ref().filter(|o| o.fits(s, t) && (o.n <= way.small || way.quick));
+                let here = shown.as_ref().filter(|o| o.fits(s, t) && (o.n <= way.small || way.quick || steady && current));
                 current |= here.is_some();
+                if current && steady {
+                    worker.look_ahead(&st.segs, now, way.small);
+                }
                 if steady {
                     ahead.retain(|c| c.done() || Arc::strong_count(&c.pic) > 1); // its thread failed
                     if let Some(i) = ahead.iter().rposition(|c| c.done() && c.shown.begin() <= now) {
@@ -1144,7 +1366,7 @@ fn run(shared: &Arc<(Mutex<State>, Condvar)>, ctx: &egui::Context) {
                     let _still = shared.0.lock(); // or it could be about to wait, and miss this
                     shared.1.notify_one();
                 };
-                match worker.begin(&seg, t, way.small, made) {
+                match worker.begin(&seg, t, way.small, way.keep_up, made) {
                     Ok((pic, a, b, n, bytes)) => ahead.push_back(Coming { shown: new(a, b, n), pic, bytes }),
                     Err(_) => blind = Some(t + zero),
                 }
@@ -1170,7 +1392,7 @@ fn run(shared: &Arc<(Mutex<State>, Condvar)>, ctx: &egui::Context) {
             Job::Show => {
                 ahead.clear();
                 current = true;
-                match worker.picture(&seg, t, way.small, way.quick, shown.as_ref().map_or(1, |s| s.n)) {
+                match worker.picture(&seg, t, way, shown.as_ref().map_or(1, |s| s.n)) {
                     Ok((f, a, b, n)) => {
                         shown = Some(new(a, b, n));
                         f
@@ -1251,10 +1473,17 @@ fn present(o: &mut Open, t: i64) -> windows::core::Result<(Option<Frame>, i64, i
     }
     let mut cand = o.ahead.take().filter(|a| a.time <= t);
     loop {
+        if o.quit.as_ref().is_some_and(|(gone, id, _)| gone.load(Ordering::Relaxed) >= *id) {
+            return Err(windows::Win32::Foundation::E_ABORT.into());
+        }
+        let from = std::time::Instant::now();
         let Some(s) = o.dec.read(VIDEO)? else {
             o.last = None;
             break;
         };
+        if o.quit.as_ref().is_some_and(|q| from < q.2) {
+            std::thread::sleep(from.elapsed());
+        }
         o.last = Some(s.time);
         if s.time > t {
             if cand.is_none() {
@@ -1366,7 +1595,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         };
-        let mut right = |n: usize, t: i64, f: &Frame| {
+        let mut off = |n: usize, t: i64, f: &Frame| {
             let (s, at) = want(&segs, t).unwrap();
             let reels = &mut truth[(n > 1) as usize];
             reels.rest();
@@ -1374,21 +1603,72 @@ mod tests {
             let d = d.unwrap();
             let want = comp::process(d.rgba.into(), d.width, d.height, start, None, None, s.grade.as_deref());
             let off = want.iter().zip(&f.rgba).map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>() as f64 / want.len() as f64;
-            assert!((f.width, f.height) == (d.width, d.height) && off < 1.0, "{t}: {}x{} off by {off}", f.width, f.height);
+            assert_eq!((f.width, f.height), (d.width, d.height), "{t}");
+            off
+        };
+        // On a busy computer the one before may still come first.
+        let mut right = |n: usize, t: i64, way: Way, width: usize| {
+            let from = std::time::Instant::now();
+            let mut f = get(t, way, width);
+            while off(n, t, &f) >= 1.0 {
+                assert!(way.playing && from.elapsed().as_secs() < 20, "{t}: off by {}", off(n, t, &f));
+                if let Some(next) = p.take_frame() {
+                    f = next;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         };
         let full = truth_width(&path);
         for n in [1, 3] {
             let way = Way { playing: true, small: n, ..Way::default() };
             for i in (0..25).chain(30..50) {
                 let t = i * one + one / 3;
-                right(n, t, &get(t, way, (full / n) & !1));
+                right(n, t, way, (full / n) & !1);
             }
             // Stopped where it is, then stepping: the full size comes by itself.
             let t = 49 * one + one / 3;
             if n > 1 {
-                right(1, t, &get(t, Way { playing: false, ..way }, full));
+                right(1, t, Way { playing: false, ..way }, full);
             }
-            right(1, 32 * one, &get(32 * one, Way { playing: false, ..way }, full));
+            right(1, 32 * one, Way { playing: false, ..way }, full);
+        }
+    }
+
+    /// A look too heavy to play is made smaller until it's stopped, and only if that's wanted.
+    #[test]
+    fn heavy_looks_keep_up() {
+        assert_eq!([0.01, 0.06, 0.2, 5.0].map(|c| Heavy::new(c, 1.0 / 60.0).n), [1, 2, 2, 10]);
+        let mut h = Heavy::new(0.06, 1.0 / 60.0);
+        (0..50).for_each(|_| h.took(0.045, 1.0 / 60.0));
+        assert_eq!(h.n, 2, "not back up for a hair");
+        (0..50).for_each(|_| h.took(0.02, 1.0 / 60.0));
+        assert_eq!(h.n, 1);
+        let Some(path) = crate::ff::tests::make("heavy.mp4", &["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30", "-t", "3", "-pix_fmt", "yuv420p"]) else { return };
+        let mut c = Comp::new();
+        (0..12).for_each(|i| _ = c.add_effect(comp::Op::Blur { size: [5.0 + i as f32 / 10.0; 2], lock: true }));
+        let segs = vec![Seg { path: Some(path), src_out: 3 * SEC, comp: Some(Arc::new(c)), ..Seg::default() }];
+        for keep_up in [true, false] {
+            let p = Player::new(egui::Context::default());
+            p.request(segs.clone(), 0, Way { keep_up, ..Way::default() });
+            let begun = std::time::Instant::now();
+            while p.take_frame().is_none() {
+                assert!(begun.elapsed().as_secs() < 20, "no picture: {:?}", p.take_error());
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let (from, mut widths) = (std::time::Instant::now(), Vec::new());
+            while from.elapsed().as_secs_f64() < 2.0 {
+                p.request(segs.clone(), (from.elapsed().as_secs_f64() * SEC as f64) as i64, Way { playing: true, keep_up, ..Way::default() });
+                widths.extend(p.take_frame().map(|f| f.width));
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(widths.last().is_some_and(|w| *w < 1920), keep_up, "{widths:?}");
+            p.request(segs.clone(), 2 * SEC, Way { keep_up, ..Way::default() });
+            let mut last = 0;
+            while last != 1920 {
+                last = p.take_frame().map_or(last, |f| f.width);
+                assert!(from.elapsed().as_secs() < 20, "{last}");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
         }
     }
 
@@ -1409,10 +1689,10 @@ mod tests {
             for (look, seg) in [("plain", seg(None, None)), ("graded", seg(grade.clone(), None)), ("graded, blurred", seg(grade.clone(), blur()))] {
                 print!("{name} {look:16}");
                 for n in 1..=4 {
-                    let mut w = Worker { gpu: Gpu::new().ok(), reels: HashMap::new(), raw: None, cost: Default::default() };
+                    let mut w = Worker::new();
                     let mut took: Vec<f64> = (0..60).map(|i| {
                         let from = std::time::Instant::now();
-                        w.picture(&seg, i * SEC / 30 + 1000, n, false, 1).unwrap();
+                        w.picture(&seg, i * SEC / 30 + 1000, Way { small: n, ..Way::default() }, 1).unwrap();
                         from.elapsed().as_secs_f64() * 1000.0
                     }).skip(5).collect();
                     took.sort_by(f64::total_cmp);
@@ -1420,8 +1700,8 @@ mod tests {
                 }
                 println!();
             }
-            let mut w = Worker { gpu: Gpu::new().ok(), reels: HashMap::new(), raw: None, cost: Default::default() };
-            let (f, ..) = w.picture(&seg(grade, None), SEC, 1, false, 1).unwrap();
+            let mut w = Worker::new();
+            let (f, ..) = w.picture(&seg(grade, None), SEC, Way { small: 1, ..Way::default() }, 1).unwrap();
             let from = std::time::Instant::now();
             let packs: Vec<_> = (0..20).map(|_| crate::pack::Packed::new(&f)).collect();
             let packed = from.elapsed() / 20;
@@ -1522,7 +1802,7 @@ mod tests {
         blurred.add_effect(comp::Op::Blur { size: [12.0; 2], lock: true });
         let blurred = Some(Arc::new(blurred));
         for (name, seg) in [("plain", seg(None)), ("bigger", seg(moved(1.1, 0.0))), ("smaller, turned", seg(moved(0.8, 5.0))), ("bigger, tall timeline", tall(moved(1.6, 0.0))), ("small over another", over), ("bigger, blurred", seg(blurred))] {
-            let mut w = Worker { gpu: Gpu::new().ok(), reels: HashMap::new(), raw: None, cost: Default::default() };
+            let mut w = Worker::new();
             let (mut load, mut show, mut keep, mut draw) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for i in 0..60 {
                 let t = Fps(60, 1).time_of(i) + 1000;
@@ -1550,11 +1830,11 @@ mod tests {
                 }
                 let p = Player::new(egui::Context::default());
                 let segs = vec![Seg { cache: true, ..seg.clone() }];
-                p.request(segs.clone(), 0, Way { playing: true, ..Way::default() });
+                p.request(segs.clone(), 0, Way { playing: true, keep_up: true, ..Way::default() });
                 std::thread::sleep(std::time::Duration::from_millis(700));
                 let (from, mut shown) = (std::time::Instant::now(), 0);
                 while from.elapsed().as_secs_f64() < 3.0 {
-                    p.request(segs.clone(), (from.elapsed().as_secs_f64() * SEC as f64) as i64, Way { playing: true, ..Way::default() });
+                    p.request(segs.clone(), (from.elapsed().as_secs_f64() * SEC as f64) as i64, Way { playing: true, keep_up: true, ..Way::default() });
                     shown += p.take_frame().is_some() as i32;
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
@@ -1562,6 +1842,50 @@ mod tests {
                 stop.store(true, Ordering::Relaxed);
                 CACHE.clear();
             }
+        }
+    }
+
+    /// Cuts between files, and within one, with their nearest whole picture far back: how long one picture stays up at most.
+    #[test]
+    #[ignore]
+    fn cut_speed() {
+        mf::init_thread().unwrap();
+        let film = |name: &str, size: &str, gop: &str| crate::ff::tests::make(name, &["-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate=60"), "-vf", if size == "1920x1080" { "noise=alls=8:allf=t" } else { "null" }, "-t", "10", "-c:v", "libx264", "-preset", "veryfast", "-g", gop, "-sc_threshold", "0", "-crf", "20", "-pix_fmt", "yuv420p"]).unwrap();
+        // As most programs write them, and with a single whole picture at the start.
+        for (gop, tag) in [("250", "usual"), ("600", "worst")] {
+        println!("{tag}:");
+        let (hd, k4) = (film(&format!("cut-hd-{gop}.mp4"), "1920x1080", gop), film(&format!("cut-4k-clean-{gop}.mp4"), "3840x2160", gop));
+        let copies = |p: &PathBuf| -> Vec<PathBuf> {
+            (0..5).map(|i| {
+                let to = p.with_extension(format!("{i}.mp4"));
+                std::fs::copy(p, &to).unwrap();
+                to
+            }).collect()
+        };
+        for (name, files, len) in [("one 1080p file", vec![hd.clone()], SEC), ("five 1080p files", copies(&hd), SEC), ("half a second each", copies(&hd), SEC / 2), ("five 4K files", copies(&k4), SEC), ("4K, 3 seconds each", copies(&k4), 3 * SEC)] {
+            let segs: Vec<Seg> = (0..10 * SEC / len.max(SEC)).map(|i| {
+                let at = (i * 37 % 70) * SEC / 10;
+                Seg { path: Some(files[i as usize % files.len()].clone()), src_in: at, src_out: at + len, ..Seg::default() }
+            }).collect();
+            let p = Player::new(egui::Context::default());
+            p.request(segs.clone(), 0, Way { playing: true, keep_up: true, ..Way::default() });
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            while p.take_frame().is_none() {}
+            let (from, mut last, mut waits) = (std::time::Instant::now(), std::time::Instant::now(), Vec::new());
+            while (from.elapsed().as_secs_f64() * SEC as f64) < (total(&segs) - SEC / 10) as f64 {
+                p.request(segs.clone(), (from.elapsed().as_secs_f64() * SEC as f64) as i64, Way { playing: true, keep_up: true, ..Way::default() });
+                if p.take_frame().is_some() {
+                    waits.push(last.elapsed().as_millis());
+                    last = std::time::Instant::now();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let count = waits.len();
+            waits.sort_unstable();
+            println!("{name:20} {:.1} pictures a second, longest waits {:?} ms", count as f64 / from.elapsed().as_secs_f64(), waits.iter().rev().take(8).collect::<Vec<_>>());
+            p.request(Vec::new(), 0, Way::default()); // its lookout stops
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
         }
     }
 

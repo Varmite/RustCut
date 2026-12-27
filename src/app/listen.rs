@@ -76,7 +76,7 @@ impl Duck {
         let low = (base - self.by).max(-60.0);
         (spans.iter().filter(|s| s.0 - down < c.end() && s.1 + up > c.start))
             .flat_map(|&(a, b)| [(a - down, base), (a, low), (b, low), (b + up, base)])
-            .map(|(t, v)| Key { t: t - c.start + c.src_in, v, interp: Interp::Linear })
+            .map(|(t, v)| Key { t: t - c.start + c.src_in, v, interp: Interp::Linear, bend: [None; 2] })
             .collect()
     }
 }

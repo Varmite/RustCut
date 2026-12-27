@@ -1077,7 +1077,12 @@ impl App {
                     Fill::Blend => "Fades from each frame to the next. Quicker, but movement looks double.",
                     Fill::Nearest => "Shows each frame again until the next one.",
                 });
-                ui.weak("Source Frame is the frame of the clip shown at the playhead. Fewer frames between two keys is slower, the same frame twice holds, going down plays backwards.")
+                if ui.button("Edit Curve").on_hover_text("Shows its keys in the Spline panel. Pull their round handles to speed up or slow down gently.").clicked() {
+                    self.show_spline = true;
+                    self.spline_hidden.remove(crate::comp::FRAME);
+                    self.key_sel = node.anim.get(crate::comp::FRAME).into_iter().flat_map(|c| &c.keys).map(|k| (id, vec![crate::comp::FRAME.to_string()], k.t)).collect();
+                }
+                ui.weak("Source Frame is the frame of the clip shown at the playhead. Fewer frames between two keys is slower, the same frame twice holds, going down plays backwards. To speed up or slow down gently, pull the handles of its keys in the Spline panel.")
                     .on_hover_text("0 is the clip's first frame. A new node has keys at the clip's first and last frame, so nothing changes until you set others. Picture only: the clip keeps its length and sound. Everything wired in before this node is shown at that frame too, keyframes included.");
             }
             Op::Trails { mix, .. } => {

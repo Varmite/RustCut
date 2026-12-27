@@ -3020,7 +3020,7 @@ mod tests {
         let (mut t, len) = (Timeline::default(), 10 * SEC);
         let r = t.place(Kind::Audio, 0, clip(0, 0, 0, len, 0));
         let keys = [(1, 0.0, Interp::Hold), (4, -20.0, Interp::Linear), (8, 0.0, Interp::Linear)];
-        t.get_mut(r).unwrap().volume_keys.keys = keys.map(|(s, v, interp)| Key { t: s * SEC, v, interp }).to_vec();
+        t.get_mut(r).unwrap().volume_keys.keys = keys.map(|(s, v, interp)| Key { t: s * SEC, v, interp, bend: [None; 2] }).to_vec();
         let was = t.get(r).unwrap().volume_keys.clone();
         t.set_speed(r, -1.0, true, |_| len, |t| t);
         let now = &t.get(r).unwrap().volume_keys;

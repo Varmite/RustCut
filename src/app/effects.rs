@@ -124,7 +124,7 @@ fn layers(ops: Vec<(Op, Keys)>) -> Comp {
         for (name, keys) in keys {
             // Steady motion with two keys, eased otherwise (a fade in and out).
             let interp = if keys.len() == 2 && name != "Opacity" && !name.starts_with("Size") { Interp::Linear } else { Interp::Smooth };
-            let curve = crate::anim::Curve { keys: keys.into_iter().map(|(t, v)| Key { t, v, interp }).collect() };
+            let curve = crate::anim::Curve { keys: keys.into_iter().map(|(t, v)| Key { t, v, interp, bend: [None; 2] }).collect() };
             c.node_mut(id).unwrap().anim.insert(name.into(), curve);
         }
         below = Some(match below {

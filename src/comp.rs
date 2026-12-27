@@ -254,54 +254,147 @@ pub fn par_chunks<T: Send>(px: &mut [T], w: usize, f: impl Fn(usize, &mut [T]) +
     std::thread::scope(|s| (0..threads.min(h.div_ceil(per))).for_each(|_| drop(s.spawn(work))));
 }
 
-fn transpose(img: &Img) -> Img {
-    const N: usize = 16; // columns done together, so their cache lines are used up while they're loaded
+thread_local! {
+    /// Room for rows: that many threads asking for memory row by row wait for each other.
+    static ROW: std::cell::Cell<[Vec<[f32; 4]>; 4]> = const { std::cell::Cell::new([const { Vec::new() }; 4]) };
+}
+
+/// Three passes of a running-sum box blur along a row (close to a Gaussian), edges clamped. `part`: how much of the pixel after
+/// the last one counts too, on both sides.
+fn blur_row(row: &mut [[f32; 4]], src: &mut Vec<[f32; 4]>, (r, part): (usize, f32)) {
+    let w = row.len();
+    if (r == 0 && part == 0.0) || w < 2 {
+        return;
+    }
+    let n = 1.0 / ((2 * r + 1) as f32 + 2.0 * part);
+    for _ in 0..3 {
+        // The row with its ends going on, so nothing has to be checked on the way.
+        src.clear();
+        src.resize(r + 1, row[0]);
+        src.extend_from_slice(row);
+        src.resize(w + 2 * r + 2, row[w - 1]);
+        let mut sum = src[1..2 * r + 2].iter().fold([0f32; 4], |s, p| std::array::from_fn(|c| s[c] + p[c]));
+        for (((o, before), sub), add) in row.iter_mut().zip(&src[..]).zip(&src[1..]).zip(&src[2 * r + 2..]) {
+            *o = std::array::from_fn(|c| (sum[c] + part * (before[c] + add[c])) * n);
+            sum = std::array::from_fn(|c| sum[c] + add[c] - sub[c]);
+        }
+    }
+}
+
+/// One such pass down the lines of `src`, which begin with line `from` of a picture `h` high, for the lines `to` on in `out`.
+#[allow(clippy::too_many_arguments)]
+fn blur_down(src: &[[f32; 4]], from: usize, out: &mut [[f32; 4]], to: usize, w: usize, h: usize, sum: &mut Vec<[f32; 4]>, (r, part): (usize, f32)) {
+    let line = |y: isize| &src[(y.clamp(0, h as isize - 1) as usize - from) * w..][..w];
+    let r = r as isize;
+    sum.clear();
+    sum.resize(w, [0.0; 4]);
+    for y in to as isize - r..=to as isize + r {
+        sum.iter_mut().zip(line(y)).for_each(|(s, p)| (0..4).for_each(|c| s[c] += p[c]));
+    }
+    let n = 1.0 / ((2 * r + 1) as f32 + 2.0 * part);
+    for (y, out) in out.chunks_exact_mut(w).enumerate() {
+        let y = (to + y) as isize;
+        let (before, sub, add) = (line(y - r - 1), line(y - r), line(y + r + 1));
+        for ((((o, s), b), sub), add) in out.iter_mut().zip(sum.iter_mut()).zip(before).zip(sub).zip(add) {
+            *o = std::array::from_fn(|c| (s[c] + part * (b[c] + add[c])) * n);
+            (0..4).for_each(|c| s[c] += add[c] - sub[c]);
+        }
+    }
+}
+
+/// Both ways, a band of lines at a time: that stays in the processor's own memory, where whole pictures don't fit. Bands are always
+/// as high, so the result doesn't depend on the number of threads.
+fn boxes(img: &Img, x: (usize, f32), y: (usize, f32)) -> Img {
+    const BAND: usize = 96;
     let (w, h) = (img.w, img.h);
-    let mut out = Img::new(h, w);
-    par_chunks(&mut out.px, h * N, |b, rows| {
-        for y in 0..h {
-            for (k, row) in rows.chunks_mut(h).enumerate() {
-                row[y] = img.px[y * w + b * N + k];
+    let mut out = Img::new(w, h);
+    let still = y == (0, 0.0);
+    par_chunks(&mut out.px, w * BAND, |band, out| {
+        let (a, b) = (band * BAND, band * BAND + out.len() / w);
+        let mut room = ROW.take();
+        if still {
+            out.copy_from_slice(&img.px[a * w..b * w]);
+            out.chunks_exact_mut(w).for_each(|row| blur_row(row, &mut room[0], x));
+        } else {
+            // What each pass needs of the one before it.
+            let near = |k: usize| (a.saturating_sub(k * (y.0 + 1)), (b + k * (y.0 + 1)).min(h));
+            let [line, first, second, third] = &mut room;
+            let (n3, n2, n1) = (near(3), near(2), near(1));
+            first.clear();
+            first.extend_from_slice(&img.px[n3.0 * w..n3.1 * w]);
+            first.chunks_exact_mut(w).for_each(|row| blur_row(row, line, x));
+            second.resize((n2.1 - n2.0) * w, [0.0; 4]);
+            blur_down(first, n3.0, second, n2.0, w, h, line, y);
+            third.resize((n1.1 - n1.0) * w, [0.0; 4]);
+            blur_down(second, n2.0, third, n1.0, w, h, line, y);
+            blur_down(third, n1.0, out, a, w, h, line, y);
+        }
+        ROW.set(room);
+    });
+    out
+}
+
+pub fn blur(img: &Img, rx: usize, ry: usize) -> Img {
+    // A wide blur leaves nothing that a smaller picture couldn't hold: made there, and that enlarged.
+    let less = |r: usize| (r / 6).clamp(1, 4);
+    let (kx, ky) = (less(rx), less(ry));
+    let small = (kx, ky) != (1, 1);
+    // As wide as asked for, counting what making it smaller and larger blurs already.
+    let there = |r: usize, k: usize| {
+        if k == 1 {
+            return (r, 0.0);
+        }
+        let k2 = (k * k) as f32;
+        let v = ((r * (r + 1)) as f32 / k2 - 0.25) / 3.0;
+        let n = (((1.0 + 12.0 * v).sqrt() - 1.0) / 2.0).floor();
+        (n as usize, ((2.0 * n + 1.0) * (v - n * (n + 1.0) / 3.0) / (2.0 * ((n + 1.0) * (n + 1.0) - v))).max(0.0))
+    };
+    let (x, y) = (there(rx, kx), there(ry, ky));
+    if small { fine(&boxes(&coarse(img, kx, ky), x, y), img.w, img.h, kx, ky) } else { boxes(img, x, y) }
+}
+
+/// `kx` times narrower and `ky` times lower; past its edges a picture goes on as it ends.
+fn coarse(img: &Img, kx: usize, ky: usize) -> Img {
+    let mut out = Img::new(img.w.div_ceil(kx), img.h.div_ceil(ky));
+    let (w, n) = (out.w, 1.0 / (kx * ky) as f32);
+    par_rows(&mut out.px, w, |y, row| {
+        for j in 0..ky {
+            let from = (y * ky + j).min(img.h - 1) * img.w;
+            let line = &img.px[from..from + img.w];
+            for (o, part) in row.iter_mut().zip(line.chunks(kx)) {
+                part.iter().for_each(|p| (0..4).for_each(|c| o[c] += p[c] * n));
+                let (last, missing) = (part[part.len() - 1], (kx - part.len()) as f32 * n);
+                if missing > 0.0 {
+                    (0..4).for_each(|c| o[c] += last[c] * missing);
+                }
             }
         }
     });
     out
 }
 
-/// Three passes of a running-sum box blur along rows (close to a Gaussian), edges clamped.
-fn blur_rows(img: &mut Img, r: usize) {
-    if r == 0 || img.w < 2 {
-        return;
-    }
-    let w = img.w;
-    par_rows(&mut img.px, w, |_, row| {
-        let mut src = row.to_vec();
-        for _ in 0..3 {
-            let at = |i: isize| src[i.clamp(0, w as isize - 1) as usize];
-            let mut sum = [0f32; 4];
-            for i in -(r as isize)..=r as isize {
-                let p = at(i);
-                (0..4).for_each(|c| sum[c] += p[c]);
-            }
-            let n = (2 * r + 1) as f32;
-            for x in 0..w {
-                row[x] = sum.map(|v| v / n);
-                let (add, sub) = (at(x as isize + r as isize + 1), at(x as isize - r as isize));
-                (0..4).for_each(|c| sum[c] += add[c] - sub[c]);
-            }
-            src.copy_from_slice(row);
+/// Back to `w`x`h` from `coarse`, evenly from pixel to pixel.
+fn fine(img: &Img, w: usize, h: usize, kx: usize, ky: usize) -> Img {
+    let place = |i: usize, k: usize, n: usize| {
+        let at = (i as f32 + 0.5) / k as f32 - 0.5;
+        let from = (at.max(0.0) as usize).min(n.saturating_sub(2));
+        (from, (from + 1).min(n - 1), at - from as f32) // on along the same slope past the outer ones
+    };
+    let mut out = Img::new(w, h);
+    par_rows(&mut out.px, w, |y, row| {
+        let (a, b, k) = place(y, ky, img.h);
+        let (a, b) = (&img.px[a * img.w..][..img.w], &img.px[b * img.w..][..img.w]);
+        let mut room = ROW.take();
+        let line = &mut room[0];
+        line.clear();
+        line.extend(a.iter().zip(b).map(|(a, b)| -> [f32; 4] { std::array::from_fn(|c| a[c] + (b[c] - a[c]) * k) }));
+        for (x, o) in row.iter_mut().enumerate() {
+            let (a, b, k) = place(x, kx, img.w);
+            let (a, b) = (line[a], line[b]);
+            *o = std::array::from_fn(|c| (a[c] + (b[c] - a[c]) * k).max(0.0));
         }
+        ROW.set(room);
     });
-}
-
-pub fn blur(img: &Img, rx: usize, ry: usize) -> Img {
-    let mut out = img.clone();
-    blur_rows(&mut out, rx);
-    if ry > 0 {
-        let mut t = transpose(&out);
-        blur_rows(&mut t, ry);
-        out = transpose(&t);
-    }
     out
 }
 
@@ -1547,7 +1640,7 @@ impl Node {
         keys.dedup_by_key(|k| k.0);
         let at = |t| turn(std::array::from_fn(|i| curves[i].as_ref().and_then(|c| c.value(t)).unwrap_or(was[i])));
         for (i, name) in new.into_iter().enumerate() {
-            let c = Curve { keys: keys.iter().map(|&(t, interp)| Key { t, v: at(t)[i], interp }).collect() };
+            let c = Curve { keys: keys.iter().map(|&(t, interp)| Key { t, v: at(t)[i], interp, bend: [None; 2] }).collect() };
             // An aspect that never changes is a plain setting.
             match c.keys.first().map(|k| k.v) {
                 Some(v) if name == "Aspect" && c.keys.iter().all(|k| (k.v - v).abs() < 1e-4) => self.op.set(name, v),
@@ -1834,7 +1927,7 @@ impl Comp {
         let interp = if zoom.ease { Interp::Smooth } else { Interp::Linear };
         let ends = zoom.ends();
         for (name, v) in [("Center X", ends.map(|e| e.0[0])), ("Center Y", ends.map(|e| e.0[1])), ("Size", ends.map(|e| e.1))] {
-            let mut keys = vec![Key { t: a, v: v[0], interp }, Key { t: b, v: v[1], interp }];
+            let mut keys = vec![Key { t: a, v: v[0], interp, bend: [None; 2] }, Key { t: b, v: v[1], interp, bend: [None; 2] }];
             keys.sort_by_key(|k| k.t);
             if let Some(n) = c.nodes.iter_mut().find(|n| n.id == id) {
                 n.anim.insert(name.into(), Curve { keys });
@@ -2101,7 +2194,10 @@ impl Comp {
                 if new != old {
                     let by = (new as f64 / old as f64) as f32;
                     *frame *= by;
-                    n.anim.values_mut().flat_map(|c| &mut c.keys).for_each(|k| k.v *= by);
+                    n.anim.values_mut().flat_map(|c| &mut c.keys).for_each(|k| {
+                        k.v *= by;
+                        k.bend.iter_mut().flatten().for_each(|b| b[1] *= by);
+                    });
                     count.fps = (fps.0 * count.fps.0.signum(), fps.1);
                 }
                 continue;
@@ -2110,7 +2206,7 @@ impl Comp {
             *count = Some(Count { from: if back { b } else { a }, last: if back { a } else { b }, fps: (if back { -fps.0 } else { fps.0 }, fps.1) });
             let last = (fps.frame_of(b) - fps.frame_of(a)) as f32;
             let ends = if back { [(a, last), (b, 0.0)] } else { [(a, 0.0), (b, last)] };
-            let key = |(t, v)| Key { t, v, interp: Interp::Linear };
+            let key = |(t, v)| Key { t, v, interp: Interp::Linear, bend: [None; 2] };
             n.anim.entry(FRAME.into()).or_insert_with(|| Curve { keys: ends[..if a < b { 2 } else { 1 }].iter().copied().map(key).collect() });
         }
     }
@@ -2119,7 +2215,7 @@ impl Comp {
     #[cfg(test)]
     pub fn stretch(&mut self, speed: f32, fill: Fill) -> u32 {
         let id = self.add(Op::Stretch { frame: 0.0, fill, count: Some(Count { from: 0, last: 0, fps: (30, 1) }) }, [0.0; 2]);
-        let key = |t, v| Key { t, v, interp: Interp::Linear };
+        let key = |t, v| Key { t, v, interp: Interp::Linear, bend: [None; 2] };
         self.node_mut(id).unwrap().anim.insert(FRAME.into(), Curve { keys: vec![key(0, 0.0), key(100 * SEC, 3000.0 * speed)] });
         id
     }
@@ -2786,6 +2882,65 @@ mod tests {
     }
 
     /// Every tracker operation renders the motion it tracked (paths made by hand: 0.1 to the right at t=1).
+    #[test]
+    #[ignore]
+    fn blur_parts_speed() {
+        let rgba: Vec<u8> = (0..1920 * 1080 * 4).map(|i| (i * 7 % 251) as u8).collect();
+        for threads in [0, 5] {
+            set_threads(threads);
+            let mid = |name: &str, f: &mut dyn FnMut()| {
+                let mut v: Vec<f64> = (0..15).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1000.0 }).collect();
+                v.sort_by(f64::total_cmp);
+                println!("{threads:2} threads, {name}: {:.1} ms", v[7]);
+            };
+            let img = Img::from_rgba(&rgba, 1920, 1080);
+            mid("empty picture", &mut || { std::hint::black_box(Img::new(1920, 1080)); });
+            mid("copy", &mut || { std::hint::black_box(img.clone()); });
+            mid("from bytes", &mut || { std::hint::black_box(Img::from_rgba(&rgba, 1920, 1080)); });
+            mid("to bytes", &mut || { std::hint::black_box(img.to_rgba()); });
+            mid("moved", &mut || { std::hint::black_box(motion::warp(&img, &Xform { size: 1.1, ..Default::default() }.matrix(1920, 1080), Edge::Clear)); });
+            for r in [4, 12, 24] { mid(&format!("blur {r}"), &mut || { std::hint::black_box(blur(&img, r, r)); }); }
+            mid("smaller", &mut || { std::hint::black_box(coarse(&img, 2, 2)); });
+            let small = coarse(&img, 2, 2);
+            mid("larger", &mut || { std::hint::black_box(fine(&small, 1920, 1080, 2, 2)); });
+            mid("small blurred", &mut || { std::hint::black_box(boxes(&small, (6, 0.5), (6, 0.5))); });
+        }
+        set_threads(0);
+    }
+
+    /// Wide blurs are made on a smaller picture; nobody can tell.
+    #[test]
+    fn wide_blurs_look_like_exact_ones() {
+        for (w, h) in [(320, 180), (199, 149)] {
+            // Hard edges, a cut-out, and single dots (not at the border, which counts on and on in an exact one).
+            let img = Img { w, h, px: (0..w * h).map(|i| {
+                let (x, y) = (i % w, i / w);
+                let a = if (x / 40 + y / 30) % 3 == 0 { 0.0 } else { 1.0 };
+                [((x / 25) % 2) as f32 * a, if i % 997 == 0 && (4..w - 4).contains(&x) && (4..h - 4).contains(&y) { a } else { 0.2 * a }, x as f32 / w as f32 * a, a]
+            }).collect() };
+            for (rx, ry) in [(1, 1), (3, 0), (0, 4), (4, 9), (11, 11), (12, 12), (17, 17), (24, 24), (40, 40), (30, 0), (5, 26)] {
+                // Three plain averages each way.
+                let mut exact = img.clone();
+                for (r, down) in [(rx, false), (ry, true)].into_iter().flat_map(|k| [k; 3]) {
+                    let was = exact.clone();
+                    let get = |i: usize, d: isize| {
+                        let (x, y) = ((i % w) as isize + if down { 0 } else { d }, (i / w) as isize + if down { d } else { 0 });
+                        was.px[y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize]
+                    };
+                    let r = r as isize;
+                    for (i, o) in exact.px.iter_mut().enumerate() {
+                        *o = (-r..=r).map(|d| get(i, d)).fold([0.0; 4], |s, p| std::array::from_fn(|c| s[c] + p[c])).map(|v| v / (2 * r + 1) as f32);
+                    }
+                }
+                let (worst, at) = blur(&img, rx, ry).px.iter().zip(&exact.px).enumerate().map(|(i, (a, b))| ((0..4).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max), (i % w, i / w)))
+                    // Within a blur's reach of the border what lies past it counts, and that's made up either way.
+                    .map(|(off, (x, y))| (if x.min(w - 1 - x) < 2 * rx || y.min(h - 1 - y) < 2 * ry { off / 4.0 } else { off }, (x, y)))
+                    .max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+                assert!(worst < 1.5 / 255.0, "{w}x{h} {rx} {ry}: {} levels off at {at:?}", worst * 255.0);
+            }
+        }
+    }
+
     /// A picture lower or narrower than the shares work is handed out in is done all the same.
     #[test]
     fn thin_pictures_are_blurred_too() {
@@ -2894,7 +3049,7 @@ mod tests {
             }
             let n = c.node_mut(id).unwrap();
             if n.op.values().iter().any(|v| v.0 == "Center X") {
-                n.anim.insert("Center X".into(), Curve { keys: [(0, 0.25), (sec, 0.75)].map(|(t, v)| crate::anim::Key { t, v, interp: crate::anim::Interp::Linear }).into() });
+                n.anim.insert("Center X".into(), Curve { keys: [(0, 0.25), (sec, 0.75)].map(|(t, v)| crate::anim::Key { t, v, interp: crate::anim::Interp::Linear, bend: [None; 2] }).into() });
             }
             (c, id)
         };
@@ -3491,7 +3646,7 @@ mod tests {
         let old: Xform = serde_json::from_str(r#"{"center":[0.5,0.5],"size":2.0,"angle":0.0,"flip_h":false,"flip_v":false}"#).unwrap();
         assert_eq!((old.scale(), old.is_still()), ([2.0; 2], false));
         assert!(Xform { sizes: Some([1.0; 2]), ..Default::default() }.is_still());
-        let key = |t, v| Key { t, v, interp: Interp::Linear };
+        let key = |t, v| Key { t, v, interp: Interp::Linear, bend: [None; 2] };
         let mut c = Comp::new();
         let id = c.add(Op::Transform(Xform { size: 0.5, aspect: 2.0, angle: 30.0, ..Default::default() }), [0.0; 2]);
         let n = c.node_mut(id).unwrap();
@@ -3539,7 +3694,7 @@ mod tests {
             f.xform = Xform { size, center, angle, ..Xform::default() };
             n.shutter = shutter;
             if shutter > 0 {
-                let keys = [(0, 0.5), (SEC, 1.5)].map(|(t, v)| Key { t, v, interp: Interp::Linear }).into();
+                let keys = [(0, 0.5), (SEC, 1.5)].map(|(t, v)| Key { t, v, interp: Interp::Linear, bend: [None; 2] }).into();
                 n.anim.insert("Center X".into(), Curve { keys });
             }
             let c = c.with_fade([0, 0, 0, 0]);

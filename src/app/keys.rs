@@ -28,6 +28,18 @@ pub struct KeyDrag {
     range: Option<(f32, f32)>,
 }
 
+/// A handle being pulled: the curve as it was, its name and key there, which side, whether the other one goes along, and the panel's
+/// value range, which stays put meanwhile.
+#[derive(Clone)]
+pub struct HandleDrag {
+    before: Curve,
+    name: String,
+    key: usize,
+    side: usize,
+    both: bool,
+    range: (f32, f32),
+}
+
 /// One row of keys: a single value, or a joined multi-part value.
 pub(super) struct Lane {
     pub label: String,
@@ -141,7 +153,7 @@ fn diamond(p: &egui::Painter, c: Pos2, r: f32, fill: Color32, selected: bool) {
 fn set_interp(n: &mut Node, names: &[String], t: i64, i: Interp) {
     for c in curves(&mut n.anim, names) {
         if let Some(k) = c.find(t) {
-            c.keys[k].interp = i;
+            c.ease(k, i);
         }
     }
 }
@@ -272,7 +284,7 @@ impl App {
             self.set_comp(r, comp);
         }
         if !ui.input(|i| i.pointer.any_down()) {
-            self.key_drag = None;
+            (self.key_drag, self.handle_drag) = (None, None);
         }
     }
 
@@ -524,10 +536,10 @@ impl App {
         ui.horizontal(|ui| match picked.first() {
             Some((_, names, _)) => {
                 ui.label(if picked.len() == 1 { format!("{} key:", names[0]) } else { format!("{} keys:", picked.len()) });
-                let interp = |s: &KeySel| comp.node(id)?.anim.get(&s.1[0]).and_then(|c| c.find(s.2).map(|i| c.keys[i].interp));
+                let interp = |s: &KeySel| comp.node(id)?.anim.get(&s.1[0]).and_then(|c| c.find(s.2).filter(|&i| c.keys[i].bend[1].is_none()).map(|i| c.keys[i].interp));
                 let current = interp(&picked[0]).filter(|i| picked.iter().all(|s| interp(s) == Some(*i)));
                 for i in Interp::ALL {
-                    if ui.selectable_label(current == Some(i), i.label()).on_hover_text("How this key travels to the next one").clicked() {
+                    if ui.selectable_label(current == Some(i), i.label()).on_hover_text("How this key travels to the next one, without what its handles did").clicked() {
                         ease(comp, &picked, i);
                     }
                 }
@@ -540,7 +552,7 @@ impl App {
                 ui.weak("Joined values (like Center X/Y) move as one: split them to ease each part.");
             }
             None => {
-                ui.weak("Click a key to ease it · drag to move · double-click a curve to add a key");
+                ui.weak("Click a key for its handles · drag to move · double-click a curve to add a key");
             }
         });
 
@@ -568,9 +580,13 @@ impl App {
                 (lo, hi) = (lo.min(v), hi.max(v));
             }
             c.keys.iter().filter(|k| axis.shows(k.t)).for_each(|key| (lo, hi) = (lo.min(key.v), hi.max(key.v)));
+            for (_, _, t) in picked.iter().filter(|s| s.1[0] == *k && axis.shows(s.2)) {
+                let i = c.find(*t).unwrap_or(usize::MAX);
+                (0..2).filter_map(|side| c.handle(i, side)).for_each(|h| (lo, hi) = (lo.min(c.keys[i].v + h[1]), hi.max(c.keys[i].v + h[1])));
+            }
         }
         let pad = ((hi - lo) * 0.1).max(0.05 * hi.abs().max(1.0));
-        let (lo, hi) = self.key_drag.as_ref().and_then(|d| d.range).unwrap_or((lo - pad, hi + pad));
+        let (lo, hi) = self.key_drag.as_ref().and_then(|d| d.range).or(self.handle_drag.as_ref().map(|d| d.range)).unwrap_or((lo - pad, hi + pad));
         let y = |v: f32| axis.rect.bottom() - (v - lo) / (hi - lo) * axis.rect.height();
         let v_of = |y: f32| lo + (axis.rect.bottom() - y) / axis.rect.height() * (hi - lo);
         for i in 0..=4 {
@@ -611,6 +627,31 @@ impl App {
                 let n = comp.node_mut(id).unwrap();
                 resp.context_menu(|ui| if self.key_sel.len() > 1 { many = many_menu(ui, self.key_sel.len()).or(many) } else { key_menu(ui, n, Some(&lane), key.t) });
             }
+        }
+        // Handles of the selected ones. Drawn over the keys, so one that's pulled in can be got out again.
+        let per = axis.rect.width() / (axis.t1 - axis.t0).max(1) as f32;
+        for (_, names, t) in picked.iter().filter(|s| visible.contains(&s.1[0]) && self.key_drag.is_none()) {
+            let Some(c) = comp.node(id).and_then(|n| n.anim.get(&names[0])).cloned() else { continue };
+            let Some(i) = c.find(*t) else { continue };
+            let from = pos2(axis.x(*t), y(c.keys[i].v));
+            for side in 0..2 {
+                let Some(h) = c.handle(i, side) else { continue };
+                let at = pos2(from.x + h[0] * per, y(c.keys[i].v + h[1]));
+                let resp = ui.interact(Rect::from_center_size(at, vec2(14.0, 14.0)), ui.make_persistent_id(("spline-handle", id, &names[0], *t, side)), Sense::drag()).on_hover_text("Pull to shape the curve. Hold Alt to pull this side by itself.");
+                let on = resp.hovered() || self.handle_drag.as_ref().is_some_and(|d| (&d.name, d.key, d.side) == (&names[0], i, side));
+                p.line_segment([from, at], Stroke::new(1.0, Color32::from_gray(170)));
+                p.circle(at, if on { 5.0 } else { 4.0 }, if on { Color32::WHITE } else { color(&names[0]) }, Stroke::new(1.0, Color32::from_gray(20)));
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    self.handle_drag = Some(HandleDrag { both: c.even(i) && !ui.input(|i| i.modifiers.alt), before: c.clone(), name: names[0].clone(), key: i, side, range: (lo, hi) });
+                }
+            }
+        }
+        if let (Some(d), Some(pos)) = (&self.handle_drag, ui.input(|i| i.pointer.interact_pos()))
+            && let Some(c) = comp.node_mut(id).and_then(|n| n.anim.get_mut(&d.name))
+        {
+            let (mut new, key) = (d.before.clone(), d.before.keys[d.key]);
+            new.pull(d.key, d.side, [(pos.x - axis.x(key.t)) / per, v_of(pos.y) - key.v], d.both);
+            *c = new;
         }
         self.apply_many(comp, many);
         if let Some(b) = band {

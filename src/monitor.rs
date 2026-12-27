@@ -103,6 +103,8 @@ pub struct Monitor {
     pub quick: bool,
     /// The playback resolution: pictures this many times smaller than usual, until it's left alone.
     pub small: usize,
+    /// Looks too heavy to play are made smaller meanwhile.
+    pub keep_up: bool,
     /// Width of the picture as last painted, in screen pixels.
     shown: std::cell::Cell<Option<f32>>,
     /// Screen pixels per pixel of the picture; None fits it into the viewer. And where its middle is, from the viewer's.
@@ -145,6 +147,7 @@ impl Monitor {
             frame_no: 0,
             quick: false,
             small: 1,
+            keep_up: true,
         }
     }
 
@@ -357,7 +360,7 @@ impl Monitor {
     }
 
     pub fn refresh(&self, p: Program) {
-        self.player.request(p.video, self.playhead, Way { quick: self.quick, playing: self.playing.is_some() && self.rate == 1, small: self.small });
+        self.player.request(p.video, self.playhead, Way { quick: self.quick, playing: self.playing.is_some() && self.rate == 1, small: self.small, keep_up: self.keep_up });
     }
 
     pub fn paint(&self, ui: &egui::Ui, rect: Rect, empty: &str) {
