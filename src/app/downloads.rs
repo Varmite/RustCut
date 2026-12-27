@@ -9,7 +9,7 @@ use super::edit::VIDEO_CLIP;
 use super::widgets::{BAR, round_button, round_fill};
 use super::{ACCENT, App};
 use crate::ff::{self, Step};
-use crate::smart::Kit;
+use crate::smart::{self, Kit};
 use crate::update;
 
 const RED: Color32 = Color32::from_rgb(230, 110, 90);
@@ -35,14 +35,14 @@ impl App {
         let root = self.library.root.clone();
         std::thread::spawn(move || crate::matte::tidy(&root));
         // Raise this when something new needs a download: people who have RustCut already are told once.
-        const OFFERS: u32 = 1;
-        let new = std::mem::replace(&mut self.prefs.offered, OFFERS) < OFFERS && !crate::smart::SPEECH.installed();
+        const OFFERS: u32 = 2;
+        let new = std::mem::replace(&mut self.prefs.offered, OFFERS) < OFFERS && !(smart::UPSCALE.installed() && smart::RIFE.installed());
         if std::mem::replace(&mut self.prefs.welcomed, true) {
             if new {
                 self.dialog = Some(super::Dialog::News);
             }
         } else {
-            if new || !ff::installed() || !crate::smart::FAST.installed() {
+            if new || !ff::installed() || !smart::FAST.installed() {
                 self.dialog = Some(super::Dialog::Welcome);
             }
         }
@@ -182,11 +182,28 @@ impl App {
             }
         });
         self.speech_item(ui);
+        self.enhance_item(ui);
         item(ui, voice, "NVIDIA Audio Effects", "Optional", "Takes noise and echo out of recordings and brings lost detail back. For RTX graphics cards.", |ui| {
             if self.nvidia_ui(ui, true) {
                 done(ui, "Installed");
             }
         });
+    }
+
+    /// The models of `enhance.rs`, for the settings, the welcome and the news after an update.
+    pub(super) fn enhance_item(&mut self, ui: &mut egui::Ui) {
+        item(ui, enlarge, "AI Upscale and slow motion", "Optional", "Makes small or old clips up to 4 times bigger, with detail, and draws the pictures between two frames for slow motion. For a good graphics card.", |ui| {
+            if smart::UPSCALE.installed() { done(ui, "AI Upscale installed") } else { self.upscaler_ui(ui) }
+            if smart::RIFE.installed() { done(ui, "AI slow motion installed") } else { self.rife_ui(ui) }
+        });
+    }
+
+    pub(super) fn upscaler_ui(&mut self, ui: &mut egui::Ui) {
+        self.kit_ui(ui, &smart::UPSCALE, "AI Upscale", "AI Upscale needs this model once", "Real-ESRGAN, published by AMD, Apache 2.0", true);
+    }
+
+    pub(super) fn rife_ui(&mut self, ui: &mut egui::Ui) {
+        self.kit_ui(ui, &smart::RIFE, "AI slow motion", "AI slow motion needs this model once", "RIFE 4.25 lite by hzwer, converted by t9749, MIT", true);
     }
 }
 
@@ -226,6 +243,22 @@ fn films(p: &egui::Painter, r: Rect) {
     round_fill(p, screen, 8.0, VIDEO_CLIP);
     let m = screen.center();
     p.add(Shape::convex_polygon(vec![m + vec2(-6.0, -9.0), m + vec2(10.0, 0.0), m + vec2(-6.0, 9.0)], Color32::from_gray(245), Stroke::NONE));
+}
+
+/// A small picture becomes a big, sharp one.
+fn enlarge(p: &egui::Painter, r: Rect) {
+    let c = r.center();
+    let scene = |at: Rect, k: f32| {
+        round_fill(p, at, 4.0 + 3.0 * k, VIDEO_CLIP);
+        let on = |x: f32, y: f32| at.min + vec2(at.width() * x, at.height() * y);
+        p.circle_filled(on(0.72, 0.3), 5.0 * k, Color32::from_gray(245));
+        p.add(Shape::convex_polygon(vec![on(0.12, 0.84), on(0.4, 0.34), on(0.68, 0.84)], Color32::from_gray(225), Stroke::NONE));
+    };
+    scene(Rect::from_center_size(c + vec2(-56.0, 16.0), vec2(34.0, 22.0)), 0.5);
+    scene(Rect::from_center_size(c + vec2(30.0, 0.0), vec2(96.0, 62.0)), 1.5);
+    let grey = Color32::from_gray(130);
+    p.line_segment([c + vec2(-34.0, 16.0), c + vec2(-29.0, 16.0)], Stroke::new(2.0, grey));
+    p.add(Shape::convex_polygon(vec![c + vec2(-30.0, 11.0), c + vec2(-23.0, 16.0), c + vec2(-30.0, 21.0)], grey, Stroke::NONE));
 }
 
 /// Someone in a landscape, picked out by one stroke (the colours the viewer uses for it).

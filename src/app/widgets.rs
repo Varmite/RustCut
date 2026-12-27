@@ -313,6 +313,17 @@ pub fn paint_icon(p: &egui::Painter, name: &str, c: egui::Pos2, s: f32, col: Col
         "marker" => vec![Shape::convex_polygon(vec![at(-0.55, -0.85), at(0.55, -0.85), at(0.55, 0.3), at(0.0, 0.9), at(-0.55, 0.3)], col, Stroke::NONE)],
         "fit" => vec![line(&[(-1.0, -0.8), (-1.0, 0.8)], 1.4), line(&[(1.0, -0.8), (1.0, 0.8)], 1.4), line(&[(-0.7, 0.0), (0.7, 0.0)], 1.3), line(&[(-0.4, -0.3), (-0.7, 0.0), (-0.4, 0.3)], 1.3), line(&[(0.4, -0.3), (0.7, 0.0), (0.4, 0.3)], 1.3)],
         "cinema" => [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].iter().map(|&(x, y)| line(&[(x * 0.3, y * 0.8), (x, y * 0.8), (x, y * 0.25)], 1.4)).collect(),
+        // Spline panel: zoom both ways, a magnifier, keys in a frame, how a key goes on, picking and adding keys.
+        "wide" | "tall" => {
+            let turn = |(x, y): (f32, f32)| if name == "wide" { (x, y) } else { (y, x) };
+            [-1.0, 1.0].map(|s: f32| line(&[(s * 0.45, -0.5), (s * 0.95, 0.0), (s * 0.45, 0.5)].map(turn), 1.4)).into_iter().chain([Shape::circle_filled(c, 1.0, col)]).collect()
+        }
+        "lens" => vec![Shape::circle_stroke(at(-0.15, -0.15), s * 0.7, Stroke::new(1.3, col)), line(&[(0.35, 0.35), (1.0, 1.0)], 1.6), line(&[(-0.5, -0.15), (0.2, -0.15)], 1.2), line(&[(-0.15, -0.5), (-0.15, 0.2)], 1.2)],
+        "fit_keys" => vec![boxed(-0.95, -0.95, 0.95, 0.95), line(&[(-0.5, 0.45), (0.45, -0.4)], 1.2), bar(-0.7, 0.2, -0.25, 0.65), bar(0.25, -0.65, 0.7, -0.2)],
+        "linear" => vec![line(&[(-0.9, 0.8), (0.9, -0.8)], 1.4), Shape::circle_filled(at(-0.9, 0.8), 1.8, col), Shape::circle_filled(at(0.9, -0.8), 1.8, col)],
+        "hold" => vec![line(&[(-0.9, 0.7), (0.9, 0.7), (0.9, -0.8)], 1.4), Shape::circle_filled(at(-0.9, 0.7), 1.8, col), Shape::circle_filled(at(0.9, -0.8), 1.8, col)],
+        "pick_keys" => [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].iter().map(|&(x, y)| line(&[(x * 0.5, y), (x, y), (x, y * 0.5)], 1.2)).chain([bar(-0.55, 0.1, -0.1, 0.55), bar(0.1, -0.55, 0.55, -0.1)]).collect(),
+        "add_key" => vec![line(&[(0.3, -0.45), (0.95, 0.25), (0.3, 0.95), (-0.35, 0.25), (0.3, -0.45)], 1.4), line(&[(-1.0, -0.6), (-0.3, -0.6)], 1.3), line(&[(-0.65, -0.95), (-0.65, -0.25)], 1.3)],
         "dual" => vec![boxed(-1.0, -0.7, -0.08, 0.7), boxed(0.08, -0.7, 1.0, 0.7)],
         "single" => vec![boxed(-0.8, -0.7, 0.8, 0.7)],
         // Compose tools.

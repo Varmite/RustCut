@@ -60,6 +60,15 @@ impl Gpu {
     }
 }
 
+/// Whether the graphics card the app works on is one by AMD.
+pub fn on_amd() -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    static AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // The first one listed is what `Gpu::new` and FFmpeg take too.
+    let vendor = || unsafe { CreateDXGIFactory1::<IDXGIFactory1>()?.EnumAdapters1(0)?.GetDesc1() }.map(|d| d.VendorId);
+    *AMD.get_or_init(|| vendor() == Ok(0x1002))
+}
+
 fn pack(hi: u32, lo: u32) -> u64 {
     (hi as u64) << 32 | lo as u64
 }

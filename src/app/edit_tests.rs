@@ -2099,7 +2099,7 @@ fn the_first_start_says_hello_once() {
     r.app.dialog = Some(super::Dialog::Welcome);
     r.step(vec![]);
     r.step(vec![]);
-    for text in ["Welcome to RustCut", "FFmpeg", "Smart Mask models", "Transcription", "NVIDIA Audio Effects"] {
+    for text in ["Welcome to RustCut", "FFmpeg", "Smart Mask models", "Transcription", "AI Upscale and slow motion", "NVIDIA Audio Effects"] {
         r.find(text);
     }
     r.click_text("Start Editing");
@@ -2111,10 +2111,10 @@ fn the_first_start_says_hello_once() {
         r.app.dialog = None;
         r.app.first_start(&ctx);
         assert!(r.app.dialog.is_none());
-        // Someone who had RustCut before there was transcription hears of it, once.
-        r.app.prefs.offered = 0;
+        // Someone who had RustCut before the newest models hears of them, once.
+        r.app.prefs.offered = 1;
         r.app.first_start(&ctx);
-        assert_eq!(matches!(r.app.dialog, Some(super::Dialog::News)), !crate::smart::SPEECH.installed());
+        assert_eq!(matches!(r.app.dialog, Some(super::Dialog::News)), !(crate::smart::UPSCALE.installed() && crate::smart::RIFE.installed()));
         r.app.dialog = None;
         r.app.first_start(&ctx);
         assert!(r.app.dialog.is_none());
@@ -2588,4 +2588,32 @@ fn a_speed_slider_reaches_every_clip_at_each_step() {
         r.app.timeline = r.app.with_speed(base.clone(), &[vid(0, 0), vid(0, 4)], |_| speed);
         assert_eq!(row(&r, Kind::Video, 0), [(0, 0.0, end / 2.0), (0, end / 2.0, end)]);
     }
+}
+
+/// AI Upscale: for every selected clip, one undo step, only offered below 4K, and it reaches the player's program.
+#[test]
+fn ai_upscale_is_a_switch_on_the_clip() {
+    let mut r = rig("upscale");
+    r.app.media[1].info.width = 3840;
+    r.app.media[1].info.height = 2160;
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    put(&mut r, 0, 4, (0, 4), 0, 0);
+    put(&mut r, 1, 8, (0, 4), 0, 0);
+    let on = |r: &Rig| r.app.timeline.video[0].clips.iter().map(|c| c.upscale).collect::<Vec<_>>();
+    r.app.show_inspector = true;
+    r.app.selection = vec![vid(0, 0), vid(0, 4)];
+    assert!(r.app.output_program().video[0].stack.is_none());
+    r.step(vec![]);
+    scroll_to(&mut r, "AI Upscale");
+    r.click_text("AI Upscale");
+    assert_eq!(on(&r), [true, true, false]);
+    let p = r.app.output_program();
+    let ups: Vec<_> = p.video.iter().map(|s| s.stack.as_ref().is_some_and(|s| s.layers[0].seg.upscale)).collect();
+    assert_eq!(ups, [true, true, false]);
+    r.app.undo();
+    assert_eq!(on(&r), [false; 3]);
+    r.app.selection = vec![vid(0, 8)];
+    r.step(vec![]);
+    scroll_to(&mut r, "Dynamic Zoom");
+    assert!(r.find_all("AI Upscale").is_empty(), "it's 4K already");
 }

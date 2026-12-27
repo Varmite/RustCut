@@ -318,6 +318,7 @@ impl App {
                 let id = base.inspector(); // only saved once a value changes
                 self.inspect_node(ui, v, base, id);
                 self.speed_ui(ui, v);
+                self.upscale_ui(ui, v);
                 self.dynamic_zoom_ui(ui, v);
                 ui.separator();
                 self.shake_ui(ui, v);
@@ -485,6 +486,35 @@ impl App {
                 set.unwrap_or(was.abs()) * way
             });
             self.reselect(&now);
+        }
+    }
+
+    /// AI Upscale, for clips smaller than 4K.
+    fn upscale_ui(&mut self, ui: &mut egui::Ui, r: ClipRef) {
+        let refs: Vec<ClipRef> = self.selected_with(r).into_iter().chain([r]).collect();
+        let Some(clip) = self.timeline.get(r).filter(|c| !c.adjust && !crate::decode::is_made(&self.media[c.media].path)) else { return };
+        let (info, mut on) = (&self.media[clip.media].info, clip.upscale);
+        let size = crate::enhance::bigger(info.width as usize, info.height as usize);
+        if size.is_none() && !on {
+            return;
+        }
+        ui.separator();
+        let hint = "Real-ESRGAN by AMD makes the clip bigger and draws the detail it lacks. For small or old footage, and for zooming in. Shows in renders and exported stills; the viewer shows the clip as it is. Renders take much longer.";
+        if ui.checkbox(&mut on, "AI Upscale").on_hover_text(hint).changed() {
+            let before = self.timeline.clone();
+            for r in refs.into_iter().filter(|r| r.kind == Kind::Video) {
+                let made = self.timeline.get(r).is_none_or(|c| c.adjust || c.caption || crate::decode::is_made(&self.media[c.media].path));
+                if let Some(c) = self.timeline.get_mut(r).filter(|_| !made) {
+                    c.upscale = on;
+                }
+            }
+            self.commit(before);
+        }
+        if on {
+            ui.weak(size.map_or_else(|| "It's about 4K already: nothing changes.".into(), |(w, h)| format!("Rendered from {w} × {h}. The viewer stays as it is.")));
+            if !crate::smart::UPSCALE.installed() {
+                self.upscaler_ui(ui);
+            }
         }
     }
 

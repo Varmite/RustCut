@@ -601,16 +601,17 @@ fn keys_are_moved_together() {
 
     // The Spline panel: the same keys, and their values go along. Its value labels say where a value is.
     r.app.undo();
-    (r.app.show_keys, r.app.show_spline) = (false, true);
+    (r.app.show_keys, r.app.show_spline, r.app.panels.comp_pool) = (false, true, false);
     r.step(vec![]);
     r.step(vec![]);
     let was = keys(&r);
-    let (twenty, up) = (r.find("20.00").y, r.find("26.00").y);
+    let (twenty, up) = (value_y(&mut r, "20"), value_y(&mut r, "26"));
     let mut at = std::collections::HashMap::new();
-    for i in 0..300 {
-        let x = r.find("20.00").x + 30.0 + i as f32;
+    let mut x = in_spline(&mut r, "20").x + 30.0;
+    while !at.contains_key(&53) {
         click(&mut r, egui::pos2(x, up - 3.0));
-        at.entry(fps.frame_of(r.app.timeline_mon.playhead)).or_insert(x + 1.0);
+        x += 1.0;
+        at.entry(fps.frame_of(r.app.timeline_mon.playhead)).or_insert(x);
     }
     r.app.key_sel = [was[0].0, was[2].0].map(|f| (blur, vec!["Size".into()], fps.time_of(f))).into();
     r.drag(egui::pos2(at[&50], twenty), egui::pos2(at[&53], up));
@@ -623,6 +624,184 @@ fn keys_are_moved_together() {
     r.app.delete_selected_keys();
     (0..2).for_each(|_| r.step(vec![]));
     assert!(comp(&r).node(blur).unwrap().anim.is_empty());
+}
+
+/// A text in the Spline panel, under its title; the one furthest left.
+fn in_spline(r: &mut Rig, text: &str) -> Pos2 {
+    let title = r.find_all("Spline").into_iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    let all = r.find_all(text).into_iter().filter(|p| p.x > title.x - 26.0 && p.y > title.y);
+    all.min_by(|a, b| a.x.total_cmp(&b.x)).unwrap_or_else(|| panic!("{text:?} isn't in the Spline panel"))
+}
+
+/// Where the Spline panel's line for a value is: its number stands just above it, at the graph's left.
+fn value_y(r: &mut Rig, v: &str) -> f32 {
+    in_spline(r, v).y + 7.0
+}
+
+/// Everything in the Spline panel round its graph: zooming, scrolling, the tree, the tools and typed numbers.
+#[test]
+fn the_spline_panel_shows_and_edits_keys() {
+    use crate::anim::Interp;
+    let mut r = rig("compose-spline", Page::Compose);
+    let fps = r.app.clip_fps(CLIP);
+    let mut c = Comp::new();
+    let blur = c.add_effect(Op::Blur { size: [10.0; 2], lock: true });
+    for (f, v) in [(10, 10.0), (20, 30.0), (50, 20.0)] {
+        c.node_mut(blur).unwrap().anim.entry("Size".into()).or_default().set(fps.time_of(f), v);
+    }
+    r.app.set_comp(CLIP, c);
+    (r.app.comp_sel, r.app.show_keys, r.app.show_spline, r.app.panels.comp_pool) = (Some(blur), false, true, false);
+    (0..3).for_each(|_| r.step(vec![]));
+    let keys = |r: &Rig| comp(r).node(blur).unwrap().anim["Size"].keys.iter().map(|k| (fps.frame_of(k.t), k.v)).collect::<Vec<_>>();
+    let pick = |f: i64| (blur, vec!["Size".to_string()], fps.time_of(f));
+    let was = keys(&r);
+    // The two number boxes are empty without a key; the right one is 41 in from the title's end.
+    let boxes = { let mut b = r.find_all("0.0"); b.sort_by(|a, b| a.x.total_cmp(&b.x)); b };
+    let (time_box, value_box) = (boxes[boxes.len() - 2], boxes[boxes.len() - 1]);
+    let end = value_box.x + 41.0;
+    let title = r.find_all("Spline").into_iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    let head = |x: f32| egui::pos2(end - x, title.y);
+    let (fit, lens, fit_keys, wide, tall) = (head(49.0), head(85.0), head(121.0), head(180.0), head(316.0));
+    let left = title.x - 26.0;
+    let tool = |i: usize| egui::pos2(left + 25.0 + i as f32 * if end + 8.0 - left > 580.0 { 35.0 } else { 26.0 }, value_box.y);
+
+    // The ruler: a click or a drag in it moves the playhead. Its numbers stand right of their lines.
+    let ruler = |r: &mut Rig, n: &str| r.find_all(n).into_iter().filter(|p| p.y > title.y).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    let (a, b) = (ruler(&mut r, "20"), ruler(&mut r, "40"));
+    let x = move |f: f32| a.x + (f - 20.0) * (b.x - a.x) / 20.0 - 10.0;
+    click(&mut r, egui::pos2(x(30.5), a.y));
+    assert_eq!(fps.frame_of(r.app.timeline_mon.playhead), 30);
+    r.drag(egui::pos2(x(30.5), a.y), egui::pos2(x(12.5), a.y));
+    assert_eq!((fps.frame_of(r.app.timeline_mon.playhead), r.app.key_sel.len()), (12, 0));
+
+    // Sliders zoom around the middle, bars and the wheel move along, Fit shows all again. None of it touches the keys.
+    let undo = r.app.undo.len();
+    click(&mut r, wide);
+    let (_, from, to) = r.app.key_view.expect("zoomed in");
+    assert!(to - from < 0.7 && ((from + to) / 2.0 - 0.5).abs() < 0.01, "{from} {to}");
+    click(&mut r, egui::pos2(end - 14.0, value_box.y - 24.5));
+    let (_, a2, b2) = r.app.key_view.unwrap();
+    assert!(a2 > from + 0.1 && b2 <= 1.2001 && (b2 - a2 - (to - from)).abs() < 1e-6, "{a2} {b2}");
+    click(&mut r, tall);
+    let (_, _, lo, hi) = r.app.spline.rise.expect("zoomed in");
+    assert!(hi - lo < 16.0 && (lo + hi) / 2.0 > 15.0 && (lo + hi) / 2.0 < 25.0, "{lo} {hi}");
+    let bar = egui::pos2(end + 1.5, (title.y + value_box.y) / 2.0);
+    r.drag(bar, bar - vec2(0.0, 15.0));
+    let (_, _, lo2, hi2) = r.app.spline.rise.unwrap();
+    assert!(lo2 > lo + 0.5 && (hi2 - lo2 - (hi - lo)).abs() < 0.01, "{lo2} {hi2}");
+    click(&mut r, fit);
+    assert!(r.app.key_view.is_none() && r.app.spline.rise.is_none());
+
+    // A box to zoom to: what was in it fills the graph.
+    let (y28, y12) = (value_y(&mut r, "28"), value_y(&mut r, "12"));
+    click(&mut r, lens);
+    assert!(r.app.spline.lens.is_some());
+    r.drag(egui::pos2(x(20.0), y28), egui::pos2(x(50.0), y12));
+    let ((_, from, to), (_, _, lo, hi)) = (r.app.key_view.unwrap(), r.app.spline.rise.unwrap());
+    assert!(r.app.spline.lens.is_none() && (from - 0.375).abs() < 0.02 && (to - 0.792).abs() < 0.02 && (lo - 12.0).abs() < 0.3 && (hi - 28.0).abs() < 0.3, "{from} {to} {lo} {hi}");
+    r.app.key_sel = vec![pick(10), pick(20)];
+    r.step(vec![]);
+    click(&mut r, fit_keys);
+    let ((_, from, to), (_, _, lo, hi)) = (r.app.key_view.unwrap(), r.app.spline.rise.unwrap());
+    assert!((from - 10.0 / 60.0).abs() < 0.01 && (to - 20.0 / 60.0).abs() < 0.01 && (lo - 8.0).abs() < 0.1 && (hi - 32.0).abs() < 0.1, "{from} {to} {lo} {hi}");
+    click(&mut r, fit);
+    assert_eq!((keys(&r), r.app.undo.len()), (was.clone(), undo));
+
+    // The tree: a value's box hides its curve, the node's box all of them, and the arrow folds them away.
+    let size = in_spline(&mut r, "Size");
+    click(&mut r, size);
+    assert!(r.app.spline_hidden.contains("Size"));
+    r.find("Every curve is hidden");
+    let name = comp(&r).node(blur).unwrap().name.clone();
+    let row = in_spline(&mut r, &name);
+    click(&mut r, row);
+    assert!(r.app.spline_hidden.is_empty());
+    let shown = r.find_all("Size").len();
+    click(&mut r, egui::pos2(left + 10.0, row.y));
+    assert!(r.app.spline.fold && r.find_all("Size").len() == shown - 1);
+    click(&mut r, egui::pos2(left + 10.0, row.y));
+    assert_eq!(r.find_all("Size").len(), shown);
+
+    // Typed numbers: one undo step each, never onto another key nor out of the clip.
+    let typed = |r: &mut Rig, at: Pos2, text: &str| {
+        click(r, at);
+        r.step(vec![egui::Event::Text(text.into())]);
+        press(r, Modifiers::NONE, Key::Enter);
+        r.step(vec![]);
+    };
+    r.app.key_sel = vec![pick(20)];
+    r.step(vec![]);
+    let undo = r.app.undo.len();
+    typed(&mut r, time_box, "25");
+    assert_eq!((keys(&r)[1], r.app.undo.len(), r.app.key_sel.clone()), ((25, 30.0), undo + 1, vec![pick(25)]));
+    typed(&mut r, value_box, "12.5");
+    assert_eq!((keys(&r)[1], r.app.undo.len()), ((25, 12.5), undo + 2));
+    for (at, text) in [(time_box, "50"), (time_box, "25"), (value_box, "inf"), (value_box, "NaN"), (value_box, "what")] {
+        typed(&mut r, at, text);
+        assert_eq!((keys(&r)[1], r.app.undo.len()), ((25, 12.5), undo + 2), "{text}");
+    }
+    typed(&mut r, time_box, "500");
+    assert_eq!(keys(&r)[2], (60, 12.5)); // the clip is a little over 2 s
+    typed(&mut r, time_box, "-8");
+    assert_eq!(keys(&r)[0], (0, 12.5));
+    (0..4).for_each(|_| r.app.undo());
+    assert_eq!(keys(&r), was);
+    // Several, by how much further; dragging a box is one step too.
+    r.app.key_sel = vec![pick(10), pick(20)];
+    r.app.spline.offset = [true; 2];
+    r.step(vec![]);
+    typed(&mut r, time_box, "3");
+    typed(&mut r, value_box, "-2");
+    assert_eq!(keys(&r), [(13, 8.0), (23, 28.0), (50, 20.0)]);
+    typed(&mut r, time_box, "-3");
+    assert_eq!(keys(&r), [(10, 8.0), (20, 28.0), (50, 20.0)]);
+    r.app.spline.offset = [false; 2];
+    r.step(vec![]);
+    let undo = r.app.undo.len();
+    r.drag(value_box, value_box + vec2(40.0, 0.0));
+    let now = keys(&r);
+    assert!(now[0].1 > 8.5 && (now[1].1 - now[0].1 - 20.0).abs() < 1e-3 && now[2] == (50, 20.0) && r.app.undo.len() == undo + 1, "{now:?}");
+    (0..4).for_each(|_| r.app.undo());
+    assert_eq!(keys(&r), was);
+
+    // The tools: nothing without a key; then how it goes on, all keys, and one more at the playhead.
+    let ways = |r: &Rig| comp(r).node(blur).unwrap().anim["Size"].keys.iter().map(|k| k.interp).collect::<Vec<_>>();
+    r.app.key_sel.clear();
+    r.step(vec![]);
+    click(&mut r, tool(2));
+    assert_eq!(ways(&r), [Interp::Smooth; 3]);
+    r.app.key_sel = vec![pick(20)];
+    r.step(vec![]);
+    for (i, way) in [(2, Interp::Hold), (1, Interp::Linear), (0, Interp::Smooth), (1, Interp::Linear)] {
+        click(&mut r, tool(i));
+        assert_eq!(ways(&r), [Interp::Smooth, way, Interp::Smooth]);
+    }
+    click(&mut r, tool(3));
+    assert_eq!(r.app.key_sel.len(), 3);
+    r.app.timeline_mon.playhead = fps.time_of(35);
+    r.step(vec![]);
+    click(&mut r, tool(4));
+    let now = keys(&r);
+    assert!(now.len() == 4 && now[2].0 == 35 && (now[2].1 - 25.0).abs() < 0.01 && r.app.key_sel == [pick(35)], "{now:?}");
+
+    // Joined values have no easing until they're split, with the button in their row.
+    let mut c = Comp::new();
+    let move_ = c.add_effect(Op::Transform(Default::default()));
+    for (name, f, v) in [("Center X", 5, 0.2), ("Center X", 40, 0.8), ("Center Y", 5, 0.5), ("Center Y", 40, 0.1)] {
+        c.node_mut(move_).unwrap().anim.entry(name.into()).or_default().set(fps.time_of(f), v);
+    }
+    r.app.set_comp(CLIP, c.clone());
+    (r.app.comp_sel, r.app.key_sel) = (Some(move_), vec![(move_, vec!["Center X".into(), "Center Y".into()], fps.time_of(5))]);
+    (0..3).for_each(|_| r.step(vec![]));
+    let was = r.app.comp_of(CLIP);
+    (0..5).for_each(|i| click(&mut r, tool(i)));
+    assert_eq!(r.app.comp_of(CLIP), was);
+    let split = in_spline(&mut r, "Split");
+    click(&mut r, split);
+    assert!(comp(&r).node(move_).unwrap().split.contains("Center"));
+    click(&mut r, tool(3));
+    click(&mut r, tool(2));
+    assert!(comp(&r).node(move_).unwrap().anim.values().all(|c| c.keys[0].interp == Interp::Hold));
 }
 
 /// A polygon closed in the viewer has a key there; moving a point on another frame adds one, and the panels know them.
@@ -1432,8 +1611,8 @@ fn time_stretcher_works_end_to_end() {
         (0..2).for_each(|_| r.step(vec![]));
         let picked = r.app.key_sel.clone();
         assert!(r.app.show_spline && picked.len() == 2, "{picked:?}");
-        let (low, high) = (r.find("-3.90"), r.find("42.90"));
-        let y = |v: f32| low.y + (high.y - low.y) * (v + 3.9) / 46.8;
+        let (low, high) = (egui::pos2(in_spline(&mut r, "0").x, value_y(&mut r, "0")), value_y(&mut r, "40"));
+        let y = |v: f32| low.y + (high - low.y) * v / 40.0;
         let mut x = std::collections::HashMap::new();
         for i in 0..2000 {
             let at = low.x + 30.0 + i as f32 * 2.0;

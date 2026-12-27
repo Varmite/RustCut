@@ -225,6 +225,9 @@ pub struct Clip {
     pub trans_out: Option<Trans>,
     #[serde(default, skip_serializing_if = "Rate::is_normal")]
     pub rate: Rate,
+    /// Made up to 4 times bigger by a network when it's rendered (`enhance.rs`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upscale: bool,
     /// How the picture mixes with the tracks below.
     #[serde(default, skip_serializing_if = "is_normal")]
     pub blend: Blend,

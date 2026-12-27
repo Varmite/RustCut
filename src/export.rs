@@ -159,6 +159,12 @@ impl Settings {
         self.master() || self.software
     }
 
+    /// AMD's encoder through FFmpeg instead of Windows: only there it takes B-frames (AV1 has them from the RX 9000 on) and looks
+    /// ahead. The fastest setting stays with Windows, where frames needn't leave the card.
+    fn by_amf(&self) -> bool {
+        matches!(self.codec, Codec::H264 | Codec::H265 | Codec::Av1) && !self.software && self.effort != Effort::Fast && mf::on_amd() && ff::installed()
+    }
+
     /// Windows can write the whole file by itself.
     fn direct(&self) -> bool {
         !self.picture_by_ffmpeg() && self.container == Container::Mp4 && (self.sound == Sound::None || self.sound == Sound::Aac && self.sound_kbps <= 192)
@@ -245,8 +251,8 @@ impl Settings {
         }
     }
 
-    /// FFmpeg's arguments for the picture.
-    fn picture_args(&self, fps: (u32, u32)) -> Vec<String> {
+    /// FFmpeg's arguments for the picture. `amf`: on an AMD card.
+    fn picture_args(&self, fps: (u32, u32), amf: bool) -> Vec<String> {
         if self.images() {
             // What JPEG files mean by their colours, whatever the picture's size.
             let jpeg = "scale=flags=accurate_rnd+full_chroma_int:out_color_matrix=bt601:out_range=pc,format=yuvj444p";
@@ -274,6 +280,45 @@ impl Settings {
             Codec::DnxHr => {
                 add("-c:v", "dnxhd".into());
                 add("-profile:v", ["dnxhr_lb", "dnxhr_sq", "dnxhr_hq"][self.profile.min(2) as usize].into());
+            }
+            // What an older card doesn't know of these, it leaves out.
+            codec if amf => {
+                let best = self.effort == Effort::Best;
+                add("-c:v", match codec { Codec::H264 => "h264_amf", Codec::H265 => "hevc_amf", _ => "av1_amf" }.into());
+                add("-usage", if best { "high_quality" } else { "transcoding" }.into());
+                add("-quality", if best { "high_quality" } else { "quality" }.into());
+                let b_frames = codec == Codec::Av1 || codec == Codec::H264 && self.profile != 66;
+                if b_frames {
+                    add("-bf", "2".into());
+                }
+                if self.rate == Rate::Quality {
+                    // As the processor's quality scale; AV1 counts to 255.
+                    let qp = if codec == Codec::Av1 { 4.0 * (60.0 - 0.45 * self.quality as f32) } else { 41.0 - 0.3 * self.quality as f32 };
+                    add("-rc", "cqp".into());
+                    for k in ["-qp_i", "-qp_p", "-qp_b"].into_iter().take(2 + b_frames as usize) {
+                        add(k, format!("{qp:.0}"));
+                    }
+                } else {
+                    let times = if self.rate == Rate::Constant { 1 } else { 2 };
+                    add("-rc", if self.rate == Rate::Constant { "cbr" } else { "vbr_peak" }.into());
+                    for (k, times) in [("-b:v", 1), ("-maxrate", times), ("-bufsize", times)] {
+                        add(k, (self.bitrate * times).to_string());
+                    }
+                    if best {
+                        for (k, v) in [("-preanalysis", "1"), ("-pa_lookahead_buffer_depth", "21"), ("-pa_taq_mode", "2"), ("-pa_paq_mode", "caq")] {
+                            add(k, v.into());
+                        }
+                    }
+                }
+                if let Some(g) = self.gop(fps) {
+                    add("-g", g.to_string());
+                }
+                if codec == Codec::H264 && self.profile > 0 {
+                    add("-profile:v", match self.profile { 66 => "constrained_baseline", 77 => "main", _ => "high" }.into());
+                }
+                if codec == Codec::H265 && self.container != Container::Mkv {
+                    add("-tag:v", "hvc1".into());
+                }
             }
             codec => {
                 let (name, preset) = match codec {
@@ -419,7 +464,8 @@ fn make(p: &Program, part: &Path, pcm: &Path, picture: &Path, s: &Settings, prog
         write_sound(p, part, true, progress, stop)?;
         return Ok("WAV".into());
     }
-    if s.direct() {
+    let amf = s.by_amf();
+    if s.direct() && !amf {
         return write(p, part, s, None, progress, stop);
     }
     let sound = s.sound != Sound::None;
@@ -430,7 +476,19 @@ fn make(p: &Program, part: &Path, pcm: &Path, picture: &Path, s: &Settings, prog
     let sound_in = if sound { [text(&["-f", "s16le", "-ar", &RATE.to_string(), "-ac", "2", "-i"]), vec![pcm.into()]].concat() } else { Vec::new() };
     let tail = [s.sound_args().into_iter().map(OsString::from).collect(), vec![part.into()]].concat();
     if s.codec != Codec::SoundOnly && s.picture_by_ffmpeg() {
-        return write(p, part, s, Some((sound_in, tail)), progress, stop);
+        return write(p, part, s, Some((sound_in, tail, false)), progress, stop);
+    }
+    if amf {
+        match write(p, part, s, Some((sound_in.clone(), tail.clone(), true)), progress, stop) {
+            // This card or driver can't: Windows' way, as on any other card.
+            Err(_) if !stop.load(Ordering::Relaxed) => {
+                progress.store(0, Ordering::Relaxed);
+                if s.direct() {
+                    return write(p, part, s, None, progress, stop);
+                }
+            }
+            done => return done,
+        }
     }
     // The graphics card makes the picture; FFmpeg packs it with the sound.
     let mut how = String::from("sound");
@@ -615,8 +673,8 @@ impl Feed<'_> {
 /// `progress` receives the timeline time written so far; setting `stop` ends it with an error.
 /// `format`: the timeline's size and rate; None takes the first picture's. Every source is fitted to the
 /// size (black bars for other shapes) and conformed to the rate (frames repeated or dropped).
-/// `ffmpeg`: encode there instead, with these arguments for the sound's input and for the output.
-fn write(p: &Program, out: &Path, set: &Settings, ffmpeg: Option<(Vec<OsString>, Vec<OsString>)>, progress: &AtomicI64, stop: &AtomicBool) -> Result<String> {
+/// `ffmpeg`: encode there instead, with these arguments for the sound's input and for the output; on an AMD card or the processor.
+fn write(p: &Program, out: &Path, set: &Settings, ffmpeg: Option<(Vec<OsString>, Vec<OsString>, bool)>, progress: &AtomicI64, stop: &AtomicBool) -> Result<String> {
     let gpu = Gpu::new().ok();
     // The output takes the size and rate of the first picture on the timeline.
     let first = p.paths()
@@ -637,14 +695,15 @@ fn write(p: &Program, out: &Path, set: &Settings, ffmpeg: Option<(Vec<OsString>,
     let (w, h) = (width as usize, height as usize);
     // Editing codecs keep more colour than the encoder's usual 4:2:0, so they get RGB.
     let rgb = set.master();
+    let busy = ffmpeg.as_ref().is_some_and(|f| !f.2);
     let sink = match ffmpeg {
-        Some((sound_in, tail)) => {
+        Some((sound_in, tail, amf)) => {
             // Name the colours going in too, or FFmpeg converts from what it guesses.
             let raw: &[&str] = if rgb { &["-pix_fmt", "rgba"] } else { &["-pix_fmt", "nv12", "-colorspace", "bt709", "-color_range", "tv"] };
             let (size, rate) = (format!("{width}x{height}"), format!("{}/{}", fps.0, fps.1));
             let mut a: Vec<OsString> = ["-f", "rawvideo"].into_iter().chain(raw.iter().copied()).chain(["-s", &size, "-r", &rate, "-i", "pipe:0"]).map(OsString::from).collect();
             a.extend(sound_in);
-            a.extend(set.picture_args(fps).into_iter().map(OsString::from));
+            a.extend(set.picture_args(fps, amf).into_iter().map(OsString::from));
             a.extend(tail);
             Sink::Ff(ff::Writer::start(&a).map_err(fail)?)
         }
@@ -660,10 +719,13 @@ fn write(p: &Program, out: &Path, set: &Settings, ffmpeg: Option<(Vec<OsString>,
 
     // Pictures made at once: one per core, as memory allows (about 100 bytes a pixel while one is being made).
     let mut cores = comp::cores();
-    if set.gentle || matches!(sink, Sink::Ff(_)) {
+    if set.gentle || busy {
         cores = (cores / 2).max(1); // FFmpeg's encoder needs the rest
     }
-    let room = crate::cache::memory().1 as f64 * 0.5 * (1u64 << 30) as f64 / (w * h * 100) as f64;
+    let layers = p.video.iter().filter_map(|s| s.stack.as_ref()).flat_map(|s| &s.layers);
+    let bigger = layers.flat_map(|l| std::iter::once(l).chain(l.from.as_deref().map(|f| &f.0))).any(|l| l.seg.upscale);
+    let area = if bigger { (w * h).max(crate::enhance::MOST as usize) } else { w * h };
+    let room = crate::cache::memory().1 as f64 * 0.5 * (1u64 << 30) as f64 / (area * 100) as f64;
     let workers = (room as usize).clamp(1, cores);
     let quit = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -699,7 +761,7 @@ fn write(p: &Program, out: &Path, set: &Settings, ffmpeg: Option<(Vec<OsString>,
             progress,
             stop,
         };
-        let r = frames(p, feed, gpu.as_ref(), (w, h), rgb);
+        let r = crate::enhance::finished(|| frames(p, feed, gpu.as_ref(), (w, h), rgb));
         quit.store(true, Ordering::Relaxed);
         r
     })
@@ -951,6 +1013,27 @@ pub(crate) mod tests {
         }
         let (w, h) = export_size(10_000, 10);
         assert!((160..=4096).contains(&w) && (64..=4096).contains(&h) && w % 2 == 0 && h % 2 == 0);
+    }
+
+    /// FFmpeg takes every option for AMD's encoders. Without such a card they stop later, when they look for its driver.
+    #[test]
+    fn amd_encoder_options_are_understood() {
+        if !ff::installed() {
+            return eprintln!("FFmpeg not installed: skipped");
+        }
+        for codec in [Codec::H264, Codec::H265, Codec::Av1] {
+            for rate in [Rate::Variable, Rate::Constant, Rate::Quality] {
+                for effort in [Effort::Balanced, Effort::Best] {
+                    for profile in if codec == Codec::H264 { &[0, 66, 77, 100][..] } else { &[0] } {
+                        let s = Settings { codec, rate, effort, profile: *profile, key_secs: 1.0, ..Settings::default() };
+                        let args = s.picture_args((30, 1), true);
+                        let o = ff::command("ffmpeg").unwrap().args(["-v", "error", "-f", "lavfi", "-i", "color=s=640x360:r=30:d=0.2,format=nv12"]).args(&args).args(["-f", "null", "-"]).output().unwrap();
+                        let said = String::from_utf8_lossy(&o.stderr);
+                        assert!(o.status.success() || said.contains("amfrt64.dll") && !said.contains("option"), "{args:?}: {said}");
+                    }
+                }
+            }
+        }
     }
 
     /// 8K at 120 fps, with a real encoder: a clip fitted up to it, and a title's worth of layers.

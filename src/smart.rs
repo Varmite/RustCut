@@ -277,6 +277,15 @@ pub static BEST: Kit = Kit { folder: "sam2.1-large-video", files: &LARGE, frames
 /// Not for masks: Whisper, which writes down what's said (`speech.rs`).
 pub static SPEECH: Kit = Kit { folder: "whisper-large-v3-turbo", files: &WHISPER, frames: 0, whole: false, state: Mutex::new(None) };
 
+/// Makes pictures bigger (`enhance.rs`): Real-ESRGAN as AMD publishes it.
+pub static UPSCALE: Kit = Kit { folder: "real-esrgan-amd", files: &ESRGAN, frames: 0, whole: true, state: Mutex::new(None) };
+/// Makes the pictures between two frames (`enhance.rs`).
+pub static RIFE: Kit = Kit { folder: "rife-4.25-lite", files: &RIFE_LITE, frames: 0, whole: true, state: Mutex::new(None) };
+/// All of them.
+pub static KITS: [&Kit; 5] = [&FAST, &BEST, &SPEECH, &UPSCALE, &RIFE];
+
+const ESRGAN: [(&str, &str, u64, &str); 1] = [("amd/ryzenai-realesrgan/resolve/f95c7333e670897b866a22a62ba4ba3193495c31", "onnx-models/realesrgan_nchw_512x512_fp32.onnx", 7_495_660, "a062784c494e29d3c6787e2196979baeb3a8f4dc26405d19c46fc1c2bd0746c7")];
+const RIFE_LITE: [(&str, &str, u64, &str); 1] = [("t9749/rife-4.25-lite-onnx/resolve/8d1488a82e19fd2f2ca5b3ee1d1bfacd6787b9df", "rife_v425lite.onnx", 22_677_513, "702802d0862ab78f2d72133c6bc3768e7e89b81756f7cd51d1055a2fe3d06577")];
 const WHISPER: [(&str, &str, u64, &str); 1] = [("ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1", "ggml-large-v3-turbo-q5_0.bin", 574_041_195, "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2")];
 const TINY: [(&str, &str, u64, &str); 6] = [
     (TINY_AT, "onnx/vision_encoder.onnx", 134_335_567, "aa7a8542942f042e235a993a1ab0ccf5f049918500577802a7f10ec1b39bb873"),

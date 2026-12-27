@@ -229,7 +229,7 @@ impl App {
         self.status = "Saving the picture…".into();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let done = crate::player::still(&program, t, (w, h), fps).and_then(|f| crate::decode::save_picture(&path, f.width, f.height, &f.rgba).map_err(|e| e.message()));
+            let done = crate::enhance::finished(|| crate::player::still(&program, t, (w, h), fps)).and_then(|f| crate::decode::save_picture(&path, f.width, f.height, &f.rgba).map_err(|e| e.message()));
             let _ = tx.send(super::Msg::Note(done.map_or_else(|e| format!("Couldn't save the picture: {e}"), |_| format!("Saved {}", path.display()))));
             ctx.request_repaint();
         });

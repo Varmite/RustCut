@@ -542,6 +542,7 @@ pub struct App {
     /// The part of the clip the key panels show (0..1), and which clip that's for; how far the rows are scrolled.
     key_view: Option<(ClipRef, f64, f64)>,
     key_scroll: f32,
+    spline: keys::Spline,
     /// The Keyframes or Spline panel was pressed last: Delete is for its keys, not the nodes.
     key_focus: bool,
     /// Timeline before the composition/grade edit in progress: one undo step per gesture.
@@ -768,6 +769,7 @@ impl App {
             key_box: None,
             key_view: None,
             key_scroll: 0.0,
+            spline: Default::default(),
             key_focus: false,
             look_before: None,
             smart_add: true,
@@ -1501,7 +1503,7 @@ impl App {
             let heavy = c.zoom.is_some() || look.as_ref().is_some_and(|c| !c.is_passthrough(view)) || grade.as_ref().is_some_and(|g| !g.is_identity());
             let cache = !temporary && self.caches(heavy || c.cache, c.cache);
             let src_in = c.src_in + at - c.start;
-            Seg { path: Some(self.media[c.media].path.clone()), src_in, src_out: src_in + len, comp, view, grade, cache, rate: c.rate.clone(), ..Seg::default() }
+            Seg { path: Some(self.media[c.media].path.clone()), src_in, src_out: src_in + len, comp, view, grade, cache, rate: c.rate.clone(), upscale: c.upscale, ..Seg::default() }
         };
         let fills = |c: &Clip| {
             let i = &self.media[c.media].info;
@@ -1520,7 +1522,7 @@ impl App {
             match &s.layers[..] {
                 [] => return Seg { src_out: s.len, ..Seg::default() },
                 // One clip with nothing under it plays straight from its file.
-                [Shown { clip: Some(c), cut: None }] if !c.adjust && !wide(c) && c.comp.as_ref().is_none_or(|c| c.clips().next().is_none() && !c.stretches(None) && !c.stretches(node)) && c.rate.is_normal() && !is_made(&self.media[c.media].path) => return seg(c, s.start, s.len),
+                [Shown { clip: Some(c), cut: None }] if !c.adjust && !wide(c) && c.comp.as_ref().is_none_or(|c| c.clips().next().is_none() && !c.stretches(None) && !c.stretches(node)) && c.rate.is_normal() && !c.upscale && !is_made(&self.media[c.media].path) => return seg(c, s.start, s.len),
                 _ => {}
             }
             let layer = |c: &Clip| Layer { seg: seg(c, s.start, s.len), adjust: c.adjust, fill, blend: c.blend, from: None };
@@ -3137,7 +3139,10 @@ impl App {
                         ui.add_space(2.0);
                         ui.label(RichText::new("It needs a download. Get it now, or later in the settings.").size(13.5).weak());
                     });
-                    self.speech_item(ui);
+                    self.enhance_item(ui);
+                    if !crate::smart::SPEECH.installed() {
+                        self.speech_item(ui);
+                    }
                     ui.add_space(22.0);
                     ui.vertical_centered(|ui| done |= widgets::round_button(ui, "Start Editing", true).clicked());
                 }
@@ -3654,7 +3659,7 @@ impl eframe::App for App {
         crate::update::CANCEL.store(true, Ordering::Relaxed);
         crate::smart::CANCEL.store(true, Ordering::Relaxed);
         crate::nvafx::CANCEL.store(true, Ordering::Relaxed);
-        let models = [&crate::smart::FAST, &crate::smart::BEST, &crate::smart::SPEECH].iter().any(|k| matches!(*k.download().lock().unwrap(), Some(Ok(_))));
+        let models = crate::smart::KITS.iter().any(|k| matches!(*k.download().lock().unwrap(), Some(Ok(_))));
         if models || matches!(*crate::nvafx::STEP.lock().unwrap(), crate::nvafx::Step::Loading(_)) || matches!(*crate::ff::STEP.lock().unwrap(), crate::ff::Step::Loading(_)) || matches!(*crate::update::STEP.lock().unwrap(), crate::update::Step::Loading(..)) {
             std::thread::sleep(std::time::Duration::from_millis(300)); // for its downloader to stop
         }

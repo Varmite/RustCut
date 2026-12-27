@@ -17,6 +17,8 @@ pub enum Fill {
     Blend,
     #[default]
     Flow,
+    /// By a network (`enhance.rs`); optical flow while that isn't here.
+    Ai,
 }
 
 /// A picture to look at: worked on already, or as it was decoded (which saves turning it into numbers first).
@@ -75,10 +77,13 @@ pub fn between<T: Look>(a: &T, b: &T, k: f32, fill: Fill) -> Img {
     match fill {
         Fill::Nearest => return mix(a, b, k.round()),
         Fill::Blend => return mix(a, b, k),
-        Fill::Flow => {}
+        Fill::Flow | Fill::Ai => {}
     }
     let flow = find(a, b);
-    if flow.cut { between(a, b, k, Fill::Nearest) } else { flow.at(a, b, k) }
+    if flow.cut {
+        return between(a, b, k, Fill::Nearest);
+    }
+    (fill == Fill::Ai).then(|| crate::enhance::between(a, b, k)).flatten().unwrap_or_else(|| flow.at(a, b, k))
 }
 
 fn mix<T: Look>(a: &T, b: &T, k: f32) -> Img {

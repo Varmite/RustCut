@@ -1071,13 +1071,18 @@ impl App {
             Op::Fx(f) => fx_colors(ui, f),
             Op::Text(t) => text_ui(ui, t),
             Op::Stretch { fill, .. } => {
-                combo(ui, "Between frames", fill, &[(Fill::Flow, "Optical Flow"), (Fill::Blend, "Blend"), (Fill::Nearest, "Repeat")]);
+                combo(ui, "Between frames", fill, &[(Fill::Ai, "AI (RIFE)"), (Fill::Flow, "Optical Flow"), (Fill::Blend, "Blend"), (Fill::Nearest, "Repeat")]);
                 ui.weak(match fill {
-                    Fill::Flow => "Makes the pictures between two frames by following what moves. The smoothest slow motion.",
+                    Fill::Ai => "A model draws the pictures between two frames. Copes best with large and tangled movement; needs a good graphics card to play.",
+                    Fill::Flow => "Makes the pictures between two frames by following what moves. Smooth, and works on every PC.",
                     Fill::Blend => "Fades from each frame to the next. Quicker, but movement looks double.",
                     Fill::Nearest => "Shows each frame again until the next one.",
                 });
-                if ui.button("Edit Curve").on_hover_text("Shows its keys in the Spline panel. Pull their round handles to speed up or slow down gently.").clicked() {
+                if *fill == Fill::Ai && !crate::smart::RIFE.installed() {
+                    ui.weak("Until its model is here, Optical Flow fills in.");
+                    self.rife_ui(ui);
+                }
+                if ui.button("Edit Curve").on_hover_text("Shows its keys in the Spline panel. Pull their handles to speed up or slow down gently.").clicked() {
                     self.show_spline = true;
                     self.spline_hidden.remove(crate::comp::FRAME);
                     self.key_sel = node.anim.get(crate::comp::FRAME).into_iter().flat_map(|c| &c.keys).map(|k| (id, vec![crate::comp::FRAME.to_string()], k.t)).collect();

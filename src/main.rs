@@ -10,6 +10,7 @@ mod clean;
 mod comp;
 mod cst;
 mod decode;
+mod enhance;
 mod export;
 mod ff;
 mod flow;

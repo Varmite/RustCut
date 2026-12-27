@@ -291,7 +291,7 @@ impl App {
             }
             if tab == 0 && picture && !set.master() {
                 section(ui, "Quality");
-                row(ui, "Encoder", "The graphics card is much faster. The processor makes smaller files for the same quality.", |ui| {
+                row(ui, "Encoder", "The graphics card is much faster. The processor makes smaller files for the same quality. On an AMD card, Balanced and Best quality use its own encoder through FFmpeg, with B-frames where it has them; Best also looks ahead.", |ui| {
                     ui.radio_value(&mut set.software, false, "Graphics card");
                     ui.radio_value(&mut set.software, true, "Processor");
                 });

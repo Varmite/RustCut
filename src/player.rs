@@ -109,6 +109,8 @@ pub struct Seg {
     pub cross: [Option<(String, i64, i64)>; 2],
     /// How it plays its file: `src_in..src_out` is the time it plays. A picture that isn't at normal speed goes in a stack.
     pub rate: Rate,
+    /// Renders make it bigger first (`enhance::upscaled`); it's in a stack then.
+    pub upscale: bool,
     /// Sound: what its track does to everything on it.
     pub track: Option<Arc<crate::timeline::TrackSound>>,
     /// Instead of one file: several layers. `path` is None and source time counts from the stack's start.
@@ -175,6 +177,8 @@ impl Stack {
         let needs: Vec<(&Layer, Need)> = self.needs(t).collect();
         // Playheads are rounded to ticks: look a hair later, so a frame's own start always finds that frame.
         let time = |l: &Layer, need: &Need| need.at + need.shift + if l.seg.rate.speed < 0.0 { 0 } else { SEC / 1000 };
+        // The clip's own picture, not those of files its composition brings in.
+        let whole = |l: &Layer, need: &Need, f: Arc<Frame>| if l.seg.upscale && need.path.is_none() { crate::enhance::upscaled(&f) } else { Ok(f) };
         let mut past: Vec<Option<Shot>> = needs.iter().map(|_| None).collect();
         needs.iter().enumerate().map(|(i, (l, need))| {
             if let Some(s) = past[i].take() {
@@ -189,7 +193,7 @@ impl Stack {
                 let blend = rate.speed > 0.0 && rate.is_slow() && rate.blend && rate.at(l.seg.src_in + t) < 1.0;
                 let all = reels.present_past(path, &at, rate.speed < 0.0, blend).map_err(|e| format!("{}: {e}", path.display()))?;
                 for (k, (f, start)) in same.into_iter().zip(all) {
-                    past[k] = Some(Shot { frame: f.unwrap_or_else(|| black().into()), start, next: None });
+                    past[k] = Some(Shot { frame: f.map_or_else(|| Ok(black().into()), |f| whole(l, need, f))?, start, next: None });
                 }
                 return Ok(past[i].take().unwrap());
             }
@@ -202,7 +206,8 @@ impl Stack {
             };
             let (f, start, next) = shown.map_err(|e| format!("{}: {e}", path.display()))?;
             // Before a source's first frame and past its last one, those frames hold.
-            Ok(Shot { frame: f.unwrap_or_else(|| black().into()), start, next })
+            let next = next.map(|(f, b, k)| whole(l, need, f).map(|f| (f, b, k))).transpose()?;
+            Ok(Shot { frame: f.map_or_else(|| Ok(black().into()), |f| whole(l, need, f))?, start, next })
         }).collect()
     }
 
