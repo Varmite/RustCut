@@ -164,6 +164,11 @@ impl Cache {
 
     /// The cached frame showing at source time `t`, with the range it covers.
     pub fn get(&self, key: u64, t: i64) -> Option<(Frame, i64, i64)> {
+        self.find(key, t).map(|(f, a, b)| (f.frame(), a, b))
+    }
+
+    /// The same, still packed.
+    pub fn find(&self, key: u64, t: i64) -> Option<(Arc<Packed>, i64, i64)> {
         let mut lock = self.inner.lock().unwrap();
         let i = &mut *lock;
         i.clock += 1;
@@ -172,8 +177,7 @@ impl Cache {
         i.order.insert(i.clock, (key, start));
         e.used = i.clock;
         let (frame, end) = (e.frame.clone(), e.end);
-        drop(lock);
-        Some((frame.frame(), start, end))
+        Some((frame, start, end))
     }
 
     /// Where the cached frame showing at `t` ends.

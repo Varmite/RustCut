@@ -1022,10 +1022,15 @@ impl Count {
 }
 
 /// The Inspector's crop and opacity.
+/// What a crop leaves: left, right, top and bottom in pixels.
+fn crop_px(f: &ClipFx, w: usize, h: usize) -> [usize; 4] {
+    let side = |k: f32, size: usize| ((k * size as f32) as usize).min(size);
+    [side(f.crop[0], w), w - side(f.crop[1], w), side(f.crop[2], h), h - side(f.crop[3], h)]
+}
+
 fn cropped(mut src: Img, f: &ClipFx) -> Img {
-    let (w, h) = (src.w, src.h);
-    let (x0, x1) = ((f.crop[0] * w as f32) as usize, w - ((f.crop[1] * w as f32) as usize).min(w));
-    let (y0, y1) = ((f.crop[2] * h as f32) as usize, h - ((f.crop[3] * h as f32) as usize).min(h));
+    let w = src.w;
+    let [x0, x1, y0, y1] = crop_px(f, w, src.h);
     let k = f.opacity.clamp(0.0, 1.0);
     par_rows(&mut src.px, w, |y, row| {
         for (x, p) in row.iter_mut().enumerate() {
@@ -2271,6 +2276,64 @@ impl Comp {
         Some(img)
     }
 
+    /// The whole composition as one movement of the clip's `w`×`h` picture at `t`, if it does no more than move, crop and fade it
+    /// (also on: whether it moves). Far quicker than `render`, and looks the same. `room`: as `render_placed`, into a frame that big.
+    pub fn lay(&self, (w, h): (usize, usize), t: i64, room: Option<(usize, usize)>) -> Option<motion::Lay> {
+        let (mut steps, mut id) = (Vec::new(), self.output()?);
+        while steps.len() < 64 {
+            let n = self.node(id)?;
+            match &n.op {
+                Op::MediaIn => break,
+                _ if n.off => {}
+                Op::MediaOut => {}
+                // A shutter only matters while something moves.
+                Op::Inspector(_) | Op::Transform(_) | Op::Fade(_) if n.shutter == 0 || n.anim.is_empty() => steps.push(n),
+                _ => return None,
+            }
+            id = n.inputs.first().copied().flatten()?;
+        }
+        let (mut out, mut m, mut inspected) = (motion::Lay::still((w, h)), IDENTITY, false);
+        for n in steps.iter().rev() {
+            let op = n.op_at(t);
+            let still = match &*op {
+                Op::Fade(f) => {
+                    out.fade *= crate::timeline::fade_gain(t, *f);
+                    true
+                }
+                Op::Inspector(f) => {
+                    if f.crop != [0.0; 4] {
+                        if out.moved || inspected {
+                            return None;
+                        }
+                        out.crop = crop_px(f, w, h);
+                    }
+                    inspected = true;
+                    out.fade *= f.opacity.clamp(0.0, 1.0);
+                    f.xform.is_still()
+                }
+                Op::Transform(x) => x.is_still(),
+                _ => return None,
+            };
+            if !still {
+                // In its own frame, the first movement cuts off what leaves it; in a bigger one only what's before the Inspector.
+                if out.moved && room.is_none() || room.is_some() && !inspected {
+                    return None;
+                }
+                m = mul(&self.placement(n, t, w, h).0, &m);
+                out.moved = true;
+            }
+        }
+        if let Some(room) = room {
+            let spot = Spot::fit((w, h), room);
+            let frame = [spot.w as f64, 0., spot.x as f64 - 0.5, 0., spot.h as f64, spot.y as f64 - 0.5, 0., 0., 1.];
+            out.px = mul(&frame, &mul(&m, &invert(&track::to_pixels(w, h))?));
+            out.moved = true;
+        } else if out.moved {
+            out.px = track::norm_to_px(&m, w, h);
+        }
+        Some(out)
+    }
+
     /// The pictures of the Media Ins behind node `id` at `at`; `second`: the frames after those.
     fn pictures(&self, given: &Given, id: u32, at: i64, pair: bool, second: bool) -> Done {
         let of = |node: Option<u32>| {
@@ -2654,9 +2717,45 @@ impl Comp {
     }
 }
 
+/// `Img::graded` for bytes, multiplied by their alpha before and after.
+pub fn grade_bytes(rgba: &mut [u8], w: usize, g: &Grade, spot: Spot, t: i64) {
+    let clear = std::sync::atomic::AtomicBool::new(false);
+    par_chunks(rgba, w * 4, |_, row| {
+        if row.chunks_exact(4).any(|p| p[3] < 255) {
+            clear.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    let old = clear.into_inner().then(|| rgba.to_vec());
+    if let Some(old) = &old {
+        par_chunks(rgba, w * 4, |y, row| {
+            for (p, o) in row.chunks_exact_mut(4).zip(old[y * w * 4..].chunks_exact(4)) {
+                let a = (o[3] as u32).max(1);
+                (0..3).for_each(|c| p[c] = ((o[c] as u32 * 255 + a / 2) / a).min(255) as u8);
+                p[3] = 255;
+            }
+        });
+    }
+    g.apply_cut(rgba, w, spot, t);
+    if old.is_some() || g.cuts() {
+        par_chunks(rgba, w * 4, |y, row| {
+            for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                let a = (p[3] as u32 * old.as_ref().map_or(255, |o| o[(y * w + x) * 4 + 3] as u32) + 127) / 255;
+                (0..3).for_each(|c| p[c] = ((p[c] as u32 * a + 127) / 255) as u8);
+                p[3] = a as u8;
+            }
+        });
+    }
+}
+
 /// A clip's look over one decoded frame (straight RGBA bytes): composition (at `view`, or its output), then grade.
 pub fn process(rgba: Cow<[u8]>, w: usize, h: usize, t: i64, comp: Option<&Comp>, view: Option<u32>, grade: Option<&Grade>) -> Vec<u8> {
+    let quick = comp.filter(|c| view.is_none() && !c.is_passthrough(None)).and_then(|c| c.lay((w, h), t, None));
     let mut out = match comp {
+        _ if quick.is_some() => {
+            let mut out = [0, 0, 0, 255].repeat(w * h);
+            quick.unwrap().over(&rgba, w, &mut out, w);
+            out
+        }
         Some(c) if !c.is_passthrough(view) => c.render(Img::from_rgba(&rgba, w, h), t, view).to_rgba(),
         _ => rgba.into_owned(),
     };

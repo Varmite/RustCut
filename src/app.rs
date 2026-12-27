@@ -3807,6 +3807,54 @@ mod tests {
         std::fs::remove_dir_all(library).unwrap();
     }
 
+    /// How long the window takes to draw itself while a moved clip plays: `cargo test --release playing_window_speed -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn playing_window_speed() {
+        use crate::timeline::{ClipRef, Kind};
+        let path = crate::ff::tests::make("play-hd60s.mp4", &["-f", "lavfi", "-i", "mandelbrot=size=1920x1080:rate=60", "-f", "lavfi", "-i", "sine=440", "-vf", "noise=alls=8:allf=t", "-t", "5", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac"]).unwrap();
+        let mut r = Rig::new(&std::env::temp_dir().join("rustcut-test-lib-window"));
+        r.app.import(vec![path], super::Then::Append);
+        r.app.page = super::Page::Edit;
+        while r.app.timeline_mon.frame.is_none() {
+            r.step(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // Thirty clips, as in a project that's under way.
+        for i in 1..30 {
+            r.app.split_at(i * crate::timeline::SEC / 6);
+        }
+        let clips: Vec<i64> = r.app.timeline.video[0].clips.iter().map(|c| c.start).collect();
+        for start in clips {
+            let clip = ClipRef { kind: Kind::Video, track: 0, start };
+            let mut c = crate::comp::Comp::new();
+            let id = c.inspector();
+            c.node_mut(id).unwrap().op = crate::comp::Op::Inspector(crate::comp::ClipFx { xform: crate::comp::Xform { size: 1.1, ..Default::default() }, ..Default::default() });
+            r.app.set_comp(clip, c);
+        }
+        for (name, page) in [("Edit", super::Page::Edit), ("Color", super::Page::Color), ("Compose", super::Page::Compose)] {
+            r.app.page = page;
+            for _ in 0..5 {
+                r.step(vec![]);
+            }
+            r.app.timeline_mon.jump(0);
+            crate::cache::CACHE.clear();
+            let (p, fps) = (r.app.timeline_program(), r.app.fps());
+            r.app.timeline_mon.play(&r.app.audio, p, fps);
+            let (from, mut took, first) = (std::time::Instant::now(), Vec::new(), r.app.timeline_mon.frame_no);
+            while from.elapsed().as_secs_f64() < 3.0 {
+                let one = std::time::Instant::now();
+                r.step(vec![]);
+                took.push(one.elapsed().as_secs_f64() * 1000.0);
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            assert!(r.app.timeline_mon.is_playing());
+            took.sort_by(f64::total_cmp);
+            println!("{name}: drawn in {:.1} ms, 95% under {:.1}, worst {:.1}; {:.0} pictures a second", took[took.len() / 2], took[took.len() * 95 / 100], took[took.len() - 1], (r.app.timeline_mon.frame_no - first) as f64 / 3.0);
+            r.app.timeline_mon.pause(&r.app.audio);
+        }
+    }
+
     /// How long an edit takes to show while a control is dragged (run with --release --ignored --nocapture).
     #[test]
     #[ignore]

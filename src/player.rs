@@ -5,7 +5,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -206,9 +207,72 @@ impl Stack {
 
     /// Put `fetch`'s frames together. Needs no decoder, so it can run on any thread.
     pub fn compose(&self, frames: &[Shot], t: i64, w: usize, h: usize) -> Img {
-        // A render of another shape gets bars around the timeline's frame: its pictures fill that, not the render.
+        self.flat(frames, t, w, h).map_or_else(|| self.layered(frames, t, w, h), |rgba| Img::from_rgba(&rgba, w, h))
+    }
+
+    /// The same as opaque bytes.
+    pub fn compose_rgba(&self, frames: &[Shot], t: i64, w: usize, h: usize) -> Vec<u8> {
+        let Some(mut rgba) = self.flat(frames, t, w, h) else { return self.layered(frames, t, w, h).to_rgba() };
+        comp::par_chunks(&mut rgba, w * 4, |_, row| row.chunks_exact_mut(4).for_each(|p| p[3] = 255));
+        rgba
+    }
+
+    /// `compose` straight to bytes (multiplied by their alpha), the quick way for clips that are only moved, cropped, faded and graded:
+    /// None when there's none of those, or a layer needs more than being laid over the others.
+    pub fn flat(&self, frames: &[Shot], t: i64, w: usize, h: usize) -> Option<Vec<u8>> {
+        if self.layers.iter().any(|l| l.adjust || l.from.is_some() || l.blend != Blend::Normal) || self.bars(w, h).is_some() {
+            return None;
+        }
+        let mut at = 0;
+        let quick: Vec<Option<Quick>> = self.layers.iter().map(|l| {
+            let n = l.needs(t).len();
+            at += n;
+            frames.get(at - n).filter(|_| n == 1).and_then(|s| l.quick(s, t, (w, h)))
+        }).collect();
+        if quick.iter().all(Option::is_none) {
+            return None;
+        }
+        let (mut frames, mut out, clear) = (frames.iter(), vec![0u8; w * h * 4], Img { w, h, px: Vec::new() });
+        for (l, q) in self.layers.iter().zip(quick) {
+            let Some(q) = q else {
+                let top = l.picture(&mut frames, t, &clear);
+                comp::par_chunks(&mut out, w * 4, |y, row| {
+                    for (o, p) in row.chunks_exact_mut(4).zip(&top.px[y * w..]) {
+                        if p[3] > 0.0 {
+                            (0..4).for_each(|c| o[c] = (p[c] * 255.0 + o[c] as f32 * (1.0 - p[3]) + 0.5) as u8);
+                        }
+                    }
+                });
+                continue;
+            };
+            let Some(shot) = frames.next() else { continue };
+            let (f, g) = (&*shot.frame, l.seg.grade.as_deref().filter(|g| !g.is_identity()));
+            match (g, q.grade) {
+                (Some(g), Some(spot)) => {
+                    let mut own = vec![0u8; w * h * 4];
+                    q.lay.over(&f.rgba, f.width, &mut own, w);
+                    comp::grade_bytes(&mut own, w, g, spot, q.at);
+                    comp::par_chunks(&mut out, w * 4, |y, row| crate::motion::put(row, &own[y * w * 4..]));
+                }
+                (Some(g), None) => {
+                    let mut own = f.rgba.clone();
+                    comp::grade_bytes(&mut own, f.width, g, Spot::all(f.width, f.height), q.at);
+                    q.lay.over(&own, f.width, &mut out, w);
+                }
+                _ => q.lay.over(&f.rgba, f.width, &mut out, w),
+            }
+        }
+        Some(out)
+    }
+
+    /// A render of another shape gets bars around the timeline's frame: its pictures fill that, not the render.
+    fn bars(&self, w: usize, h: usize) -> Option<Spot> {
         let inner = Spot::fit((self.size.0 as usize, self.size.1 as usize), (w, h));
-        if (inner.w, inner.h) != (w, h) && !comp::same_shape((inner.w, inner.h), (w, h)) && self.layers.iter().any(|l| l.fill || l.from.as_ref().is_some_and(|f| f.0.fill)) {
+        ((inner.w, inner.h) != (w, h) && !comp::same_shape((inner.w, inner.h), (w, h)) && self.layers.iter().any(|l| l.fill || l.from.as_ref().is_some_and(|f| f.0.fill))).then_some(inner)
+    }
+
+    pub fn layered(&self, frames: &[Shot], t: i64, w: usize, h: usize) -> Img {
+        if let Some(inner) = self.bars(w, h) {
             return self.compose(frames, t, inner.w, inner.h).fit(w, h);
         }
         let (mut frames, mut out) = (frames.iter(), Img::new(w, h));
@@ -246,12 +310,64 @@ impl Stack {
     /// One finished viewer frame at `t`.
     pub fn show(&self, reels: &mut Reels, t: i64, small: usize) -> Result<(Frame, i64, i64), String> {
         let ((w, h), (a, b)) = (self.preview(small), self.frame(t));
-        let img = self.render(reels, self.moment(t), w, h)?;
-        Ok((Frame { width: w, height: h, rgba: img.to_rgba(), on_gpu: false }, a, b))
+        let t = self.moment(t);
+        let rgba = self.compose_rgba(&self.fetch(reels, t)?, t, w, h);
+        Ok((Frame { width: w, height: h, rgba, on_gpu: false }, a, b))
     }
 }
 
+/// How `Stack::flat` lays a clip.
+struct Quick {
+    lay: crate::motion::Lay,
+    /// The moment its look is at.
+    at: i64,
+    /// Its grade goes over it once it's laid, this being where its frame is by then. None: before.
+    grade: Option<Spot>,
+}
+
 impl Layer {
+    /// Its picture is just the file's, moved, cropped, faded and graded.
+    fn quick(&self, s: &Shot, t: i64, (w, h): (usize, usize)) -> Option<Quick> {
+        if !self.filmed() || self.seg.view.is_some() || s.next.is_some() || self.comp().is_some_and(|c| c.stretches(None) || c.clips().next().is_some()) {
+            return None;
+        }
+        let at = if self.seg.rate.speed == 0.0 { self.seg.src_in + t } else { s.start };
+        let size = (s.frame.width, s.frame.height);
+        let same = comp::same_shape(size, (w, h));
+        let placed = !same && self.comp().is_some_and(Comp::is_placed);
+        let room = if self.fill { comp::cover(size, (w, h)) } else { (w, h) };
+        let mut lay = self.comp().map_or_else(|| Some(crate::motion::Lay::still(size)), |c| c.lay(size, at, placed.then_some(room)))?;
+        let whole = !lay.moved && lay.crop == [0, size.0, 0, size.1];
+        // Onto the frame: as `Img::fit` and `Img::fill` do.
+        let onto = match (placed, self.fill) {
+            (true, _) => [1., 0., -(((room.0 - w) / 2) as f64), 0., 1., -(((room.1 - h) / 2) as f64), 0., 0., 1.],
+            _ if size == (w, h) => crate::track::IDENTITY,
+            _ if lay.moved && !same => return None, // cut off at the edges of its own frame
+            (_, fill) => {
+                let (x, y, fw, fh) = if fill {
+                    (-(((room.0 - w) / 2) as f64), -(((room.1 - h) / 2) as f64), room.0, room.1)
+                } else {
+                    let s = Spot::fit(size, (w, h));
+                    (s.x as f64, s.y as f64, s.w, s.h)
+                };
+                let (kx, ky) = (fw as f64 / size.0 as f64, fh as f64 / size.1 as f64);
+                [kx, 0., x + kx / 2.0 - 0.5, 0., ky, y + ky / 2.0 - 0.5, 0., 0., 1.]
+            }
+        };
+        lay.px = crate::track::mul(&onto, &lay.px);
+        let grade = match self.seg.grade.as_deref().filter(|g| !g.is_identity()) {
+            Some(g) if !whole => {
+                // Detail looks around each pixel, also beside its edges: `Img::graded` sees to that.
+                if g.nodes().any(|n| n.detail != 0.0 && !n.off) || placed && self.fill || !placed && !same {
+                    return None;
+                }
+                Some(if placed { Spot::fit(size, room) } else { Spot::all(w, h) })
+            }
+            _ => None,
+        };
+        Some(Quick { lay, at, grade })
+    }
+
     /// Its own picture is that of a file, not a title's or what's under it.
     fn filmed(&self) -> bool {
         !self.adjust && self.seg.path.as_ref().is_some_and(|p| !is_generator(p))
@@ -758,7 +874,7 @@ impl Raw {
         let frames = if n > 1 { self.small.as_ref().map_or(&self.frames, |s| &s.1) } else { &self.frames };
         if let Some(stack) = &seg.stack {
             let (w, h) = stack.preview(self.level * n);
-            return Frame { width: w, height: h, rgba: stack.compose(frames, stack.moment(t), w, h).to_rgba(), on_gpu: false };
+            return Frame { width: w, height: h, rgba: stack.compose_rgba(frames, stack.moment(t), w, h), on_gpu: false };
         }
         // Looks are keyed by the frame's own source time, as the trackers saw it.
         let Some(Shot { frame: f, start: at, .. }) = frames.first() else { return black() };
@@ -807,6 +923,11 @@ impl Shown {
         self.a <= t && t < self.b && o.path == s.path && o.stack == s.stack && (&o.comp, o.view, &o.grade) == (&s.comp, s.view, &s.grade)
     }
 
+    /// Where it begins on the timeline, or its segment does.
+    fn begin(&self) -> i64 {
+        self.a.max(self.seg.src_in) + self.zero
+    }
+
     /// Where it ends on the timeline.
     fn end(&self) -> i64 {
         self.b.min(self.seg.src_out) + self.zero
@@ -816,10 +937,29 @@ impl Shown {
 /// Pictures made ahead while playing: at most this many, and this many bytes.
 const AHEAD: (usize, usize) = (8, 70 << 20);
 
+/// This many of them are made side by side, each with its share of the threads: one that has to wait for a busy core holds up
+/// only itself, and there's time to spare until it's its turn.
+const MAKERS: usize = 4;
+
+/// A picture made ahead, empty until it's finished.
+struct Coming {
+    shown: Shown,
+    pic: Arc<OnceLock<Frame>>,
+    bytes: usize,
+}
+
+impl Coming {
+    fn done(&self) -> bool {
+        self.pic.get().is_some()
+    }
+}
+
 enum Job {
     Show,
-    /// While playing: the picture after the last one made.
+    /// While playing: the picture after the last one begun.
     Ahead,
+    /// While playing: the finished one at this place in the queue is due.
+    Take(usize),
     /// Left alone for a moment: decode it whole, so the first edit shows at once, and show that if it was smaller.
     Whole,
 }
@@ -845,6 +985,43 @@ impl Worker {
             self.raw = Some(Raw::load(reels, level, seg, t)?);
         }
         self.raw.as_mut().ok_or_else(String::new)
+    }
+
+    /// Begin the picture at `t` on a thread of its own: `make` is called when it's finished, with how long it took. Decoding is done
+    /// here, in order. The picture's place for the result, the range it covers, how many times smaller it is and its size in bytes.
+    fn begin(&mut self, seg: &Seg, t: i64, level: usize, made: impl FnOnce(std::time::Duration) + Send + 'static) -> Result<(Arc<OnceLock<Frame>>, i64, i64, usize, usize), String> {
+        let pic = Arc::new(OnceLock::new());
+        if seg.path.is_none() && seg.stack.is_none() {
+            let _ = pic.set(black());
+            return Ok((pic, i64::MIN, i64::MAX, 1, 0));
+        }
+        let from = std::time::Instant::now();
+        let out = pic.clone();
+        let go = |make: Box<dyn FnOnce() -> Frame + Send>| {
+            std::thread::spawn(move || {
+                comp::set_threads((comp::cores() / MAKERS).max(1));
+                let _ = out.set(make());
+                drop(out);
+                made(from.elapsed());
+            });
+        };
+        let key = seg.cache.then(|| cache::key(seg, level)).flatten();
+        if let Some((f, a, b)) = key.and_then(|k| CACHE.find(k, t)) {
+            go(Box::new(move || f.frame()));
+            return Ok((pic, a, b, level, AHEAD.1 / AHEAD.0));
+        }
+        let r = self.load(seg, t, level)?;
+        let (a, b, n, bytes) = (r.a, r.b, r.level, r.frames.first().map_or(0, |s| s.frame.rgba.len()));
+        let mut r = Raw { of: Vec::new(), frames: r.frames.clone(), small: None, ..*r };
+        let seg = seg.clone();
+        go(Box::new(move || {
+            let f = r.show(&seg, t, 1);
+            if let Some(k) = key.filter(|_| n == level) {
+                CACHE.put(k, a, b.min(a + SEC), &f, true);
+            }
+            f
+        }));
+        Ok((pic, a, b, n, bytes))
     }
 
     /// The picture at `t` with the range it covers and how many times smaller it is. `last`: how much the one on screen is.
@@ -873,14 +1050,18 @@ impl Worker {
     }
 }
 
-fn run(shared: &(Mutex<State>, Condvar), ctx: &egui::Context) {
+fn run(shared: &Arc<(Mutex<State>, Condvar)>, ctx: &egui::Context) {
     if let Err(e) = mf::init_thread() {
         shared.0.lock().unwrap().error = Some(format!("Media Foundation failed to start: {e}"));
         return;
     }
     let mut worker = Worker { gpu: Gpu::new().ok(), reels: HashMap::new(), raw: None, cost: std::time::Duration::ZERO };
     let mut shown: Option<Shown> = None;
-    let mut ahead: VecDeque<(Shown, Frame)> = VecDeque::new();
+    let mut ahead: VecDeque<Coming> = VecDeque::new();
+    // How long the last picture made ahead took, in ticks, and the playhead when it was last looked at.
+    let (lag, mut was) = (Arc::new(AtomicI64::new(0)), 0);
+    // What's on screen isn't from before an edit or a jump.
+    let mut current = false;
     // Timeline times that can't be decoded ahead, or whole: not tried again until something changes.
     let (mut version, mut blind, mut failed) = (0, None, None);
     loop {
@@ -893,7 +1074,7 @@ fn run(shared: &(Mutex<State>, Condvar), ctx: &egui::Context) {
                 if st.version != version {
                     version = st.version;
                     (blind, failed) = (None, None);
-                    ahead.clear();
+                    current = false;
                 }
                 let way = Way { small: st.way.small.max(1), ..st.way };
                 let end = total(&st.segs);
@@ -902,18 +1083,37 @@ fn run(shared: &(Mutex<State>, Condvar), ctx: &egui::Context) {
                     st = shared.1.wait(st).unwrap();
                     continue;
                 };
-                let Some(o) = shown.as_ref().filter(|o| o.fits(s, t) && (o.n <= way.small || way.quick)) else {
+                let steady = way.playing && !way.quick;
+                current &= now >= was && now - was < SEC / 2;
+                was = now;
+                if !current || !steady {
+                    ahead.clear();
+                }
+                let here = shown.as_ref().filter(|o| o.fits(s, t) && (o.n <= way.small || way.quick));
+                current |= here.is_some();
+                if steady {
+                    ahead.retain(|c| c.done() || Arc::strong_count(&c.pic) > 1); // its thread failed
+                    if let Some(i) = ahead.iter().rposition(|c| c.done() && c.shown.begin() <= now) {
+                        break (Job::Take(i), s.clone(), t, now - t, way);
+                    }
+                }
+                let last = shown.as_ref().filter(|_| current).map_or(i64::MIN, |o| o.end());
+                // A little late while playing: what's coming is the quickest way back.
+                if here.is_none() && !(steady && (!ahead.is_empty() || now >= last && last > now - SEC / 2)) {
                     break (Job::Show, s.clone(), t, now - t, way);
-                };
-                if way.playing && !way.quick {
-                    let next = ahead.back().map_or(o.b.min(s.src_out) + now - t, |a| a.0.end());
-                    let full = ahead.len() >= AHEAD.0 || ahead.iter().map(|a| a.1.rgba.len()).sum::<usize>() >= AHEAD.1;
+                }
+                if steady {
+                    let next = ahead.back().map_or_else(|| here.map_or(last, Shown::end), |c| c.shown.end());
+                    // Late: leave out those that couldn't be there in time either.
+                    let next = if here.is_none() { next.max(now + lag.load(Ordering::Relaxed)) } else { next };
+                    let full = ahead.len() >= AHEAD.0 || ahead.iter().map(|c| c.bytes).sum::<usize>() >= AHEAD.1 || ahead.iter().filter(|c| !c.done()).count() >= MAKERS;
                     if !full && next < end - 1 && blind != Some(next)
                         && let Some((s, t)) = want(&st.segs, next)
                     {
                         break (Job::Ahead, s.clone(), t, next - t, way);
                     }
-                } else if !way.quick && (s.path.is_some() || s.stack.is_some()) && (o.n > 1 || !worker.holds(s, t, 1)) && failed != Some(now) {
+                } else if let Some(o) = here
+                    && !way.quick && (s.path.is_some() || s.stack.is_some()) && (o.n > 1 || !worker.holds(s, t, 1)) && failed != Some(now) {
                     let asked = (Job::Whole, s.clone(), t, now - t, way);
                     let (back, idle) = shared.1.wait_timeout(st, std::time::Duration::from_millis(250)).unwrap();
                     if idle.timed_out() {
@@ -938,8 +1138,14 @@ fn run(shared: &(Mutex<State>, Condvar), ctx: &egui::Context) {
         let new = |a, b, n| Shown { seg: seg.clone(), a, b, n, zero };
         let frame = match job {
             Job::Ahead => {
-                match worker.picture(&seg, t, way.small, false, 1) {
-                    Ok((f, a, b, n)) => ahead.push_back((new(a, b, n), f)),
+                let (shared, lag) = (shared.clone(), lag.clone());
+                let made = move |took: std::time::Duration| {
+                    lag.store(took.as_nanos() as i64 / 100, Ordering::Relaxed);
+                    let _still = shared.0.lock(); // or it could be about to wait, and miss this
+                    shared.1.notify_one();
+                };
+                match worker.begin(&seg, t, way.small, made) {
+                    Ok((pic, a, b, n, bytes)) => ahead.push_back(Coming { shown: new(a, b, n), pic, bytes }),
                     Err(_) => blind = Some(t + zero),
                 }
                 continue;
@@ -955,26 +1161,27 @@ fn run(shared: &(Mutex<State>, Condvar), ctx: &egui::Context) {
                 shown = Some(new(raw.a, raw.b, 1));
                 raw.show(&seg, t, 1)
             }
+            Job::Take(i) => {
+                let Some(c) = ahead.drain(..=i).next_back() else { continue };
+                shown = Some(c.shown);
+                let Some(f) = Arc::try_unwrap(c.pic).map_or_else(|p| p.get().cloned(), OnceLock::into_inner) else { continue };
+                f
+            }
             Job::Show => {
-                let ready = ahead.iter().position(|a| a.0.fits(&seg, t) && a.0.n <= way.small);
-                if let Some((s, f)) = ready.and_then(|i| ahead.drain(..=i).next_back()) {
-                    shown = Some(s);
-                    f
-                } else {
-                    ahead.clear();
-                    match worker.picture(&seg, t, way.small, way.quick, shown.as_ref().map_or(1, |s| s.n)) {
-                        Ok((f, a, b, n)) => {
-                            shown = Some(new(a, b, n));
-                            f
-                        }
-                        Err(e) => {
-                            // Not again until it's asked for another moment, or half a second later while playing.
-                            shown = Some(new(t, t + if way.playing { SEC / 2 } else { 1 }, 1));
-                            failed = Some(t + zero);
-                            shared.0.lock().unwrap().error = Some(e);
-                            ctx.request_repaint();
-                            continue;
-                        }
+                ahead.clear();
+                current = true;
+                match worker.picture(&seg, t, way.small, way.quick, shown.as_ref().map_or(1, |s| s.n)) {
+                    Ok((f, a, b, n)) => {
+                        shown = Some(new(a, b, n));
+                        f
+                    }
+                    Err(e) => {
+                        // Not again until it's asked for another moment, or half a second later while playing.
+                        shown = Some(new(t, t + if way.playing { SEC / 2 } else { 1 }, 1));
+                        failed = Some(t + zero);
+                        shared.0.lock().unwrap().error = Some(e);
+                        ctx.request_repaint();
+                        continue;
                     }
                 }
             }
@@ -1221,6 +1428,140 @@ mod tests {
             let from = std::time::Instant::now();
             packs.iter().for_each(|p| assert!(p.frame().rgba == f.rgba));
             println!("{name} cached: {:.1} MB instead of {:.1}, packed in {packed:?}, read and compared in {:?}", packs[0].bytes() as f64 / 1e6, f.rgba.len() as f64 / 1e6, from.elapsed() / 20);
+        }
+    }
+
+    /// The quick way to lay clips over each other gives what the long one does.
+    #[test]
+    fn quick_pictures_match_the_long_way() {
+        let mut seed = 7u32;
+        let mut dice = move |a: f32, b: f32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            a + (b - a) * (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        // Soft colours: where fine detail is shrunk, both average it, but not over the same samples.
+        let frame = |w: usize, h: usize, k: f32| Shot { frame: Frame { width: w, height: h, on_gpu: false, rgba: (0..w * h).flat_map(|i| {
+            let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+            [128.0 + 100.0 * (x * 9.0 * k).sin(), 128.0 + 100.0 * (y * 7.0 + k).cos(), 60.0 + 150.0 * x * y, 255.0].map(|v| v as u8)
+        }).collect() }.into(), start: SEC, next: None };
+        let mut quick = 0;
+        for n in 0..240 {
+            let (w, h) = [(320, 180), (180, 320), (200, 200)][n % 3];
+            let fill = n % 7 == 0;
+            let mut shots = Vec::new();
+            let layers: Vec<Layer> = (0..1 + n % 3).map(|i| {
+                let size = [(320, 180), (160, 90), (240, 240), (480, 270)][dice(0.0, 3.99) as usize];
+                shots.push(frame(size.0, size.1, 1.0 + i as f32));
+                let mut c = Comp::new();
+                let id = c.inspector();
+                let mut f = comp::ClipFx::default();
+                if dice(0.0, 1.0) < 0.7 {
+                    f.xform = comp::Xform { center: [dice(0.3, 0.7), dice(0.3, 0.7)], size: dice(0.6, 1.8), angle: if dice(0.0, 1.0) < 0.5 { 0.0 } else { dice(-40.0, 40.0) }, flip_h: dice(0.0, 1.0) < 0.3, ..Default::default() };
+                }
+                if dice(0.0, 1.0) < 0.3 {
+                    f.crop = [0.1, 0.2, 0.05, 0.3];
+                }
+                f.opacity = if dice(0.0, 1.0) < 0.3 { 0.6 } else { 1.0 };
+                c.node_mut(id).unwrap().op = comp::Op::Inspector(f);
+                let c = if dice(0.0, 1.0) < 0.3 { c.with_fade([0, 3 * SEC, 9 * SEC, 0]) } else { c };
+                let grade = (dice(0.0, 1.0) < 0.4).then(|| Arc::new(Grade { saturation: 1.3, contrast: 1.1, ..Grade::default() }));
+                let from = (dice(0.0, 1.0) < 0.8).then(|| Arc::new(c));
+                Layer { seg: Seg { path: Some("a.mp4".into()), src_in: SEC, src_out: 5 * SEC, comp: from, grade, ..Seg::default() }, fill, ..Layer::default() }
+            }).collect();
+            let one = layers.len() == 1 && (shots[0].frame.width, shots[0].frame.height) == (w, h);
+            let stack = Stack { size: (w as u32, h as u32), fps: Fps(30, 1), phase: 0, layers };
+            let Some(fast) = stack.flat(&shots, 0, w, h) else { continue };
+            quick += 1;
+            let slow = stack.layered(&shots, 0, w, h);
+            let near = |a: &[u8], b: &[u8], what: &str| {
+                let mean = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as u32).sum::<u32>() as f32 / a.len() as f32;
+                // Edges may be a pixel softer or sharper, and where two meet the one below shows more or less: what counts is that the value is there, right beside if need be.
+                let far = |x: usize, y: usize, c: usize| {
+                    let v = a[(y * w + x) * 4 + c];
+                    let by = |f: fn(u8, u8) -> u8| (0..25).map(|i| b[((y + i / 5 - 2) * w + x + i % 5 - 2) * 4 + c]).reduce(f).unwrap();
+                    v.saturating_sub(by(u8::max)).max(by(u8::min).saturating_sub(v))
+                };
+                let far: Vec<_> = (2..h - 2).flat_map(|y| (2..w - 2).flat_map(move |x| (0..4).map(move |c| (x, y, c)))).map(|(x, y, c)| (far(x, y, c), x, y, c)).filter(|f| f.0 > 4).collect();
+                let sizes: Vec<_> = shots.iter().map(|s| (s.frame.width, s.frame.height)).collect();
+                // Away from the edges, where a shrunken picture covers a little more of its outermost pixels.
+                let inside: Vec<i64> = a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a[3].abs_diff(b[3]) < 2).flat_map(|(a, b)| (0..3).map(|c| a[c] as i64 - b[c] as i64)).collect();
+                let shift = inside.iter().sum::<i64>() as f32 / inside.len() as f32;
+                assert!(shift.abs() < 0.4, "{what} {n} is {shift} brighter");
+                assert!(mean < 2.0 && far.len() < w * h / 100, "{what} {n}: mean {mean}, {} far off: {:?} {sizes:?} in {w}x{h} {:?}", far.len(), &far[..far.len().min(6)], stack.layers.iter().map(|l| (l.seg.comp.as_ref().map(|c| c.nodes.iter().map(|n| n.op.clone()).collect::<Vec<_>>()), l.seg.grade.is_some())).collect::<Vec<_>>());
+            };
+            near(&fast, &slow.to_clear_rgba(), "stack");
+            // By itself, as a viewer and a render show a clip of the timeline's shape.
+            if one && let Some(c) = &stack.layers[0].seg.comp {
+                let f = &shots[0].frame;
+                near(&comp::process(Cow::Borrowed(&f.rgba), w, h, SEC, Some(c), None, None), &c.render(Img::from_rgba(&f.rgba, w, h), SEC, None).to_rgba(), "clip");
+            }
+        }
+        assert!(quick > 150, "{quick}");
+    }
+
+    /// Where the time goes for a clip that's only moved a little, at 60 frames a second; then how many of them a playing viewer shows.
+    #[test]
+    #[ignore]
+    fn moved_clip_speed() {
+        mf::init_thread().unwrap();
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let mid = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); (v[v.len() / 2], v[v.len() * 95 / 100]) };
+        let film = |name: &str, size: &str| crate::ff::tests::make(name, &["-f", "lavfi", "-i", &format!("mandelbrot=size={size}:rate=60"), "-vf", "noise=alls=8:allf=t", "-t", "5", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]).unwrap();
+        let path = film("play-hd60.mp4", "1920x1080");
+        let moved = |size: f32, angle: f32| {
+            let mut c = Comp::new();
+            let i = c.inspector();
+            c.node_mut(i).unwrap().op = comp::Op::Inspector(comp::ClipFx { xform: comp::Xform { center: [0.52, 0.49], size, angle, ..Default::default() }, ..Default::default() });
+            Some(Arc::new(c))
+        };
+        let tall = |comp| Seg { src_out: 5 * SEC, stack: Some(Arc::new(Stack { size: (1080, 1920), fps: Fps(60, 1), phase: 0, layers: vec![Layer { seg: Seg { path: Some(path.clone()), src_out: 5 * SEC, comp, ..Seg::default() }, ..Layer::default() }] })), ..Seg::default() };
+        let seg = |comp| Seg { path: Some(path.clone()), src_out: 5 * SEC, comp, ..Seg::default() };
+        let layer = |comp| Layer { seg: Seg { path: Some(path.clone()), src_out: 5 * SEC, comp, ..Seg::default() }, ..Layer::default() };
+        let over = Seg { src_out: 5 * SEC, stack: Some(Arc::new(Stack { size: (1920, 1080), fps: Fps(60, 1), phase: 0, layers: vec![layer(None), layer(moved(0.5, 0.0))] })), ..Seg::default() };
+        let mut blurred = Comp::clone(moved(1.1, 0.0).as_deref().unwrap());
+        blurred.add_effect(comp::Op::Blur { size: [12.0; 2], lock: true });
+        let blurred = Some(Arc::new(blurred));
+        for (name, seg) in [("plain", seg(None)), ("bigger", seg(moved(1.1, 0.0))), ("smaller, turned", seg(moved(0.8, 5.0))), ("bigger, tall timeline", tall(moved(1.6, 0.0))), ("small over another", over), ("bigger, blurred", seg(blurred))] {
+            let mut w = Worker { gpu: Gpu::new().ok(), reels: HashMap::new(), raw: None, cost: Default::default() };
+            let (mut load, mut show, mut keep, mut draw) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for i in 0..60 {
+                let t = Fps(60, 1).time_of(i) + 1000;
+                let from = std::time::Instant::now();
+                let r = w.load(&seg, t, 1).unwrap();
+                load.push(ms(from));
+                let from = std::time::Instant::now();
+                let f = r.show(&seg, t, 1);
+                show.push(ms(from));
+                let from = std::time::Instant::now();
+                std::hint::black_box(crate::pack::Packed::new(&f));
+                keep.push(ms(from));
+                let from = std::time::Instant::now();
+                std::hint::black_box(crate::monitor::image(&f));
+                draw.push(ms(from));
+            }
+            println!("{name:22} decode {:.1?}  look {:.1?}  pack {:.1?}  to texture {:.1?} ms (middle, 95%)", mid(&mut load), mid(&mut show), mid(&mut keep), mid(&mut draw));
+            drop(w);
+            // By itself, and beside programs that keep most of the processor busy.
+            for busy in [0, 12] {
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                for _ in 0..busy {
+                    let stop = stop.clone();
+                    std::thread::spawn(move || while !stop.load(Ordering::Relaxed) { std::hint::spin_loop() });
+                }
+                let p = Player::new(egui::Context::default());
+                let segs = vec![Seg { cache: true, ..seg.clone() }];
+                p.request(segs.clone(), 0, Way { playing: true, ..Way::default() });
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                let (from, mut shown) = (std::time::Instant::now(), 0);
+                while from.elapsed().as_secs_f64() < 3.0 {
+                    p.request(segs.clone(), (from.elapsed().as_secs_f64() * SEC as f64) as i64, Way { playing: true, ..Way::default() });
+                    shown += p.take_frame().is_some() as i32;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                println!("   {busy} threads busy with something else: {:.1} frames a second shown", shown as f64 / 3.0);
+                stop.store(true, Ordering::Relaxed);
+                CACHE.clear();
+            }
         }
     }
 

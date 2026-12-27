@@ -730,7 +730,11 @@ fn frames(p: &Program, mut feed: Feed, gpu: Option<&Gpu>, (w, h): (usize, usize)
                 let (stack, shots) = (stack.clone(), stack.fetch(&mut reels, t).map_err(fail)?);
                 feed.make(
                     Box::new(move || {
-                        let img = stack.compose(&shots, t, w, h);
+                        if let Some(mut rgba) = stack.flat(&shots, t, w, h) {
+                            rgba.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+                            return pack(rgba, w, h);
+                        }
+                        let img = stack.layered(&shots, t, w, h);
                         if rgb { img.to_rgba() } else { img.to_nv12(w, h) }
                     }),
                     1,
