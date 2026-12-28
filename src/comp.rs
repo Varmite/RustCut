@@ -736,7 +736,7 @@ impl Shape {
             let q = [d[0] * cos - d[1] * sin, d[0] * sin + d[1] * cos];
             let dist = if ellipse {
                 let k = ((q[0] / half[0].max(1e-6)).powi(2) + (q[1] / half[1].max(1e-6)).powi(2)).sqrt();
-                (k - 1.0) * half[0].min(half[1])
+                (k - 1.0) * half[0].min(half[1]).max(1e-6)
             } else {
                 let r = self.corner.min(half[0]).min(half[1]).max(0.0);
                 let e = [q[0].abs() - half[0] + r, q[1].abs() - half[1] + r];
@@ -2849,18 +2849,26 @@ pub fn grade_bytes(rgba: &mut [u8], w: usize, g: &Grade, spot: Spot, t: i64) {
 
 /// A clip's look over one decoded frame (straight RGBA bytes): composition (at `view`, or its output), then grade.
 pub fn process(rgba: Cow<[u8]>, w: usize, h: usize, t: i64, comp: Option<&Comp>, view: Option<u32>, grade: Option<&Grade>) -> Vec<u8> {
-    let quick = comp.filter(|c| view.is_none() && !c.is_passthrough(None)).and_then(|c| c.lay((w, h), t, None));
-    let mut out = match comp {
-        _ if quick.is_some() => {
-            let mut out = [0, 0, 0, 255].repeat(w * h);
-            quick.unwrap().over(&rgba, w, &mut out, w);
-            out
+    let (comp, grade) = (comp.filter(|c| !c.is_passthrough(view)), grade.filter(|g| !g.is_identity()));
+    let Some(c) = comp else {
+        let mut out = rgba.into_owned();
+        if let Some(g) = grade {
+            g.apply_rgba(&mut out, w, t);
         }
-        Some(c) if !c.is_passthrough(view) => c.render(Img::from_rgba(&rgba, w, h), t, view).to_rgba(),
-        _ => rgba.into_owned(),
+        return out;
     };
-    if let Some(g) = grade.filter(|g| !g.is_identity()) {
-        g.apply_rgba(&mut out, w, t);
+    // Graded before it lies over black, as a layer is: what's clear or faded out stays black.
+    // Detail looks around each pixel, also beside the picture's edges: `Img::graded` sees to that.
+    let detail = grade.is_some_and(|g| g.nodes().any(|n| n.detail != 0.0 && !n.off));
+    let Some(lay) = Some(c).filter(|_| view.is_none() && !detail).and_then(|c| c.lay((w, h), t, None)) else {
+        let img = c.render(Img::from_rgba(&rgba, w, h), t, view);
+        return if let Some(g) = grade { img.graded(g, Spot::all(w, h), t) } else { img }.to_rgba();
+    };
+    let mut out = [0, 0, 0, if grade.is_some() { 0 } else { 255 }].repeat(w * h);
+    lay.over(&rgba, w, &mut out, w);
+    if let Some(g) = grade {
+        grade_bytes(&mut out, w, g, Spot::all(w, h), t);
+        par_chunks(&mut out, w * 4, |_, row| row.chunks_exact_mut(4).for_each(|p| p[3] = 255));
     }
     out
 }
@@ -3593,7 +3601,11 @@ mod tests {
         let e = Shape { size: [0.5, 0.5], ..Shape::default() };
         let img = e.render(64, 36, true);
         assert_eq!((img.px[18 * 64 + 32][3], img.px[0][3]), (1.0, 0.0));
-        assert_eq!(Shape { invert: true, ..e }.render(64, 36, true).px[0][3], 1.0);
+        assert_eq!(Shape { invert: true, ..e.clone() }.render(64, 36, true).px[0][3], 1.0);
+        // Without any size it covers nothing.
+        for size in [[0.0, 0.0], [0.0, 0.5]] {
+            assert!(Shape { size, ..e.clone() }.render(64, 36, true).px.iter().all(|p| p[3] < 0.01), "{size:?}");
+        }
     }
 
     #[test]

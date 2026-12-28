@@ -2616,6 +2616,11 @@ fn ai_upscale_is_a_switch_on_the_clip() {
     r.step(vec![]);
     scroll_to(&mut r, "Dynamic Zoom");
     assert!(r.find_all("AI Upscale").is_empty(), "it's 4K already");
+    // On for one half of a cut clip only.
+    r.app.timeline.split_all(2 * SEC);
+    r.app.timeline.get_mut(vid(0, 2)).unwrap().upscale = true;
+    let ups: Vec<_> = r.app.output_program().video.iter().take(2).map(|s| s.stack.as_ref().is_some_and(|s| s.layers[0].seg.upscale)).collect();
+    assert_eq!(ups, [false, true]);
 }
 
 /// Smooth Cut goes on a cut like any transition, and its mode is picked in the inspector.
@@ -2730,4 +2735,11 @@ fn printer_lights_move_the_offset() {
     assert_eq!(offset(&r), [2, 0, -1, 0]);
     (0..60).for_each(|_| key(&mut r, Key::G, Modifiers::ALT));
     assert_eq!(offset(&r)[1], 25, "as far as the wheel goes");
+    // One typed in past the rim stays while another moves, and comes back a point at a time.
+    r.app.set_grade(vid(0, 0), crate::grade::Grade { offset: [0.5, 0.0, 0.0, 0.0], ..Default::default() });
+    r.step(vec![]);
+    key(&mut r, Key::G, Modifiers::ALT);
+    assert_eq!(offset(&r), [50, 1, 0, 0]);
+    key(&mut r, Key::R, Modifiers::ALT | Modifiers::SHIFT);
+    assert_eq!(offset(&r), [49, 1, 0, 0]);
 }

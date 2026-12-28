@@ -311,8 +311,16 @@ impl App {
         let node = g.node_mut(self.color_node);
         if import && let Some(p) = rfd::FileDialog::new().add_filter("3D LUT", &["cube"]).pick_file() {
             match crate::lut::import(&p, &crate::lut::dir()) {
-                Ok(n) if on => node.lut = Some(n),
-                Ok(_) => {}
+                Ok(n) => {
+                    if on {
+                        node.lut = Some(n);
+                    }
+                    // Pictures made while it was missing go by the same name.
+                    crate::cache::CACHE.clear();
+                    self.renderer.kick();
+                    self.timeline_mon.again();
+                    self.desk.forget();
+                }
                 Err(e) => self.status = format!("Can't use {}: {e}", p.display()),
             }
         }

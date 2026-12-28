@@ -66,6 +66,11 @@ pub fn inside(p: &Program, out: &mut HashMap<PathBuf, Arc<Nest>>) {
     }
 }
 
+/// Every file `tracks` sound from, also inside compound clips.
+pub fn sounds(tracks: &[Vec<crate::player::Seg>]) -> Vec<PathBuf> {
+    tracks.iter().flatten().filter_map(|s| s.path.as_ref()).flat_map(|f| get(f).map_or_else(|| vec![f.clone()], |n| sounds(&n.program.audio))).collect()
+}
+
 /// Every file `p` uses, also those inside compound clips.
 pub fn files(p: &Program) -> Vec<PathBuf> {
     p.paths().flat_map(|f| get(f).map_or_else(|| vec![f.clone()], |n| files(&n.program))).collect()

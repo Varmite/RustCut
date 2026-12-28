@@ -971,11 +971,12 @@ pub fn render(fx: &Fx, src: &Img, t: i64) -> Img {
         }),
         "Snowfall" => recolor(src, |x, y, c| {
             let [u, v] = uv(src, x, y);
+            let cell = 0.16 * (p(1) / 2.6).max(1.0); // large flakes need more room, or their cell cuts them off
             let mut k: f32 = 0.0;
             for i in 0..5u32 {
                 let depth = 1.0 + i as f32 * 0.7;
                 let drift = 0.03 * (secs * 0.8 + i as f32).sin();
-                if let Some((q, r)) = flakes(u + drift + i as f32 * 3.7, v, 40 + i, [0.16 / depth; 2], secs * p(2) * 0.35 / depth, p(0)) {
+                if let Some((q, r)) = flakes(u + drift + i as f32 * 3.7, v, 40 + i, [cell / depth; 2], secs * p(2) * 0.35 / depth, p(0)) {
                     let size = 0.010 * p(1) * (0.5 + r) / depth;
                     k = k.max((1.0 - smoothstep(size * 0.2, size, q[0].hypot(q[1]))) * (1.0 - i as f32 * 0.13));
                 }
@@ -1210,7 +1211,8 @@ pub fn render(fx: &Fx, src: &Img, t: i64) -> Img {
         }),
         "Countdown" => {
             let left = p(0).round() - secs;
-            let (n, part) = (left.ceil().max(0.0), 1.0 - left.max(0.0).fract());
+            let n = left.ceil().max(0.0);
+            let part = n - left.max(0.0); // of this second, gone by
             let text = crate::text::Text { text: format!("{n}"), size: 0.55, bold: true, color: fx.c(0), ..Default::default() };
             let digits = crate::text::render(&text, w, h);
             let (ink, paper) = (fx.c(0), fx.c(1));

@@ -1784,6 +1784,41 @@ mod tests {
         assert!(quick > 150, "{quick}");
     }
 
+    /// A clip alone is graded like a layer: before it fades, shrinks or is cropped, so the black around it stays black.
+    #[test]
+    fn grades_leave_the_black_around_a_clip_alone() {
+        let (w, h) = (320, 180);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 200 / w) as u8, (i / w) as u8, 90, 255]).collect();
+        let shot = Shot { frame: Frame { width: w, height: h, on_gpu: false, rgba: rgba.clone() }.into(), start: SEC, next: None };
+        let look = |f: comp::ClipFx, more: Option<comp::Op>| {
+            let mut c = Comp::new();
+            let id = c.inspector();
+            c.node_mut(id).unwrap().op = comp::Op::Inspector(f);
+            if let Some(op) = more {
+                c.add_effect(op);
+            }
+            c
+        };
+        let small = || comp::ClipFx { xform: comp::Xform { size: 0.5, ..Default::default() }, ..Default::default() };
+        let cropped = comp::ClipFx { crop: [0.2; 4], ..Default::default() };
+        let half = comp::ClipFx { opacity: 0.5, ..Default::default() };
+        let glow = comp::Op::Invert;
+        let cases = [("small", look(small(), None), true), ("cropped", look(cropped, None), true), ("half there", look(half, None), false), ("inverted", look(small(), Some(glow)), true), ("faded out", look(Default::default(), None).with_fade([SEC, 2 * SEC, 9 * SEC, 0]), true)];
+        for (what, c, black) in cases {
+            for detail in [0.0, 0.5] {
+                let g = Grade { lift: [0.05, 0.0, 0.0, 0.2], detail, ..Grade::default() };
+                let one = comp::process(Cow::Borrowed(&rgba), w, h, SEC, Some(&c), None, Some(&g));
+                let layer = Layer { seg: Seg { path: Some("a.mp4".into()), src_in: SEC, src_out: 5 * SEC, comp: Some(Arc::new(c.clone())), grade: Some(Arc::new(g)), ..Seg::default() }, ..Layer::default() };
+                let stack = Stack { size: (w as u32, h as u32), fps: Fps(30, 1), phase: 0, layers: vec![layer] };
+                let layered = stack.layered(std::slice::from_ref(&shot), 0, w, h).to_rgba();
+                let mean = one.iter().zip(&layered).map(|(a, b)| a.abs_diff(*b) as u32).sum::<u32>() as f32 / one.len() as f32;
+                assert!(mean < 1.0, "{what}, detail {detail}: {mean} from a layer");
+                assert_eq!(one[..3] == [0; 3], black, "{what}: {:?}", &one[..4]);
+                assert!(one.chunks_exact(4).all(|p| p[3] == 255));
+            }
+        }
+    }
+
     /// Where the time goes for a clip that's only moved a little, at 60 frames a second; then how many of them a playing viewer shows.
     #[test]
     #[ignore]

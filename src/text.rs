@@ -97,15 +97,20 @@ pub struct Mask {
     pub outline: Vec<f32>,
     /// All of it blurred, for a soft shadow; empty without one.
     pub soft: Vec<f32>,
+    /// The layers' own size: letters too large to draw are drawn smaller, and shown `k` times bigger.
+    own: [usize; 2],
+    k: f32,
 }
 
 impl Mask {
     /// `v` (one of its layers) between the pixels.
     pub fn at(&self, v: &[f32], x: f32, y: f32) -> f32 {
+        let (x, y) = if self.k == 1.0 { (x, y) } else { ((x + 0.5) / self.k - 0.5, (y + 0.5) / self.k - 0.5) };
+        let [w, h] = self.own;
         let (xi, yi) = (x.floor(), y.floor());
         let g = |dx: f32, dy: f32| {
             let (a, b) = (xi + dx, yi + dy);
-            if a < 0.0 || b < 0.0 || a >= self.w as f32 || b >= self.h as f32 { 0.0 } else { v[b as usize * self.w + a as usize] }
+            if a < 0.0 || b < 0.0 || a >= w as f32 || b >= h as f32 { 0.0 } else { v[b as usize * w + a as usize] }
         };
         let (fx, fy) = (x - xi, y - yi);
         (g(0.0, 0.0) * (1.0 - fx) + g(1.0, 0.0) * fx) * (1.0 - fy) + (g(0.0, 1.0) * (1.0 - fx) + g(1.0, 1.0) * fx) * fy
@@ -123,6 +128,12 @@ const MOST: usize = 32_000_000;
 
 // Twice the size, scaled down after: smoother than GDI's own smoothing.
 const SCALE: f32 = 2.0;
+
+/// The size to draw letters of `px` pixels at, and how many times bigger to show them.
+fn drawn(px: f32) -> (f32, f32) {
+    let k = (px * SCALE / (MAX as f32 / 2.0)).max(1.0);
+    (px / k, k)
+}
 
 /// Does `f` with the text's font, `size` high.
 fn with_font<R>(t: &Text, size: f32, f: impl FnOnce(HDC) -> Option<R>) -> Option<R> {
@@ -161,14 +172,15 @@ pub struct Line {
 /// Where the words of `lines` go when no line may be wider than `room` pixels (0: any width).
 // shortcut: measured again for every frame (well under a millisecond); remember it if long texts show up in profiles.
 pub fn layout(t: &Text, px: f32, room: usize, lines: &[Vec<(usize, String)>]) -> Vec<Line> {
+    let (px, k) = drawn(px);
     let size = (px * SCALE).round().clamp(2.0, MAX as f32 / 2.0);
     let all = with_font(t, size, |dc| {
         let mut out = Vec::new();
         for words in lines {
             let (mut line, mut shown) = (Line { width: 0.0, words: Vec::new() }, String::new());
             for (n, w) in words {
-                let own = width(dc, w) as f32 / SCALE;
-                let mut x = if shown.is_empty() { 0.0 } else { width(dc, &format!("{shown} ")) as f32 / SCALE };
+                let own = width(dc, w) as f32 / SCALE * k;
+                let mut x = if shown.is_empty() { 0.0 } else { width(dc, &format!("{shown} ")) as f32 / SCALE * k };
                 if room > 0 && !shown.is_empty() && x + own > room as f32 {
                     out.push(std::mem::replace(&mut line, Line { width: 0.0, words: Vec::new() }));
                     shown.clear();
@@ -215,7 +227,7 @@ fn draw(t: &Text, px: f32, outline: usize, room: usize, soft: usize) -> Option<M
         let pad = pad + pad % 2;
         let w = (widths.iter().copied().max().unwrap_or(0).max(1) + 2 * pad).clamp(2, WIDE) & !1;
         let h = ((step * (lines.len() as i32 - 1)).max(0) + (size * 1.35) as i32 + 2 * pad).clamp(2, ((MOST * 4 / w as usize) as i32).max((size * 1.35) as i32 + 2 * pad)) & !1;
-        let mut m = Mask { w: w as usize / 2, h: h as usize / 2, pad: pad as usize / 2, fill: vec![0.0; w as usize / 2 * (h as usize / 2)], outline: Vec::new(), soft: Vec::new() };
+        let mut m = Mask { w: w as usize / 2, h: h as usize / 2, pad: pad as usize / 2, fill: vec![0.0; w as usize / 2 * (h as usize / 2)], outline: Vec::new(), soft: Vec::new(), own: [w as usize / 2, h as usize / 2], k: 1.0 };
         let mut tm = TEXTMETRICW::default();
         let _ = GetTextMetricsW(dc, &mut tm);
         SetBkMode(dc, TRANSPARENT);
@@ -304,7 +316,14 @@ pub fn mask(t: &Text, px: f32, outline: usize, room: usize, soft: usize) -> Opti
     if let Some((_, m)) = MEMO.lock().unwrap().iter().find(|(k, _)| *k == key) {
         return Some(m.clone());
     }
-    let m = Arc::new(draw(t, px, outline, room, soft)?);
+    let (small, k) = drawn(px);
+    let less = |v: usize| (v as f32 / k).ceil() as usize;
+    let mut m = draw(t, small, less(outline), less(room), less(soft))?;
+    if k > 1.0 {
+        m.k = k;
+        [m.w, m.h, m.pad] = [m.w, m.h, m.pad].map(|v| (v as f32 * k).round() as usize);
+    }
+    let m = Arc::new(m);
     let mut memo = MEMO.lock().unwrap();
     // Captions are remembered by the word. Animated titles make another one for each frame, large ones in 4K.
     let bytes = |m: &Mask| 4 * (m.fill.len() + m.outline.len() + m.soft.len());
@@ -456,6 +475,16 @@ mod tests {
         let huge = render(&Text { text: "M".repeat(15), size: 0.75, bold: true, ..Text::default() }, w, h);
         let ink = |x: usize| (0..h).map(|y| huge.px[y * w + x..][..w / 4].iter().map(|p| p[3]).sum::<f32>()).sum::<f32>();
         assert!(ink(3 * w / 4) > 0.5 * ink(0) && ink(0) > 0.5 * ink(3 * w / 4) && ink(0) > 100_000.0, "{} {}", ink(0), ink(3 * w / 4));
+    }
+
+    /// Letters too large for Windows to draw come out as large as in a smaller picture.
+    #[test]
+    fn huge_letters_keep_their_size() {
+        for look in [None, Some(crate::caption::Look::default())] {
+            let t = Text { text: "HE".into(), size: 0.9, look, ..Text::default() };
+            let ([a, b], [c, d]) = [(960, 540), (3840, 2160)].map(|(w, h)| extent(&render_at(&t, 0, w, h)).0).map(|e| [[e[0], e[1]], [e[2], e[3]]]).into();
+            assert!((0..2).all(|i| (a[i] * 4).abs_diff(c[i]) < 24 && (b[i] * 4).abs_diff(d[i]) < 24), "{a:?} {b:?} in 540p, {c:?} {d:?} in 4K");
+        }
     }
 
     #[test]

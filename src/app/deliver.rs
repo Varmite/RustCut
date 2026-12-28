@@ -77,6 +77,9 @@ pub struct Job {
     /// Its turn comes in the present run.
     #[serde(skip)]
     run: bool,
+    /// The file that was there when it was added may go: the save dialog asked.
+    #[serde(skip)]
+    replace: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -141,12 +144,29 @@ pub(super) fn saved_jobs(library: &Path) -> Vec<Job> {
     jobs
 }
 
+/// The same file for Windows, which overlooks upper and lower case. Neither has to be there yet.
+fn same_name(a: &Path, b: &Path) -> bool {
+    let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    low(a) == low(b)
+}
+
+/// The Videos folder, wherever Windows has it.
+fn videos() -> Option<PathBuf> {
+    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::{FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath}};
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string();
+        CoTaskMemFree(Some(p.0 as _));
+        s.ok().map(PathBuf::from)
+    }
+}
+
 /// A free name for rendering job `i` once more.
 fn again(jobs: &[Job], i: usize) -> PathBuf {
     let (out, folder) = (&jobs[i].out, jobs[i].settings.images());
     let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
     let (name, ext) = if folder { (part(out.file_name()), String::new()) } else { (part(out.file_stem()), part(out.extension())) };
-    let taken = |p: &Path| jobs.iter().enumerate().any(|(k, j)| k != i && j.out == p && matches!(j.state, State::Waiting | State::Rendering));
+    let taken = |p: &Path| jobs.iter().enumerate().any(|(k, j)| k != i && same_name(&j.out, p) && matches!(j.state, State::Waiting | State::Rendering));
     free_name(out.parent().unwrap_or(Path::new("")), &name, &ext, taken)
 }
 
@@ -220,7 +240,7 @@ impl App {
 
     fn render_dir(&self) -> PathBuf {
         let home = || std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
-        self.prefs.render_dir.clone().filter(|d| d.is_dir()).unwrap_or_else(|| home().join("Videos"))
+        self.prefs.render_dir.clone().filter(|d| d.is_dir()).or_else(|| videos().filter(|d| d.is_dir())).unwrap_or_else(home)
     }
 
     fn render_settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -460,7 +480,7 @@ impl App {
             self.status = "There are no clips to render there".into();
         }
         for (name, span) in parts {
-            let out = free_name(&self.render_dir(), &name, self.prefs.render.set.ext(), |p| self.jobs.iter().any(|j| j.out == p));
+            let out = free_name(&self.render_dir(), &name, self.prefs.render.set.ext(), |p| self.jobs.iter().any(|j| same_name(&j.out, p)));
             if !self.add_job(out, span) {
                 return;
             }
@@ -522,7 +542,7 @@ impl App {
             return Err("That preset needs FFmpeg, which isn't installed: Settings > Downloads gets it".into());
         }
         let name = if name.is_empty() { clean_name(&self.timelines[self.current_tl].name) } else { clean_name(name) };
-        let out = free_name(&self.render_dir(), &name, o.set.ext(), |p| self.jobs.iter().any(|j| j.out == p));
+        let out = free_name(&self.render_dir(), &name, o.set.ext(), |p| self.jobs.iter().any(|j| same_name(&j.out, p)));
         if !self.export_now(o, out.clone(), span, ctx) {
             return Err(self.status.clone());
         }
@@ -706,7 +726,7 @@ impl App {
     pub(super) fn render_again(&mut self, i: usize) {
         let out = again(&self.jobs, i);
         let j = &mut self.jobs[i];
-        (j.out, j.state, j.run) = (out, State::Waiting, false);
+        (j.out, j.state, j.run, j.replace) = (out, State::Waiting, false, false);
     }
 
     /// Write the queue to disk when it changed, so it's there at the next start.
@@ -770,7 +790,7 @@ impl App {
             self.status = "That file is a clip in the media pool; pick another name".into();
             return false;
         }
-        if self.jobs.iter().any(|j| j.out == out && matches!(j.state, State::Waiting | State::Rendering)) {
+        if self.jobs.iter().any(|j| same_name(&j.out, &out) && matches!(j.state, State::Waiting | State::Rendering)) {
             self.status = "A render to that file is already in the queue".into();
             return false;
         }
@@ -795,11 +815,16 @@ impl App {
         self.timeline = before;
         // Added while all that waits is being rendered, it joins them.
         let run = self.queue_running && !self.jobs.iter().any(|j| matches!(j.state, State::Waiting) && !j.run);
-        self.jobs.push(Job { out, program, settings, srt, state: State::Waiting, options: self.prefs.render.clone(), selected: false, run });
+        let replace = out.exists();
+        self.jobs.push(Job { out, replace, program, settings, srt, state: State::Waiting, options: self.prefs.render.clone(), selected: false, run });
         true
     }
 
     fn start_job(&mut self, i: usize, ctx: &egui::Context) {
+        // A file that came there while it waited stays.
+        if !self.jobs[i].replace && self.jobs[i].out.exists() {
+            self.jobs[i].out = again(&self.jobs, i);
+        }
         let j = &mut self.jobs[i];
         j.state = State::Rendering;
         let (progress, stop) = (Arc::new(AtomicI64::new(0)), Arc::new(AtomicBool::new(false)));
@@ -852,6 +877,9 @@ mod tests {
             assert!(r.app.place_media(i, 0, 5 * SEC, i as i64 * 5 * SEC, false, Some(0), None));
         }
         assert!(r.app.add_job(dir.join("part.mp4"), (5 * SEC, 10 * SEC)) && r.app.add_job(dir.join("all.mp4"), (0, 10 * SEC)));
+        assert!(!r.app.add_job(dir.join("PART.mp4"), (0, SEC)), "the same file for Windows");
+        r.app.prefs.render_dir = Some(dir.join("gone"));
+        assert!(r.app.render_dir().is_dir());
         // Another clip over the first one from the start: still the timeline's.
         assert!(r.app.place_media(1, 0, 5 * SEC, 0, false, Some(1), None) && r.app.add_job(dir.join("over.mp4"), (0, 10 * SEC)));
         assert!(r.app.jobs.iter().all(|j| j.settings.format == Some(Format { width: 1920, height: 1080, fps: (30, 1) })));
@@ -909,6 +937,7 @@ mod tests {
         assert_eq!(super::free_name(&dir, "a", "mp4", |_| false), dir.join("a (2).mp4"));
         assert_eq!(super::free_name(&dir, "a", "mp4", |p| p == dir.join("a (2).mp4")), dir.join("a (3).mp4"));
         assert_eq!(super::free_name(&dir, "b", "mp4", |_| false), dir.join("b.mp4"));
+        assert_eq!(super::free_name(&dir, "Cut", "mp4", |p| super::same_name(&dir.join("cut.MP4"), p)), dir.join("Cut (2).mp4"));
         assert_eq!(super::free_name(&dir, "a.mp4", "", |_| false), dir.join("a.mp4 (2)"));
         assert_eq!(["My: cut?", " ..", "a/b."].map(super::clean_name), ["My_ cut_", "Untitled", "a_b"]);
     }

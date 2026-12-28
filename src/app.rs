@@ -1733,6 +1733,7 @@ impl App {
     }
 
     pub fn undo(&mut self) {
+        self.end_track(); // what it has so far is the step this takes back
         if let Some(t) = self.undo.pop() {
             let now = std::mem::replace(&mut self.timeline, t);
             if self.loops() {
@@ -1746,6 +1747,9 @@ impl App {
     }
 
     pub fn redo(&mut self) {
+        if !self.redo.is_empty() {
+            self.end_track();
+        }
         if let Some(t) = self.redo.pop() {
             let now = std::mem::replace(&mut self.timeline, t);
             if self.loops() {
@@ -1782,6 +1786,7 @@ impl App {
         if self.clip_board.is_empty() || self.selection.is_empty() {
             return self.status = "Copy a clip, select others, then paste its attributes".into();
         }
+        self.end_track(); // it may follow a grade that goes now
         self.one_step(|app| {
             // The speed first: volume keys and fades then land where they are in the copied clip.
             if what.speed {
@@ -4871,9 +4876,11 @@ mod tests {
         r.find("two (2).mp4");
         r.click_text("two (2).mp4"); // no longer selected: all three wait
         r.step(vec![]);
+        std::fs::write(dir.join("three.mp4"), "mine").unwrap(); // came there while its render waited
         r.click_text("Render All");
         wait(&mut r, &|a| a.render.is_none() && !a.queue_running);
-        assert!(there("one.mp4") && there("two (2).mp4") && there("three.mp4"));
+        assert!(there("one.mp4") && there("two (2).mp4") && there("three (2).mp4"));
+        assert_eq!(std::fs::read(dir.join("three.mp4")).unwrap(), b"mine");
     }
 
     /// Moving over a clip in the pool shows its frames; one becomes its picture and stays it, until it's cleared.
@@ -5394,6 +5401,45 @@ mod tests {
         let w = r.app.grade_of(second).window.unwrap();
         let q = crate::track::apply(&w.at(18 * SEC / 30), [0.5, 0.5]);
         assert!(w.track.len() >= 19 && (q[0] - 0.5 + 54.0 / 960.0).abs() < 3.0 / 960.0 && (q[1] - 0.5 + 36.0 / 540.0).abs() < 3.0 / 540.0, "{} {q:?} {}", w.track.len(), r.app.status);
+
+        // Undo while it tracks stops it and takes just that back; a node that goes doesn't leave its track to the next one.
+        let window = || Some(crate::grade::Window { shape: crate::comp::Shape { size: [0.4, 0.4], ..Default::default() }, ellipse: true, track: Default::default() });
+        let node = || crate::grade::Grade { window: window(), saturation: 0.0, ..Default::default() };
+        let kept = r.app.grade_of(second);
+        r.app.set_grade(second, crate::grade::Grade { more: vec![node(), node()], ..Default::default() });
+        r.step(vec![]);
+        r.step(vec![]);
+        let ctx = r.ctx.clone();
+        let from = r.app.timeline.get(second).unwrap().file_range().0;
+        let tracked = |r: &Rig, i: usize| r.app.grade_of(second).nodes().nth(i).and_then(|n| n.window.as_ref()).map_or(0, |w| w.track.len());
+        let start = |r: &mut Rig| {
+            r.app.start_track(second, super::compose::Target::Window(1), vec![(from, true, true)], &ctx);
+            let t0 = std::time::Instant::now();
+            while tracked(r, 1) < 2 {
+                assert!(t0.elapsed().as_secs() < 30, "never began: {}", r.app.status);
+                r.step(vec![]);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let steps = r.app.undo.len();
+        start(&mut r);
+        r.app.undo();
+        assert!(r.app.track_job.is_none());
+        let settle = |r: &mut Rig| (0..30).for_each(|_| {
+            r.step(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        });
+        settle(&mut r);
+        assert_eq!((tracked(&r, 1), r.app.undo.len(), r.app.redo.len()), (0, steps, 1));
+        start(&mut r);
+        r.app.color_node = 0;
+        r.app.color_action("ripple_delete", &ctx);
+        assert!(r.app.track_job.is_none());
+        settle(&mut r);
+        let had = tracked(&r, 0);
+        assert!(r.app.grade_of(second).more.len() == 1 && had >= 2 && tracked(&r, 1) == 0, "{had}");
+        r.app.set_grade(second, kept);
+        r.step(vec![]);
 
         // A polygon drawn click by click, closed on its first point; a click on a side adds a point.
         r.app.page = super::Page::Compose;

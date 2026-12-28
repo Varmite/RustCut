@@ -634,7 +634,7 @@ impl Shown<'_> {
             && match (self.clip, next.clip) {
                 (Some(a), Some(b)) => {
                     std::ptr::eq(a, b)
-                        || (a.media == b.media && a.src_in - a.start == b.src_in - b.start && a.comp == b.comp && a.grade == b.grade && (a.cache, &a.rate, a.blend) == (b.cache, &b.rate, b.blend) && a.fade() == b.fade() && a.look_zoom() == b.look_zoom() && a.adjust == b.adjust)
+                        || (!a.caption && a.upscale == b.upscale && a.media == b.media && a.src_in - a.start == b.src_in - b.start && a.comp == b.comp && a.grade == b.grade && (a.cache, &a.rate, a.blend) == (b.cache, &b.rate, b.blend) && a.fade() == b.fade() && a.look_zoom() == b.look_zoom() && a.adjust == b.adjust)
                 }
                 (None, None) => true,
                 _ => false,
@@ -1367,11 +1367,13 @@ impl Timeline {
     pub fn slide(&mut self, r: ClipRef, d: i64, media_len: impl Fn(usize) -> i64, min_len: i64) -> ClipRef {
         let refs = self.with_links(r);
         let (mut lo, mut hi, mut at) = (i64::MIN, i64::MAX, Vec::new());
-        for x in refs {
+        for &x in &refs {
             let clips = &self.tracks(x.kind)[x.track].clips;
             let Some(i) = clips.iter().position(|c| c.start == x.start) else { continue };
             let c = &clips[i];
-            let (before, after) = (i.checked_sub(1).map(|p| &clips[p]), clips.get(i + 1));
+            // One it's linked to moves along.
+            let other = |k: &&Clip| !refs.contains(&ClipRef { start: k.start, ..x });
+            let (before, after) = (i.checked_sub(1).map(|p| &clips[p]).filter(other), clips.get(i + 1).filter(other));
             let (left, right) = (before.filter(|b| b.end() == c.start), after.filter(|a| a.start == c.end()));
             lo = lo.max(left.map_or(before.map_or(0, Clip::end) - c.start, |b| min_len - b.len())).max(right.map_or(i64::MIN, |a| -a.src_in));
             hi = hi.min(left.map_or(i64::MAX, |b| b.rate.room(media_len(b.media)) - b.src_out)).min(right.map_or(after.map_or(i64::MAX, |a| a.start - c.end()), |a| a.len() - min_len));
@@ -2434,6 +2436,15 @@ mod tests {
         assert_eq!((shape(&t, Kind::Video), shape(&t, Kind::Audio)[1]), (vec![(6, 5, 15), (16, 1, 15)], (10, 5, 15)));
         t.video[0].clips.pop();
         assert_eq!((t.slide(at(6), -99, media, 1), t.slide(at(0), 50, media, 1)), (at(0), at(50)));
+        // Two linked clips side by side move as one, whichever is taken.
+        for from in [10, 20] {
+            let mut t = Timeline::default();
+            for (i, link) in [0, 9, 9, 0].into_iter().enumerate() {
+                t.place(Kind::Video, 0, clip(i, i as i64 * 10, 5, 15, link));
+            }
+            assert_eq!(t.slide(at(from), 3, media, 1), at(from + 3));
+            assert_eq!(shape(&t, Kind::Video), [(0, 5, 18), (13, 5, 15), (23, 5, 15), (33, 8, 15)]);
+        }
     }
 
     /// Ripples take every track with Auto Select along, whole clips only, and never overlap anything.
@@ -2939,6 +2950,13 @@ mod tests {
         t.place(Kind::Video, 0, Clip { trans_in: cross(20), trans_out: cross(30), ..clip(1, 100, 50, 150, 0) });
         let cuts = |t: &Timeline| t.video[0].cuts(|t| t).iter().map(|c| (c.start, c.end, c.from.is_some(), c.to.is_some())).collect::<Vec<_>>();
         assert_eq!(cuts(&t), [(90, 110, true, true), (170, 200, true, false)]);
+        // The halves of a cut clip count as one, unless they differ in what's shown.
+        for (caption, upscale, want) in [(false, false, 1), (false, true, 2), (true, false, 2)] {
+            let mut h = Timeline::default();
+            h.place(Kind::Video, 0, Clip { caption, ..clip(0, 0, 50, 100, 0) });
+            h.place(Kind::Video, 0, Clip { caption, upscale, ..clip(0, 50, 100, 150, 0) });
+            assert_eq!(h.spans(|_| true, |t| t).len(), want, "{caption} {upscale}");
+        }
         // Longer than the clips allow: held inside them.
         t.video[0].clips[1].trans_in = cross(1000);
         assert_eq!(cuts(&t)[0], (0, 150, true, true));

@@ -321,12 +321,15 @@ impl App {
     pub(super) fn ease_selected_keys(&mut self, i: Interp) {
         let Some(r) = self.look_clip() else { return };
         let mut comp = self.comp_of(r);
-        self.status = match ease(&mut comp, &self.key_sel, i) {
+        let n = ease(&mut comp, &self.key_sel, i);
+        self.status = match n {
             0 if self.key_sel.is_empty() => "Select keys in the Keyframes or Spline panel first".into(),
             0 => "Joined values can't be eased; split them first".into(),
             n => format!("{n} key(s): {}", i.label()),
         };
-        self.set_comp(r, comp);
+        if n > 0 {
+            self.set_comp(r, comp);
+        }
     }
 
     /// Move the dragged keys along: the one that was grabbed goes to the frame `to`, and to the value `v` (Spline

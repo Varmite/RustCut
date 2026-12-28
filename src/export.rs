@@ -211,7 +211,9 @@ impl Settings {
         if !self.can_hold_rate() && self.rate == Rate::Constant {
             self.rate = Rate::Variable;
         }
-        self.bitrate = self.bitrate.clamp(100_000, 800_000_000);
+        // SVT-AV1 takes no more than 100 Mb/s.
+        let most = if self.software && self.codec == Codec::Av1 { 100_000_000 } else { 800_000_000 };
+        self.bitrate = self.bitrate.clamp(100_000, most);
         self.quality = self.quality.clamp(1, 100);
     }
 
@@ -457,6 +459,10 @@ fn make(p: &Program, part: &Path, pcm: &Path, picture: &Path, s: &Settings, prog
         return Err(Error::new(E_INVALIDARG, "the timeline is empty"));
     }
     if s.sound != Sound::None || s.codec == Codec::SoundOnly {
+        // Players make silence of a file they can't open; a render has to say so.
+        for f in crate::nest::sounds(&p.audio).iter().filter(|f| !crate::decode::is_generator(f)) {
+            std::fs::File::open(f).map_err(|e| fail(format!("can't read the sound of {}: {e}", f.display())))?;
+        }
         crate::clean::finish(&crate::clean::wants(&p.audio, 0), stop).map_err(|e| fail(format!("noise removal: {e}")))?;
         stopped(stop)?;
     }
@@ -1397,6 +1403,21 @@ pub(crate) mod tests {
         for s in [Settings::default(), Settings { software: true, ..Default::default() }, Settings { container: Container::Mkv, ..Default::default() }] {
             assert!(super::export(&p, &dir.join("x.out"), &s, &AtomicI64::new(0), &AtomicBool::new(true)).is_err());
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing left behind");
+        }
+    }
+
+    #[test]
+    fn missing_sound_and_too_high_a_bitrate_are_noticed() {
+        let out = std::env::temp_dir().join("rustcut-test").join("silent.wav");
+        let _ = std::fs::remove_file(&out);
+        let p = Program { video: vec![], audio: vec![vec![Seg { path: Some("no-such.wav".into()), src_out: SEC, ..Seg::default() }]] };
+        let s = Settings { codec: Codec::SoundOnly, sound: Sound::Pcm, ..Default::default() };
+        let e = super::export(&p, &out, &s, &AtomicI64::new(0), &AtomicBool::new(false)).unwrap_err();
+        assert!(e.message().contains("no-such.wav") && !out.exists(), "{e}");
+        for (codec, software, most) in [(Codec::Av1, true, 100), (Codec::Av1, false, 800), (Codec::H265, true, 800)] {
+            let mut s = Settings { codec, software, bitrate: 2_000_000_000, ..Default::default() };
+            s.fix();
+            assert_eq!(s.bitrate, most * 1_000_000);
         }
     }
 

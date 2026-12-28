@@ -117,7 +117,7 @@ impl App {
                 let m = &self.media[c.media];
                 // With its extension: that's how other programs find the file.
                 if is_made(&m.path) { if c.name.is_empty() { m.name.clone() } else { c.name.clone() } } else { m.path.file_name().map_or_else(|| m.name.clone(), |n| n.to_string_lossy().into()) }
-            });
+            }, |c| self.media[c.media].info.still);
             self.status = std::fs::write(&p, list).map_or_else(|e| format!("Couldn't write the cut list: {e}"), |_| format!("Saved {}", p.display()));
         }
     }

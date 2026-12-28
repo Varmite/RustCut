@@ -1739,3 +1739,19 @@ fn time_stretcher_works_end_to_end() {
     r.step(vec![]);
     assert!(off(&still(&r, 5 * frame), 7.0) < 4.0);
 }
+
+/// Easing with no keys selected changes nothing: no undo step, and redo is still there.
+#[test]
+fn easing_nothing_keeps_redo() {
+    let mut r = rig("ease-nothing", Page::Compose);
+    let before = r.app.timeline.clone();
+    r.app.timeline.mark_in = Some(0);
+    r.app.commit(before);
+    r.app.undo();
+    let steps = (r.app.undo.len(), r.app.redo.len());
+    press(&mut r, Modifiers::SHIFT, Key::S);
+    r.step(vec![]);
+    assert!(r.app.status.starts_with("Select keys"), "{}", r.app.status);
+    assert_eq!((r.app.undo.len(), r.app.redo.len(), steps.1), (steps.0, 1, 1));
+    assert!(r.app.timeline.get(CLIP).unwrap().comp.is_none());
+}

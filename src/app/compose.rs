@@ -1910,6 +1910,13 @@ impl App {
         }
     }
 
+    /// A tracker knows its colour node by number only: stop it before the nodes of clip `r` change places.
+    pub(super) fn end_grade_track(&mut self, r: ClipRef) {
+        if self.track_job.as_ref().is_some_and(|j| j.clip == r && !matches!(j.target, Target::Node(_))) {
+            self.end_track();
+        }
+    }
+
     pub(super) fn on_track(&mut self, from: Arc<AtomicBool>, m: TrackMsg) {
         // A tracker that was ended may still have messages on the way.
         let Some(job) = self.track_job.as_ref().filter(|j| Arc::ptr_eq(&j.stop, &from)) else { return };

@@ -381,6 +381,7 @@ impl App {
             if ui.add_enabled(!self.browser.back.is_empty(), egui::Button::new("‹").frame_when_inactive(false)).on_hover_text("Back").clicked()
                 && let Some(prev) = self.browser.back.pop()
             {
+                self.browser.selected.clear();
                 if let Some(cur) = self.browser.dir.replace(prev) {
                     self.browser.forward.push(cur);
                 }
@@ -388,6 +389,7 @@ impl App {
             if ui.add_enabled(!self.browser.forward.is_empty(), egui::Button::new("›").frame_when_inactive(false)).on_hover_text("Forward").clicked()
                 && let Some(next) = self.browser.forward.pop()
             {
+                self.browser.selected.clear();
                 if let Some(cur) = self.browser.dir.replace(next) {
                     self.browser.back.push(cur);
                 }

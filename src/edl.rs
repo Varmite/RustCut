@@ -4,14 +4,16 @@ use crate::monitor::Fps;
 use crate::timeline::{Clip, Cut, SEC, Track};
 
 /// `track` as a cut list, `name` giving each clip's file. Times are counted without dropped frames, those in a file from its start.
-/// Every transition becomes a dissolve, with its name in a note: other programs have their own.
+/// Every transition becomes a dissolve, with its name in a note: other programs have their own. `still`: the clip holds one picture.
 // shortcut: a file's own start timecode isn't read (`mf` doesn't report it), so it counts from 0; add it if a camera's cut lists don't line up.
-pub fn write(title: &str, track: &Track, fps: Fps, name: impl Fn(&Clip) -> String) -> String {
+pub fn write(title: &str, track: &Track, fps: Fps, name: impl Fn(&Clip) -> String, still: impl Fn(&Clip) -> bool) -> String {
     let line = |s: &str| s.replace(|c: char| c.is_control(), " ");
     let mut out = format!("TITLE: {}\r\nFCM: NON-DROP FRAME\r\n", line(title));
+    // An edge can be a tick short of its frame.
+    let near = |t: i64| t + SEC / 2000;
     let src = |c: &Clip, t: i64| c.rate.file(c.src_in + t - c.start).max(0);
-    // A clip without footage before the cut can't start early: a plain cut then.
-    let cuts: Vec<Cut> = track.cuts(|t| fps.snap(t)).into_iter().filter(|x| x.to.is_none_or(|c| c.src_in + x.start - c.start >= 0)).collect();
+    // Film without footage before the cut can't start early: a plain cut then.
+    let cuts: Vec<Cut> = track.cuts(|t| fps.snap(t)).into_iter().filter(|x| x.to.is_none_or(|c| still(c) || c.rate.speed == 0.0 || c.src_in + x.start - c.start >= 0)).collect();
     let is = |x: Option<&Clip>, c: &Clip| x.is_some_and(|x| x.start == c.start);
     let (none, mut n) = (fps.timecode(0), 0);
     for c in track.clips.iter().filter(|c| !c.disabled && !c.caption) {
@@ -19,18 +21,19 @@ pub fn write(title: &str, track: &Track, fps: Fps, name: impl Fn(&Clip) -> Strin
         let (a, b) = (into.map_or(c.start, |x| x.start), after.map_or(c.end(), |x| x.start));
         // What it takes from the file, first to last, from `a` to `b` on the timeline.
         let taken = |a: i64, b: i64| {
-            let (p, q) = (src(c, a), src(c, b));
-            let first = fps.frame_of(p.min(q) + SEC / 2000);
-            let last = if c.rate.is_normal() { first + fps.frame_of(b) - fps.frame_of(a) } else { fps.frame_of(p.max(q) + SEC / 2000).max(first + (b > a) as i64) };
+            let edge = |t: i64| c.rate.edge(c.src_in + t - c.start).max(0);
+            let (p, q) = (edge(a), edge(b));
+            let first = fps.frame_of(near(p.min(q)));
+            let last = if c.rate.is_normal() { first + fps.frame_of(near(b)) - fps.frame_of(near(a)) } else { fps.frame_of(near(p.max(q))).max(first + (b > a) as i64) };
             [first, last].map(|f| fps.timecode(fps.time_of(f)))
         };
         let [from, to] = taken(a, b);
         n += 1;
-        let (start, end) = (fps.timecode(a), fps.timecode(b));
+        let (start, end) = (fps.timecode(near(a)), fps.timecode(near(b)));
         match into {
             Some(x) => {
                 // The outgoing picture (or black) where the dissolve starts, then this clip.
-                let (reel, at) = x.from.map_or(("BL", none.clone()), |f| ("AX", fps.timecode(src(f, a) + SEC / 2000)));
+                let (reel, at) = x.from.map_or(("BL", none.clone()), |f| ("AX", fps.timecode(near(src(f, a)))));
                 out += &format!("\r\n{n:03}  {reel:<8} V     C        {at} {at} {start} {start}\r\n");
                 let long = fps.frame_of(x.end) - fps.frame_of(x.start);
                 out += &format!("{n:03}  AX       V     D    {long:03} {from} {to} {start} {end}\r\n");
@@ -47,7 +50,7 @@ pub fn write(title: &str, track: &Track, fps: Fps, name: impl Fn(&Clip) -> Strin
         // Out to nothing: a dissolve to black.
         if let Some(x) = after.filter(|x| x.to.is_none()) {
             n += 1;
-            let (at, stop, long) = (fps.timecode(src(c, b) + SEC / 2000), fps.timecode(x.end), fps.frame_of(x.end) - fps.frame_of(b));
+            let (at, stop, long) = (fps.timecode(near(src(c, b))), fps.timecode(near(x.end)), fps.frame_of(near(x.end)) - fps.frame_of(near(b)));
             out += &format!("\r\n{n:03}  AX       V     C        {at} {at} {end} {end}\r\n");
             out += &format!("{n:03}  BL       V     D    {long:03} {none} {} {end} {stop}\r\n* FROM CLIP NAME: {}\r\n", fps.timecode(fps.time_of(long)), line(&name(c)));
         }
@@ -70,7 +73,7 @@ mod tests {
         tl.place(Kind::Video, 0, Clip { trans_in: trans(10), media: 1, ..clip(2, 5, 7) });
         tl.place(Kind::Video, 0, Clip { rate: Rate { speed: 2.0, ..Rate::default() }, media: 2, trans_out: trans(25), ..clip(6, 0, 2) });
         tl.place(Kind::Video, 0, Clip { disabled: true, ..clip(9, 0, 1) });
-        let text = write("A\nB", &tl.video[0], Fps(25, 1), |c| format!("{}.mp4", c.media));
+        let text = write("A\nB", &tl.video[0], Fps(25, 1), |c| format!("{}.mp4", c.media), |_| false);
         let expected = "TITLE: A B
 FCM: NON-DROP FRAME
 
@@ -96,8 +99,30 @@ M2   AX       050.0                00:00:00:00
         // The second clip has nothing before its first frame to dissolve from: a cut.
         tl.video[0].clips[1].src_in = 0;
         tl.video[0].clips[1].src_out = 2 * SEC;
-        let text = write("", &tl.video[0], Fps(25, 1), |_| String::new());
+        let text = write("", &tl.video[0], Fps(25, 1), |_| String::new(), |_| false);
         assert!(text.contains("002  AX       V     C        00:00:00:00 00:00:02:00 00:00:02:00 00:00:04:00"), "{text}");
         assert!(text.contains("001  AX       V     C        00:00:01:00 00:00:03:00 00:00:00:00 00:00:02:00"), "{text}");
+        // A photo has no first frame to run out of.
+        let text = write("", &tl.video[0], Fps(25, 1), |_| String::new(), |_| true);
+        assert!(text.contains("002  AX       V     D    010 00:00:00:00"), "{text}");
+    }
+
+    #[test]
+    fn edges_a_tick_short_and_backwards_clips_keep_their_frames() {
+        // 30 fps, the first frame cut off and the gap closed: the cut lies a tick before frame 149.
+        let fps = Fps(30, 1);
+        let (one, five) = (fps.time_of(1), 5 * SEC);
+        let mut tl = Timeline::default();
+        tl.place(Kind::Video, 0, Clip { src_in: one, src_out: five, ..Clip::default() });
+        tl.place(Kind::Video, 0, Clip { media: 1, start: five - one, src_out: five, ..Clip::default() });
+        assert!(five - one < fps.time_of(149));
+        let text = write("", &tl.video[0], fps, |_| String::new(), |_| false);
+        assert!(text.contains("001  AX       V     C        00:00:00:01 00:00:05:00 00:00:00:00 00:00:04:29"), "{text}");
+        assert!(text.contains("002  AX       V     C        00:00:00:00 00:00:05:00 00:00:04:29 00:00:09:29"), "{text}");
+        // Frames 50 to 100 of a 10 s file, backwards.
+        let mut tl = Timeline::default();
+        tl.place(Kind::Video, 0, Clip { src_in: 6 * SEC, src_out: 8 * SEC, rate: Rate { speed: -1.0, from: 10 * SEC, ..Rate::default() }, ..Clip::default() });
+        let text = write("", &tl.video[0], Fps(25, 1), |_| String::new(), |_| false);
+        assert!(text.contains("00:00:02:00 00:00:04:00 00:00:00:00 00:00:02:00") && text.contains("-25.0"), "{text}");
     }
 }

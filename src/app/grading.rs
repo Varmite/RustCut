@@ -358,6 +358,7 @@ impl App {
         to.retain(|r| self.timeline.video.get(r.track).is_some_and(|t| !t.locked));
         for &r in &to {
             let g = if self.clip_file(r) == file { g.clone() } else { g.clone().portable() };
+            self.end_grade_track(r);
             self.set_grade(r, g);
         }
         self.color_node = 0; // the new grade may have fewer nodes
@@ -659,7 +660,11 @@ impl App {
                 // One on the wheel's own scale, within its range. All three together are its master.
                 match by {
                     [r, g, b] if r == g && g == b => n.offset[3] = (n.offset[3] + r / 100.0).clamp(-0.5, 0.5),
-                    _ => (0..3).for_each(|c| n.offset[c] = (n.offset[c] + by[c] / 100.0).clamp(-0.25, 0.25)),
+                    _ => for c in (0..3).filter(|&c| by[c] != 0.0) {
+                        // Typed in, a colour can be past the wheel's rim already.
+                        let rim = n.offset[c].abs().max(0.25);
+                        n.offset[c] = (n.offset[c] + by[c] / 100.0).clamp(-rim, rim);
+                    },
                 }
                 let [r, g, b] = [0, 1, 2].map(|c| 25.0 + (n.offset[3] + n.offset[c]) * 100.0);
                 self.status = format!("Printer lights: {r:.0} {g:.0} {b:.0}");
@@ -676,6 +681,9 @@ impl App {
                 g.remove_node(sel);
                 self.color_node = sel.min(g.more.len());
             }
+        }
+        if g.more.len() != self.grade_of(r).more.len() || matches!(id, "paste" | "grades_reset") {
+            self.end_grade_track(r);
         }
         self.set_grade(r, g);
     }

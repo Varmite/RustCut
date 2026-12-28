@@ -551,6 +551,9 @@ pub(super) fn make_room(g: &mut Grade, i: usize) {
 impl App {
     /// Put a node after the selected one and select it.
     pub(super) fn add_color_node(&mut self, g: &mut Grade, node: Grade) {
+        if let Some(r) = self.look_clip() {
+            self.end_grade_track(r);
+        }
         let at = g.group(self.color_node.min(g.more.len())).end;
         g.insert_node(at, node);
         seat(g, at);
@@ -933,6 +936,9 @@ impl App {
                     }
                 }
             });
+        }
+        if let (Some(r), Some((_, "into" | "up" | "down" | "delete"))) = (target, act) {
+            self.end_grade_track(r);
         }
         match act {
             Some((i, "toggle")) => g.node_mut(i).off ^= true,

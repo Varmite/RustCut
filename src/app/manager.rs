@@ -105,7 +105,7 @@ impl App {
                 shown.sort_by_key(|&i| self.manager.entries[i].project.name.to_lowercase());
             }
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) && self.dialog.is_none() {
-                act = selected.clone().map(Act::Open);
+                act = selected.clone().filter(|id| shown.iter().any(|&i| self.manager.entries[i].id == *id)).map(Act::Open);
             }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 ui.add_space(14.0);
