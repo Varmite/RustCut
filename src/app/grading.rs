@@ -53,6 +53,18 @@ const MENU: [(&str, &str); 36] = [
     ("bypass", "Bypass Grades"),
 ];
 
+/// Printer lights: how many points each moves the selected node's offset, in red, green and blue.
+const LIGHTS: [(&str, &str, [f32; 3]); 8] = [
+    ("light_red_up", "Red +1", [1.0, 0.0, 0.0]),
+    ("light_red_down", "Red -1", [-1.0, 0.0, 0.0]),
+    ("light_green_up", "Green +1", [0.0, 1.0, 0.0]),
+    ("light_green_down", "Green -1", [0.0, -1.0, 0.0]),
+    ("light_blue_up", "Blue +1", [0.0, 0.0, 1.0]),
+    ("light_blue_down", "Blue -1", [0.0, 0.0, -1.0]),
+    ("light_up", "Brighter", [1.0; 3]),
+    ("light_down", "Darker", [-1.0; 3]),
+];
+
 /// What the colours picked in the viewer are for.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Pick {
@@ -406,7 +418,7 @@ impl App {
     /// Do what a shortcut or menu item of the Color page does. False: it isn't one.
     pub(super) fn color_action(&mut self, id: &str, ctx: &egui::Context) -> bool {
         let delete = matches!(id, "delete" | "ripple_delete");
-        if self.page != Page::Color || !delete && MENU.iter().all(|m| m.0 != id) {
+        if self.page != Page::Color || !delete && MENU.iter().all(|m| m.0 != id) && LIGHTS.iter().all(|l| l.0 != id) {
             return false;
         }
         match id {
@@ -452,7 +464,7 @@ impl App {
             tl.video[..r.track].iter_mut().for_each(|t| t.clips.clear());
         }
         let all = std::mem::replace(&mut self.timeline, tl);
-        let p = self.output_program();
+        let p = self.clean_program();
         self.timeline = all;
         Some((p, t))
     }
@@ -639,6 +651,19 @@ impl App {
                 (0..=g.more.len()).for_each(|i| g.node_mut(i).off = off);
             }
             "alpha_output" => self.alpha_output(&mut g, sel),
+            _ if let Some((_, _, by)) = LIGHTS.iter().find(|l| l.0 == id) => {
+                let n = g.node_mut(sel);
+                if n.cst.is_some() {
+                    return self.status = "This node converts a colour space; pick another one".into();
+                }
+                // One on the wheel's own scale, within its range. All three together are its master.
+                match by {
+                    [r, g, b] if r == g && g == b => n.offset[3] = (n.offset[3] + r / 100.0).clamp(-0.5, 0.5),
+                    _ => (0..3).for_each(|c| n.offset[c] = (n.offset[c] + by[c] / 100.0).clamp(-0.25, 0.25)),
+                }
+                let [r, g, b] = [0, 1, 2].map(|c| 25.0 + (n.offset[3] + n.offset[c]) * 100.0);
+                self.status = format!("Printer lights: {r:.0} {g:.0} {b:.0}");
+            }
             "node_reset" => g.reset_node(sel),
             "grades_reset_keep" => (0..=g.more.len()).for_each(|i| g.reset_node(i)),
             "grades_reset" => {
@@ -679,6 +704,7 @@ impl App {
     }
 
     pub(super) fn color_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Printer Lights", |ui| self.menu_rows(ui, &LIGHTS.map(|l| (l.0, l.1))));
         self.menu_rows(ui, &MENU);
     }
 

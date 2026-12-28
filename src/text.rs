@@ -20,7 +20,7 @@ pub enum Align {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Text {
-    /// `{time}` shows the clip's running time.
+    /// `{time}` shows the clip's running time; `{timecode}` that as hours to frames, where `rate` is set.
     pub text: String,
     pub font: String,
     pub bold: bool,
@@ -49,6 +49,8 @@ pub struct Text {
     pub look: Option<crate::caption::Look>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub times: Vec<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate: Option<crate::monitor::Fps>,
 }
 
 /// How captions look at first.
@@ -80,6 +82,7 @@ impl Default for Text {
             wrap: 0.0,
             look: None,
             times: Vec::new(),
+            rate: None,
         }
     }
 }

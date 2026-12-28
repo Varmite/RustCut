@@ -2590,10 +2590,14 @@ impl Comp {
             Op::Fx(f) => {
                 filtered(take(), input(1), |src| if node.shutter > 0 && op.moves() { self.moved(node, Rc::new(src), t) } else { fx::render(f, &src, t) })
             }
-            Op::Text(x) if x.text.contains("{time}") => {
+            Op::Text(x) if x.text.contains("{time}") || x.rate.is_some() => {
                 let s = t.max(0) / (crate::timeline::SEC / 100);
                 let clock = format!("{:02}:{:02}:{:02}.{:02}", s / 360_000, s / 6000 % 60, s / 100 % 60, s % 100);
-                crate::text::render(&crate::text::Text { text: x.text.replace("{time}", &clock), ..x.clone() }, w, h)
+                let mut text = x.text.replace("{time}", &clock);
+                if let Some(fps) = x.rate {
+                    text = text.replace("{timecode}", &fps.timecode(t + crate::timeline::SEC / 2000)); // a frame may start a tick early
+                }
+                crate::text::render(&crate::text::Text { text, ..x.clone() }, w, h)
             }
             // shortcut: what's outside the frame isn't drawn, so it can't smear in; draw with a margin if titles flying in show it.
             Op::Text(x) if node.shutter > 0 => {

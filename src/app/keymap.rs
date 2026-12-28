@@ -136,6 +136,14 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("node_toggle", "Enable / Disable Node (Color)", &["Ctrl+D"]),
     ("auto_color", "Auto Color (Color)", &[]),
     ("nodes_toggle", "Enable / Disable All Nodes (Color)", &["Alt+D"]),
+    ("light_red_up", "Printer Light Red +1 (Color)", &["Alt+R"]),
+    ("light_red_down", "Printer Light Red -1 (Color)", &["Shift+Alt+R"]),
+    ("light_green_up", "Printer Light Green +1 (Color)", &["Alt+G"]),
+    ("light_green_down", "Printer Light Green -1 (Color)", &["Shift+Alt+G"]),
+    ("light_blue_up", "Printer Light Blue +1 (Color)", &["Alt+B"]),
+    ("light_blue_down", "Printer Light Blue -1 (Color)", &["Shift+Alt+B"]),
+    ("light_up", "Printer Lights Brighter (Color)", &["Alt+Equals"]),
+    ("light_down", "Printer Lights Darker (Color)", &["Alt+Minus"]),
     ("node_prev", "Previous Node (Color)", &["Shift+Alt+Semicolon", "Shift+Alt+Colon"]),
     ("node_next", "Next Node (Color)", &["Shift+Alt+Quote"]),
     ("alpha_output", "Add / Remove Alpha Output (Color)", &[]),
@@ -188,6 +196,7 @@ pub fn pages(id: &str) -> Option<&'static [Page]> {
         "prev_key" | "next_key" => &[Page::Edit, Page::Sound, Page::Compose],
         "grade_prior1" | "grade_prior2" | "node_before" | "node_append" | "node_parallel" | "node_layer" | "node_circle" | "node_rect" | "auto_color" | "node_toggle" | "nodes_toggle" | "node_prev" | "node_next" | "alpha_output" | "node_reset" | "grades_reset_keep"
         | "grades_reset" | "highlight" | "highlight_bw" | "bypass" | "grab_still" | "wipe" | "wipe_invert" | "still_prev" | "still_next"
+        | "light_red_up" | "light_red_down" | "light_green_up" | "light_green_down" | "light_blue_up" | "light_blue_down" | "light_up" | "light_down"
         | "version_add" | "version_prev" | "version_next" => &[Page::Color],
         "find_node" | "swap_inputs" | "view_left" | "view_right" | "key_smooth" | "key_linear" | "bypass_node" | "rename_node" | "select_nodes" => &[Page::Compose],
         _ => return None,

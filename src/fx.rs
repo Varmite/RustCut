@@ -31,6 +31,39 @@ pub struct Spec {
     pub opaque: bool,
 }
 
+/// How a picture transition gets going and comes to rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Ease {
+    #[default]
+    None,
+    In,
+    Out,
+    InOut,
+}
+
+impl Ease {
+    pub const ALL: [(Ease, &str, &str); 4] = [
+        (Ease::None, "None", "The same speed all along"),
+        (Ease::In, "In", "Starts gently"),
+        (Ease::Out, "Out", "Ends gently"),
+        (Ease::InOut, "In & Out", "Starts and ends gently"),
+    ];
+
+    fn is_none(&self) -> bool {
+        *self == Ease::None
+    }
+
+    /// How far along it is at `k` of its time (0..1), and how fast it goes there (1: the usual speed).
+    fn at(self, k: f32) -> (f32, f32) {
+        match self {
+            Ease::None => (k, 1.0),
+            Ease::In => (k * k, 2.0 * k),
+            Ease::Out => (k * (2.0 - k), 2.0 * (1.0 - k)),
+            Ease::InOut => (k * k * (3.0 - 2.0 * k), 6.0 * k * (1.0 - k)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Fx {
     /// `Spec::name`. A name this version doesn't know leaves the picture alone.
@@ -44,6 +77,9 @@ pub struct Fx {
     /// Transitions: motion blur, how long the shutter is open (0: none). Picture effects have theirs on the node.
     #[serde(default, skip_serializing_if = "crate::comp::no_shutter")]
     pub shutter: i64,
+    /// Picture transitions.
+    #[serde(default, skip_serializing_if = "Ease::is_none")]
+    pub ease: Ease,
 }
 
 type P = &'static [(&'static str, f32, f32, f32)];
@@ -252,11 +288,11 @@ pub fn spec(name: &str) -> Option<&'static Spec> {
 impl Fx {
     pub fn new(s: &Spec) -> Self {
         let shutter = if travels(s) { crate::comp::SHUTTER } else { 0 };
-        Self { name: s.name.into(), v: s.params.iter().map(|p| p.3).collect(), colors: s.colors.iter().map(|c| c.1).collect(), off: false, shutter }
+        Self { name: s.name.into(), v: s.params.iter().map(|p| p.3).collect(), colors: s.colors.iter().map(|c| c.1).collect(), off: false, shutter, ease: Ease::None }
     }
 
     pub fn named(name: &str) -> Self {
-        spec(name).map_or_else(|| Self { name: name.into(), v: Vec::new(), colors: Vec::new(), off: false, shutter: 0 }, Self::new)
+        spec(name).map_or_else(|| Self { name: name.into(), v: Vec::new(), colors: Vec::new(), off: false, shutter: 0, ease: Ease::None }, Self::new)
     }
 
     /// Between two opaque pictures, this transition never shows what's under them.
@@ -1331,7 +1367,10 @@ fn on(top: Img, under: Img) -> Img {
 
 /// From picture `a` to `b` (same size) at `k`, 0..1. `open` is the part of the transition the shutter is open for.
 pub fn transition(fx: &Fx, a: &Img, b: &Img, k: f32, open: f32, t: i64) -> Img {
-    let (w, h, k) = (a.w, a.h, k.clamp(0.0, 1.0));
+    let (w, h) = (a.w, a.h);
+    // Motion blur goes by how fast things move there.
+    let (k, speed) = fx.ease.at(k.clamp(0.0, 1.0));
+    let open = open * speed;
     if k <= 0.0 || w == 0 || h == 0 {
         return a.clone();
     }
@@ -1544,6 +1583,10 @@ mod tests {
             assert_eq!(transition(&base, &a, &b, 0.0, 0.02, 0), a, "{}", s.name);
             assert_eq!(transition(&base, &a, &b, 1.0, 0.02, 0), b, "{}", s.name);
             let near = |img: &Img, c: [f32; 4]| img.px.iter().filter(|p| (0..3).all(|i| (p[i] - c[i]).abs() < 0.35)).count() as f32 / img.px.len() as f32;
+            // Easing only changes when it gets where.
+            let eased = |ease, k| transition(&Fx { ease, ..base.clone() }, &a, &b, k, 0.0, 0);
+            assert!(eased(Ease::In, 0.5) == eased(Ease::None, 0.25) && eased(Ease::Out, 0.5) == eased(Ease::None, 0.75) && eased(Ease::InOut, 0.5) == eased(Ease::None, 0.5), "{}", s.name);
+            assert_eq!(eased(Ease::InOut, 1.0), b, "{}", s.name);
             assert!(near(&transition(&base, &a, &b, 0.02, 0.02, 0), a.px[0]) > 0.7, "{} jumps at its start", s.name);
             assert!(near(&transition(&base, &a, &b, 0.98, 0.02, 0), b.px[0]) > 0.7, "{} jumps at its end", s.name);
             for pick in 0..2 {

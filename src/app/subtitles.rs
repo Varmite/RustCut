@@ -48,6 +48,33 @@ impl App {
         comp
     }
 
+    /// Data burn-in while `clip` is on screen, by timeline time.
+    pub(super) fn burn_comp(&self, clip: Option<&str>) -> Arc<Comp> {
+        let (b, fps, [w, h]) = (&self.timeline.burn, self.fps(), self.canvas().unwrap_or([1920, 1080]));
+        let parts = [b.timecode.then_some("{timecode}"), clip.filter(|_| b.clip), Some(b.text.trim())];
+        let text = parts.into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("   ");
+        // Kept with the captions, under a name none of them has.
+        let key = (format!("\0{text}"), vec![fps.0, fps.1, w as i64, h as i64]);
+        if let Some(m) = self.captions.borrow().get(&key) {
+            return m.1.clone();
+        }
+        let size = 0.032 * (w as f32 / h.max(1) as f32).min(1.0);
+        let text = Text { text, rate: Some(fps), font: "Consolas".into(), size, center: [0.5, 0.955], padding: 0.008, box_color: [0.0, 0.0, 0.0, 0.6], wrap: 0.95, ..Text::default() };
+        let mut comp = Comp::new();
+        comp.add_effect(Op::Text(text));
+        let comp = Arc::new(comp);
+        self.captions.borrow_mut().insert(key, (None, comp.clone()));
+        comp
+    }
+
+    /// The program as it renders, without the data burn-in: for stills and measuring colours, and inside another timeline.
+    pub(super) fn clean_program(&mut self) -> crate::player::Program {
+        let burn = std::mem::take(&mut self.timeline.burn);
+        let p = self.output_program();
+        self.timeline.burn = burn;
+        p
+    }
+
     /// Copied captions go on subtitle tracks, in the order of those they came from; missing ones are added.
     pub(super) fn settle_captions(&mut self, clips: &mut crate::timeline::Clipboard) {
         let mut from: Vec<usize> = clips.iter().filter(|c| c.2.caption).map(|c| c.1).collect();

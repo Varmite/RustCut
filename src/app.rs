@@ -1517,9 +1517,17 @@ impl App {
             // One node on its own (Compose page) hides the tracks below, so it can be judged by itself.
             viewing(&c.comp).is_some() || c.blend == crate::comp::Blend::Normal && !c.adjust && !is_made(&m.path) && (fill || fills(c)) && c.comp.as_ref().is_none_or(|c| c.is_opaque()) && c.grade.as_ref().is_none_or(|g| !g.cuts())
         };
+        // Not over one node on its own, nor in what colours are picked from.
+        let burns = !self.timeline.burn.is_off() && node.is_none() && !input && self.canvas().is_some();
+        let burnt = |s: &Span| {
+            let filmed = s.layers.iter().flat_map(|l| [l.clip, l.cut.and_then(|c| c.from)]).flatten().find(|c| !is_generator(&self.media[c.media].path));
+            let name = filmed.map(|c| if c.name.is_empty() { &self.media[c.media].name } else { &c.name });
+            Layer { seg: Seg { path: Some(crate::decode::GENERATOR.into()), src_in: s.start, src_out: s.start + s.len, comp: Some(self.burn_comp(name.map(String::as_str))), ..Seg::default() }, ..Layer::default() }
+        };
         let picture = |s: &Span| {
             let nothing = Layer::default;
             match &s.layers[..] {
+                _ if burns => {}
                 [] => return Seg { src_out: s.len, ..Seg::default() },
                 // One clip with nothing under it plays straight from its file.
                 [Shown { clip: Some(c), cut: None }] if !c.adjust && !wide(c) && c.comp.as_ref().is_none_or(|c| c.clips().next().is_none() && !c.stretches(None) && !c.stretches(node)) && c.rate.is_normal() && !c.upscale && !is_made(&self.media[c.media].path) => return seg(c, s.start, s.len),
@@ -1531,6 +1539,7 @@ impl App {
                     from: l.cut.map(|c| Box::new((c.from.map_or_else(nothing, layer), c.trans.fx.clone(), c.start - s.start, c.end - s.start))),
                     ..l.clip.map_or_else(nothing, layer)
                 })
+                .chain(burns.then(|| burnt(s)))
                 .collect();
             let clips = || s.layers.iter().flat_map(|l| [l.clip, l.cut.and_then(|c| c.from)]).flatten();
             let temporary = picked.is_some() && clips().any(|c| matches!((&c.grade, &picked), (Some(a), Some(b)) if Arc::ptr_eq(a, b)));
@@ -2713,6 +2722,19 @@ impl App {
                     if ui.add_enabled(self.has_captions(), egui::Button::new("Subtitles…")).on_hover_text("This timeline's subtitles as an .srt file").clicked() {
                         self.export_subtitles();
                     }
+                    ui.menu_button("Cut List (EDL)", |ui| {
+                        let mut pick = None;
+                        for (i, t) in self.timeline.video.iter().enumerate().filter(|(_, t)| t.subtitle.is_none() && !t.clips.is_empty()) {
+                            let name = if t.name.is_empty() { format!("V{}…", i + 1) } else { format!("V{}  {}…", i + 1, t.name) };
+                            if ui.button(name).on_hover_text("This track's cuts, dissolves and speeds for another program. No effects, grades or sound").clicked() {
+                                pick = Some(i);
+                            }
+                        }
+                        if self.timeline.video.iter().all(|t| t.subtitle.is_some() || t.clips.is_empty()) {
+                            ui.weak("No picture clips yet");
+                        }
+                        pick.into_iter().for_each(|i| self.export_edl(i));
+                    });
                 });
                 ui.separator();
                 if ui.button("Project Settings…").clicked() {

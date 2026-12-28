@@ -690,6 +690,22 @@ pub struct Format {
     pub fps: (u32, u32),
 }
 
+/// Data burn-in: what's written along the bottom of every frame, over everything else.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Burn {
+    pub timecode: bool,
+    /// The name of the clip on screen.
+    pub clip: bool,
+    pub text: String,
+}
+
+impl Burn {
+    pub fn is_off(&self) -> bool {
+        !self.timecode && !self.clip && self.text.trim().is_empty()
+    }
+}
+
 /// Clips picked with Alt act without the ones linked to them. Part of the selection, not of the edit: it's
 /// never saved and doesn't make two timelines different.
 #[derive(Clone, Copy, Debug, Default)]
@@ -722,6 +738,8 @@ pub struct Timeline {
     /// Zoom to Fit: pictures of another shape fill the frame, cut off at two sides, instead of having black bars.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fill: bool,
+    #[serde(default, skip_serializing_if = "Burn::is_off")]
+    pub burn: Burn,
     /// The mixer's main fader (dB), and its mute.
     #[serde(default)]
     pub main_db: f32,
@@ -733,7 +751,7 @@ pub struct Timeline {
 
 impl Default for Timeline {
     fn default() -> Self {
-        Self { video: vec![Track::default()], audio: vec![Track::default()], markers: Vec::new(), ripple_markers: false, mark_in: None, mark_out: None, next_link: 0, format: None, fill: false, main_db: 0.0, main_off: false, solo: Solo(false) }
+        Self { video: vec![Track::default()], audio: vec![Track::default()], markers: Vec::new(), ripple_markers: false, mark_in: None, mark_out: None, next_link: 0, format: None, fill: false, burn: Burn::default(), main_db: 0.0, main_off: false, solo: Solo(false) }
     }
 }
 
@@ -1779,6 +1797,42 @@ impl Timeline {
         out
     }
 
+    /// Stretches of picture clips that show something of their file that's shown elsewhere too: by clip, from and to where on
+    /// the timeline. `counts`: whether a pool item has pictures that can repeat. Held frames don't count.
+    pub fn repeats(&self, frame: i64, counts: impl Fn(usize) -> bool) -> Vec<(ClipRef, i64, i64)> {
+        let mut files: std::collections::HashMap<usize, Vec<(ClipRef, &Clip)>> = Default::default();
+        for (track, t) in self.video.iter().enumerate().filter(|t| !t.1.off) {
+            for c in t.clips.iter().filter(|c| !c.disabled && c.rate.speed != 0.0 && counts(c.media)) {
+                files.entry(c.media).or_default().push((ClipRef { kind: Kind::Video, track, start: c.start }, c));
+            }
+        }
+        let mut out = Vec::new();
+        for clips in files.values().filter(|c| c.len() > 1) {
+            // Walk through the file, counting the clips that show each part of it.
+            let mut edges: Vec<(i64, i32)> = clips.iter().flat_map(|(_, c)| { let (a, b) = c.file_range(); [(a, 1), (b, -1)] }).collect();
+            edges.sort();
+            let (mut twice, mut n): (Vec<(i64, i64)>, i32) = (Vec::new(), 0);
+            for (t, d) in edges {
+                match (n, n + d) {
+                    (1, 2) => twice.push((t, t)),
+                    (2, 1) => twice.last_mut().unwrap().1 = t,
+                    _ => {}
+                }
+                n += d;
+            }
+            // Clips that follow on in the file may overlap by a rounding.
+            twice.retain(|(a, b)| b - a > frame / 2);
+            for (r, c) in clips {
+                let (a, b) = c.file_range();
+                for (x, y) in twice.iter().map(|&(x, y)| (x.max(a), y.min(b))).filter(|(x, y)| y > x) {
+                    let (p, q) = (c.when(x), c.when(y));
+                    out.push((*r, p.min(q).max(c.start), p.max(q).min(c.end())));
+                }
+            }
+        }
+        out
+    }
+
     /// Each unmuted audio track as pieces with gaps, all spanning the whole timeline. During a cross fade both
     /// clips sound, so a track with some plays as two streams that take turns.
     pub fn audio_pieces(&self) -> Vec<Vec<Piece>> {
@@ -2582,6 +2636,27 @@ mod tests {
         assert_eq!(c.grade, look(1.5));
         c.add_version();
         assert_eq!(c.versions[2].name, "Version 4", "names stay apart");
+    }
+
+    #[test]
+    fn repeated_frames_are_found() {
+        let v = |start: i64| ClipRef { kind: Kind::Video, track: 0, start: start * SEC };
+        let clip = |media, start: i64, a: i64, b: i64| clip(media, start * SEC, a * SEC, b * SEC, 0);
+        let mut t = Timeline::default();
+        t.place(Kind::Video, 0, clip(0, 0, 0, 100));
+        t.place(Kind::Video, 0, clip(0, 100, 100, 200)); // runs on: nothing twice
+        t.place(Kind::Video, 0, clip(1, 200, 0, 100)); // another file
+        assert_eq!(t.repeats(SEC / 30, |_| true), []);
+        // Backwards over 150..190 of the first file, which the second clip has too.
+        t.place(Kind::Video, 0, Clip { rate: Rate { speed: -1.0, from: 190 * SEC, ..Rate::default() }, ..clip(0, 300, 0, 40) });
+        let found = |t: &Timeline| {
+            let mut r = t.repeats(SEC / 30, |m| m == 0);
+            r.sort_by_key(|r| r.1);
+            r.into_iter().map(|(r, a, b)| (r, (a + SEC / 2) / SEC, (b + SEC / 2) / SEC)).collect::<Vec<_>>()
+        };
+        assert_eq!(found(&t), [(v(100), 150, 190), (v(300), 300, 340)]);
+        t.get_mut(v(300)).unwrap().disabled = true;
+        assert!(found(&t).is_empty());
     }
 
     #[test]

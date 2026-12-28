@@ -1676,6 +1676,11 @@ impl App {
         };
         // Tracks scrolled out of their band aren't drawn over the other one.
         let within = |row: &Row| painter.with_clip_rect(rect.intersect(row.band));
+        let repeats = if self.prefs.repeats {
+            self.timeline.repeats(fps.time_of(1), |m| self.media.get(m).is_some_and(|m| !m.info.still && !is_generator(&m.path)))
+        } else {
+            Vec::new()
+        };
         // The picked edit: where, which side, whether it's a cut (else that clip's end or start), on which tracks.
         let point = self.edit_point().and_then(|(cut, side)| {
             let c = self.timeline.get(cut.0)?;
@@ -1843,6 +1848,13 @@ impl App {
                         let tip = key.and_then(|k| Some((key_at(row.rect, c, k)?, k.v)));
                         volume_tip = tip.or_else(|| Some((at(p.x.clamp(cx0, cx1))?, c.volume_at(c.src_in + to_t(p.x.clamp(cx0, cx1)) - c.start)))).map(|(p, db)| (p + vec2(14.0, 0.0), db));
                     }
+                }
+            }
+            // Frames that are on the timeline elsewhere too.
+            for (_, a, b) in repeats.iter().filter(|x| (x.0.kind, x.0.track) == (row.kind, row.track)) {
+                let bar = Rect::from_x_y_ranges(to_x(*a).max(x0)..=to_x(*b).min(rect.right()), row.rect.top() + 2.0..=row.rect.top() + 5.0);
+                if bar.is_positive() {
+                    painter.rect_filled(bar, 0.0, Color32::from_rgb(214, 92, 190));
                 }
             }
             // Cuts that change nothing (Join Clips takes them back): dashed.

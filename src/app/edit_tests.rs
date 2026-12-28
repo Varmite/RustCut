@@ -2636,3 +2636,98 @@ fn smooth_cut_has_two_modes() {
     r.app.undo();
     assert_eq!(fx(&r).p(0), 1.0);
 }
+
+/// A transition's ease is picked in its inspector and stays when another transition takes its place.
+#[test]
+fn transitions_ease() {
+    use crate::fx::Ease;
+    let mut r = rig("ease");
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    put(&mut r, 0, 4, (5, 9), 0, 0);
+    r.app.selection.clear();
+    r.app.timeline_mon.playhead = 4 * SEC;
+    r.app.add_transition(&[Kind::Video]);
+    let fx = |r: &Rig| r.app.timeline.video[0].clips[1].trans_in.clone().unwrap().fx;
+    r.step(vec![]);
+    r.click_text("In & Out");
+    assert_eq!(fx(&r).ease, Ease::InOut);
+    r.app.selection.clear();
+    r.app.prefs.std_video = "Push".into();
+    r.app.add_transition(&[Kind::Video]);
+    assert_eq!((fx(&r).name.as_str(), fx(&r).ease), ("Push", Ease::InOut));
+    let text = serde_json::to_string(&fx(&r)).unwrap();
+    assert_eq!(serde_json::from_str::<crate::fx::Fx>(&text).unwrap(), fx(&r));
+}
+
+/// Data burn-in: over clips and gaps, with the running timecode, in renders too, but not in stills, measured colours or
+/// other timelines.
+#[test]
+fn data_is_burnt_in() {
+    let mut r = rig("burn");
+    put(&mut r, 0, 0, (0, 2), 0, 0);
+    put(&mut r, 1, 4, (0, 2), 0, 0);
+    let plain = r.app.output_program();
+    r.app.timeline.burn = crate::timeline::Burn { timecode: true, clip: true, text: "Draft 2".into() };
+    let words = |s: &crate::player::Seg| {
+        let l = s.stack.as_ref().unwrap().layers.last().unwrap().clone();
+        let text = l.seg.comp.unwrap().nodes.iter().find_map(|n| if let crate::comp::Op::Text(t) = &n.op { Some(t.text.clone()) } else { None });
+        (l.seg.src_in / SEC, text.unwrap())
+    };
+    let p = r.app.output_program();
+    assert_eq!(p, r.app.timeline_program());
+    assert_eq!(p.video.iter().map(words).collect::<Vec<_>>(), [(0, "{timecode}   one   Draft 2".into()), (2, "{timecode}   Draft 2".into()), (4, "{timecode}   two   Draft 2".into())]);
+    assert_eq!(p.duration(), plain.duration());
+    assert!(r.app.clean_program() == plain && !r.app.timeline.burn.is_off());
+
+    // In the gap, where no file is needed: bright letters near the bottom that change from frame to frame.
+    let fps = r.app.fps();
+    let at = |frame: i64| crate::player::still(&p, fps.time_of(frame), (640, 360), fps).unwrap().rgba;
+    let (a, b) = (at(70), at(71));
+    let bright = |f: &[u8]| f.chunks_exact(4).filter(|p| p[0] > 200).count();
+    assert!(bright(&a) > 100 && bright(&a[..640 * 4 * 300]) == 0 && a != b, "{}", bright(&a));
+    // To look at: %TEMP%\rustcut-test\burn.png
+    let out = std::env::temp_dir().join("rustcut-test").join("burn.png");
+    std::thread::spawn(move || crate::mf::init_thread().and_then(|_| crate::decode::save_picture(&out, 640, 360, &a))).join().unwrap().unwrap();
+
+    // Switched on in the settings as an undo step.
+    r.app.timeline.burn = Default::default();
+    r.app.undo.clear();
+    r.app.open_settings(super::settings::Page::Project);
+    r.step(vec![]);
+    r.find("Data Burn-In");
+}
+
+/// The bars over frames used twice are only drawn when asked for, and drawing them takes nothing from the timeline.
+#[test]
+fn duplicate_frames_are_marked() {
+    let mut r = rig("repeats");
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    put(&mut r, 0, 4, (2, 6), 0, 0);
+    let was = r.app.timeline.clone();
+    r.app.prefs.repeats = true;
+    r.step(vec![]);
+    assert_eq!(r.app.timeline, was);
+    let mut found: Vec<_> = was.repeats(SEC / 30, |_| true).into_iter().map(|(r, a, b)| (r, a / SEC, b / SEC)).collect();
+    found.sort_by_key(|f| f.1);
+    assert_eq!(found, [(vid(0, 0), 2, 4), (vid(0, 4), 4, 6)]);
+}
+
+/// Printer lights move the selected node's offset, each by one, as undo steps.
+#[test]
+fn printer_lights_move_the_offset() {
+    let mut r = rig("lights");
+    put(&mut r, 0, 0, (0, 4), 0, 0);
+    (r.app.page, r.app.timeline_mon.playhead) = (Page::Color, SEC);
+    r.step(vec![]);
+    let offset = |r: &Rig| r.app.grade_of(vid(0, 0)).offset.map(|v| (v * 100.0).round() as i32);
+    key(&mut r, Key::R, Modifiers::ALT);
+    key(&mut r, Key::R, Modifiers::ALT);
+    key(&mut r, Key::B, Modifiers::ALT | Modifiers::SHIFT);
+    key(&mut r, Key::Equals, Modifiers::ALT);
+    assert_eq!(offset(&r), [2, 0, -1, 1], "{}", r.app.status);
+    r.step(vec![]);
+    r.app.undo();
+    assert_eq!(offset(&r), [2, 0, -1, 0]);
+    (0..60).for_each(|_| key(&mut r, Key::G, Modifiers::ALT));
+    assert_eq!(offset(&r)[1], 25, "as far as the wheel goes");
+}

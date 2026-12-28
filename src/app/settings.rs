@@ -40,6 +40,8 @@ pub struct Prefs {
     /// Pictures on video clips, and waveforms on audio clips.
     pub clip_pictures: bool,
     pub waveforms: bool,
+    /// Mark frames that are on the timeline more than once.
+    pub repeats: bool,
     /// Frames for action and titles over the viewers' pictures.
     pub safe_areas: bool,
     /// Viewers play this many times smaller than usual (1 to 4).
@@ -104,13 +106,14 @@ pub fn timeline_view(ui: &mut egui::Ui, p: &mut Prefs) {
     p.track_h = Some(h).filter(|&h| h != TRACK_H);
     row(ui, "Pictures on video clips", "", |ui| ui.checkbox(&mut p.clip_pictures, ""));
     row(ui, "Waveforms on audio clips", "", |ui| ui.checkbox(&mut p.waveforms, ""));
+    row(ui, "Duplicate frames", "A coloured bar on video clips where the same frames of a file are on the timeline more than once", |ui| ui.checkbox(&mut p.repeats, ""));
 }
 
 pub const TRACK_RANGE: std::ops::RangeInclusive<f32> = 28.0..=260.0;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { cache: cache::Settings::default(), layout: None, ui_scale: 1.0, animations: true, live_save: true, backups: true, autosave_min: 5, snapping: true, linked: true, follow_selection: false, track_h: None, clip_pictures: true, waveforms: true, safe_areas: false, playback: 1, keep_up: true, ripple_speed: true, render_dir: None, still_secs: 5.0, trans_secs: 1.0, std_video: "Cross Dissolve".into(), std_audio: "Equal Power Fade".into(), favorites: Default::default(), render: Default::default(), render_presets: Default::default(), normalize: Default::default(), panels: Default::default(), open: Default::default(), welcomed: false, offered: 0, fetch_ffmpeg: true, check_updates: true, silence: Default::default(), paste: Default::default(), ripple_duration: true, duck: Default::default(), captions: Default::default(), caption_styles: Default::default(), smart_best: false, ai: false }
+        Self { cache: cache::Settings::default(), layout: None, ui_scale: 1.0, animations: true, live_save: true, backups: true, autosave_min: 5, snapping: true, linked: true, follow_selection: false, track_h: None, clip_pictures: true, waveforms: true, repeats: false, safe_areas: false, playback: 1, keep_up: true, ripple_speed: true, render_dir: None, still_secs: 5.0, trans_secs: 1.0, std_video: "Cross Dissolve".into(), std_audio: "Equal Power Fade".into(), favorites: Default::default(), render: Default::default(), render_presets: Default::default(), normalize: Default::default(), panels: Default::default(), open: Default::default(), welcomed: false, offered: 0, fetch_ffmpeg: true, check_updates: true, silence: Default::default(), paste: Default::default(), ripple_duration: true, duck: Default::default(), captions: Default::default(), caption_styles: Default::default(), smart_best: false, ai: false }
     }
 }
 
@@ -478,6 +481,15 @@ impl App {
             let [a, b] = [false, true].map(|hevc| crate::export::export_size(w, h, hevc));
             ui.label(if a == b { format!("{} × {}", a.0, a.1) } else { format!("H.264: {} × {}   H.265: {} × {}", a.0, a.1, b.0, b.1) });
         });
+        section(ui, "Data Burn-In");
+        let mut burn = self.timeline.burn.clone();
+        row(ui, "Timecode", "The timeline's time along the bottom of every frame, in the viewer and in renders: for drafts others comment on", |ui| ui.checkbox(&mut burn.timecode, ""));
+        row(ui, "Clip name", "The name of the clip on screen", |ui| ui.checkbox(&mut burn.clip, ""));
+        row(ui, "Own text", "Beside them: a version, or whose copy it is", |ui| ui.add(egui::TextEdit::singleline(&mut burn.text).desired_width(260.0)));
+        if burn != self.timeline.burn {
+            self.look_before.get_or_insert_with(|| self.timeline.clone());
+            self.timeline.burn = burn;
+        }
     }
 
     fn general_settings(&mut self, ui: &mut egui::Ui) {

@@ -86,9 +86,9 @@ impl App {
     pub(super) fn grab_still(&mut self, g: &Grade) {
         let Some(f) = &self.timeline_mon.frame else { return };
         let made;
-        let f = if self.color_highlight || self.grade_bypass {
+        let f = if self.color_highlight || self.grade_bypass || !self.timeline.burn.is_off() {
             // The viewer shows something else: make the picture as it renders.
-            let (p, t, size, fps) = (self.output_program(), self.timeline_mon.playhead, self.canvas().unwrap_or([1920, 1080]), self.fps());
+            let (p, t, size, fps) = (self.clean_program(), self.timeline_mon.playhead, self.canvas().unwrap_or([1920, 1080]), self.fps());
             match std::thread::spawn(move || crate::player::still(&p, t, size.into(), fps)).join() {
                 Ok(Ok(f)) => made = f,
                 e => return self.status = format!("Couldn't grab a still{}", e.ok().and_then(Result::err).map_or(String::new(), |e| format!(": {e}"))),

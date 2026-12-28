@@ -7,6 +7,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use super::{App, Dialog, Media, Then};
+use crate::decode::is_made;
 use crate::mf::Info;
 use crate::nest::{self, Nest};
 use crate::project::{NamedTimeline, View};
@@ -104,6 +105,20 @@ impl App {
         } else if new != self.timelines[i].timeline {
             self.tl_undo[i].0.push(std::mem::replace(&mut self.timelines[i].timeline, new));
             self.tl_undo[i].1.clear();
+        }
+    }
+
+    /// Save picture track `track` as a cut list for other programs.
+    pub(super) fn export_edl(&mut self, track: usize) {
+        let title = format!("{} {}", self.timelines[self.current_tl].name, self.timeline.track_name(Kind::Video, track));
+        let file = format!("{}.edl", super::deliver::clean_name(&title));
+        if let Some(p) = rfd::FileDialog::new().set_file_name(file).add_filter("Cut list", &["edl"]).save_file() {
+            let list = crate::edl::write(&title, &self.timeline.video[track], self.fps(), |c| {
+                let m = &self.media[c.media];
+                // With its extension: that's how other programs find the file.
+                if is_made(&m.path) { if c.name.is_empty() { m.name.clone() } else { c.name.clone() } } else { m.path.file_name().map_or_else(|| m.name.clone(), |n| n.to_string_lossy().into()) }
+            });
+            self.status = std::fs::write(&p, list).map_or_else(|e| format!("Couldn't write the cut list: {e}"), |_| format!("Saved {}", p.display()));
         }
     }
 
@@ -211,7 +226,7 @@ impl App {
         if !open {
             std::mem::swap(&mut self.timeline, &mut self.timelines[i].timeline);
         }
-        let (program, fps) = (self.output_program(), self.fps());
+        let (program, fps) = (self.clean_program(), self.fps());
         let picture = self.timeline.video.iter().any(|t| !t.clips.is_empty());
         let [width, height] = if picture { self.canvas().unwrap_or([1920, 1080]) } else { [0, 0] };
         if !open {

@@ -736,8 +736,8 @@ impl App {
         }
         let Some(c) = self.timeline.get_mut(r) else { return };
         let slot = if end { &mut c.trans_out } else { &mut c.trans_in };
-        let (len, align) = slot.as_ref().map_or((len, 0), |t| (t.len, t.align));
-        *slot = Some(Trans { fx: Fx::named(name), len, align });
+        let (len, align, ease) = slot.as_ref().map_or((len, 0, Default::default()), |t| (t.len, t.align, t.fx.ease));
+        *slot = Some(Trans { fx: Fx { ease, ..Fx::named(name) }, len, align });
     }
 
     /// The standard transition at both ends of the selected clips, or at the edit nearest the playhead: on the
@@ -866,7 +866,7 @@ impl App {
         egui::ComboBox::from_id_salt("transition").selected_text(&t.fx.name).width(200.0).height(420.0).show_ui(ui, |ui| {
             for s in SPECS.iter().filter(|s| s.group == group) {
                 if ui.selectable_label(t.fx.name == s.name, s.name).clicked() && t.fx.name != s.name {
-                    t.fx = Fx::new(s);
+                    t.fx = Fx { ease: t.fx.ease, ..Fx::new(s) };
                 }
             }
         });
@@ -882,6 +882,14 @@ impl App {
                 ui.label("Alignment");
                 for (align, text, tip) in [(-1, "End", "Ends on the edit"), (0, "Center", "Centred on the edit"), (1, "Start", "Starts on the edit")] {
                     ui.selectable_value(&mut t.align, align, text).on_hover_text(tip);
+                }
+            });
+        }
+        if r.kind == Kind::Video {
+            ui.horizontal(|ui| {
+                ui.label("Ease");
+                for (ease, text, tip) in fx::Ease::ALL {
+                    ui.selectable_value(&mut t.fx.ease, ease, text).on_hover_text(tip);
                 }
             });
         }
