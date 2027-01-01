@@ -562,6 +562,8 @@ pub struct App {
     grade_clipboard: Option<(PathBuf, Grade)>,
     /// Clips copied on the Edit page (Ctrl+C), pasted at the playhead (Ctrl+V).
     clip_board: crate::timeline::Clipboard,
+    /// The clip whose composition was copied.
+    comp_board: Option<crate::timeline::Clip>,
     /// Width of the timeline's track area last frame, for zoom to fit.
     tl_width: f32,
     /// How far the video and the audio tracks are scrolled away from the line between them, and where that line is
@@ -781,6 +783,7 @@ impl App {
             grade_bypass: false,
             grade_clipboard: None,
             clip_board: Vec::new(),
+            comp_board: None,
             tl_width: 800.0,
             tl_vscroll: [0.0; 2],
             tl_split: None,
@@ -1185,6 +1188,7 @@ impl App {
         self.stop_listening();
         self.desk.forget();
         self.clip_board.clear(); // its clips point into this project's pool
+        self.comp_board = None;
         (self.comp_sel, self.comp_view, self.comp_right, self.cut_sel) = (None, None, None, None);
         self.timeline_mon.reset(&self.audio);
         self.source_mon.reset(&self.audio);
@@ -1792,21 +1796,75 @@ impl App {
             if what.speed {
                 app.paste_speed();
             }
-            let before = app.timeline.clone();
-            app.timeline.paste_attributes(&app.clip_board, &app.selection, what);
-            for r in app.selection.clone() {
-                let fps = app.clip_fps(r);
-                if let Some(c) = app.timeline.get_mut(r).filter(|c| c.comp.as_ref().is_some_and(|k| k.stretches(None))) {
-                    let (range, back) = (c.file_range(), c.rate.speed < 0.0);
-                    c.comp.as_mut().map(Arc::make_mut).unwrap().settle(range, back, fps);
-                }
-            }
-            app.commit(before);
+            app.give_attributes(&app.clip_board.clone(), &app.selection.clone(), what);
         });
         if what.grade {
             self.color_node = 0;
         }
         self.status = "Pasted attributes".into();
+    }
+
+    fn give_attributes(&mut self, from: &crate::timeline::Clipboard, refs: &[ClipRef], what: crate::timeline::Attributes) {
+        let before = self.timeline.clone();
+        self.timeline.paste_attributes(from, refs, what);
+        for &r in refs {
+            let fps = self.clip_fps(r);
+            if let Some(c) = self.timeline.get_mut(r).filter(|c| c.comp.as_ref().is_some_and(|k| k.stretches(None))) {
+                let (range, back) = (c.file_range(), c.rate.speed < 0.0);
+                c.comp.as_mut().map(Arc::make_mut).unwrap().settle(range, back, fps);
+            }
+        }
+        self.commit(before);
+    }
+
+    /// The clips Copy and Paste Composition are about: the one that's open on the Compose page, else the selected pictures.
+    pub(crate) fn comp_clips(&self) -> Vec<ClipRef> {
+        if self.page == Page::Compose {
+            return self.look_clip().into_iter().collect();
+        }
+        let mut refs: Vec<ClipRef> = self.selection.iter().flat_map(|&r| self.timeline.with_links(r)).filter(|&r| r.kind == Kind::Video && self.timeline.get(r).is_some_and(|c| !c.caption)).collect();
+        refs.sort_by_key(|r| (r.start, r.track));
+        refs.dedup();
+        refs
+    }
+
+    /// Nodes of its own, besides what the Edit page's inspector does.
+    fn has_comp(&self, r: ClipRef) -> bool {
+        self.timeline.get(r).and_then(|c| c.comp.as_ref()).is_some_and(|c| c.nodes.iter().any(|n| !matches!(n.op, crate::comp::Op::MediaIn | crate::comp::Op::MediaOut | crate::comp::Op::Inspector(_))))
+    }
+
+    pub(crate) fn copy_comp(&mut self, refs: &[ClipRef]) {
+        match refs.iter().find(|&&r| self.has_comp(r)).and_then(|&r| self.timeline.get(r)).cloned() {
+            Some(c) => (self.comp_board, self.status) = (Some(c), "Copied the composition".into()),
+            None => self.status = "Select a clip that has a composition to copy".into(),
+        }
+    }
+
+    /// Replace these clips' compositions by the copied one. Their inspector settings stay.
+    pub(crate) fn paste_comp(&mut self, refs: &[ClipRef]) {
+        let Some(from) = self.comp_board.clone() else { return self.status = "Copy a clip's composition first".into() };
+        let refs: Vec<ClipRef> = refs.iter().copied().filter(|r| self.timeline.tracks(r.kind).get(r.track).is_some_and(|t| !t.locked)).collect();
+        if refs.is_empty() {
+            return self.status = "Select clips on unlocked tracks to paste the composition to".into();
+        }
+        self.end_track(); // it may follow a node that goes now
+        let what = crate::timeline::Attributes { inspector: false, grade: false, blend: false, zoom: false, ..Default::default() };
+        self.give_attributes(&vec![(Kind::Video, 0, from)], &refs, what);
+        // They name nodes of the compositions that went.
+        (self.comp_sel, self.comp_view, self.comp_right) = (None, None, None);
+        self.comp_multi.clear();
+        self.key_sel.clear();
+        self.status = format!("Pasted the composition to {} clip(s)", refs.len());
+    }
+
+    pub(crate) fn comp_menu(&mut self, ui: &mut egui::Ui, refs: &[ClipRef]) {
+        if ui.add_enabled(refs.iter().any(|&r| self.has_comp(r)), egui::Button::new("Copy Composition").shortcut_text(self.keymap.label("copy_comp"))).clicked() {
+            self.copy_comp(refs);
+        }
+        let paste = egui::Button::new("Paste Composition").shortcut_text(self.keymap.label("paste_comp"));
+        if ui.add_enabled(self.comp_board.is_some(), paste).on_hover_text("Replaces the composition; position, crop and opacity from the Inspector stay").clicked() {
+            self.paste_comp(refs);
+        }
     }
 
     /// Move the selected clips by whole frames.
@@ -2413,7 +2471,7 @@ impl App {
             "import" => self.pick_import(),
             "export_still" => self.export_still(ctx),
             // A drag ends as a step of its own, made from how things were when it began.
-            "undo" | "redo" if self.look_before.is_some() || self.drag.as_ref().is_some_and(|d| !matches!(d, edit::Drag::Scrub | edit::Drag::Select { .. })) => {}
+            "undo" | "redo" if self.look_before.is_some() || self.drag.as_ref().is_some_and(|d| !matches!(d, edit::Drag::Scrub { .. } | edit::Drag::Select { .. })) => {}
             "undo" => self.undo(),
             "redo" => self.redo(),
             "split" => self.split_at(self.timeline_mon.playhead),
@@ -2565,6 +2623,8 @@ impl App {
                 }
             }
             "paste_attributes" => self.ask_attributes(),
+            "copy_comp" => self.copy_comp(&self.comp_clips()),
+            "paste_comp" => self.paste_comp(&self.comp_clips()),
             "clip_duration" => {
                 if self.selection.is_empty() {
                     self.status = "Select the clips to change first".into();
@@ -2806,6 +2866,12 @@ impl App {
                 }
                 if item(ui, here("paste_attributes") && selected && copied, "Paste Attributes…", &self.keymap.label("paste_attributes")) {
                     self.ask_attributes();
+                }
+                let refs = self.comp_clips();
+                for (id, text, on) in [("copy_comp", "Copy Composition", refs.iter().any(|&r| self.has_comp(r))), ("paste_comp", "Paste Composition", self.comp_board.is_some() && !refs.is_empty())] {
+                    if item(ui, here(id) && on, text, &self.keymap.label(id)) {
+                        self.run_action(id, &ctx);
+                    }
                 }
                 ui.separator();
                 for (id, text) in [("swap_left", "Swap Clips Towards Left"), ("swap_right", "Swap Clips Towards Right")] {
@@ -3600,7 +3666,7 @@ impl eframe::App for App {
         if self.edit_point().is_none() {
             self.edit_point = None;
         }
-        if self.prefs.follow_selection && self.edit_point.is_none() && matches!(self.page, Page::Edit | Page::Sound) && self.followed != at && matches!(self.drag, None | Some(edit::Drag::Scrub)) {
+        if self.prefs.follow_selection && self.edit_point.is_none() && matches!(self.page, Page::Edit | Page::Sound) && self.followed != at && matches!(self.drag, None | Some(edit::Drag::Scrub { .. })) {
             self.followed = at;
             let under = self.timeline.clip_at(at);
             if !under.is_some_and(|r| self.selection.contains(&r)) {
@@ -4022,6 +4088,17 @@ mod tests {
 
         pub(super) fn ctx(&self) -> &egui::Context {
             &self.ctx
+        }
+
+        /// The cursor shown with the pointer at `at`.
+        pub(super) fn cursor(&mut self, at: egui::Pos2) -> egui::CursorIcon {
+            self.step(vec![egui::Event::PointerMoved(at)]);
+            self.time += 0.05;
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 900.0))), time: Some(self.time), ..Default::default() };
+            let (app, frame) = (&mut self.app, &mut self.frame);
+            let mut out = self.ctx.clone().run_ui(input, |ui| eframe::App::ui(app, ui, frame));
+            out.textures_delta.clear();
+            out.platform_output.cursor_icon
         }
 
         pub(super) fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) {

@@ -1129,7 +1129,7 @@ fn ai_library(a: &Value) -> Did {
         let mut op = match &i.what {
             What::Filter(op) | What::Generator(op) => op.clone(),
             What::Transition | What::Sound | What::SoundTransition => Op::Fx(crate::fx::Fx::named(i.name)),
-            What::Title(_) | What::Adjustment => Op::MediaIn,
+            What::Title(_) | What::Adjustment | What::Composition => Op::MediaIn,
         };
         let values = values_of(&op);
         let ranges: Map<String, Value> = op.params().into_iter().map(|p| (p.name.into(), json!([p.range.start(), p.range.end()]))).collect();

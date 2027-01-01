@@ -1240,11 +1240,39 @@ impl Timeline {
         let all: Vec<ClipRef> = refs.iter().flat_map(|&r| self.with_links(r)).collect();
         let first = all.iter().map(|r| r.start).min().unwrap_or(0);
         let on: Vec<(Kind, usize, bool)> = clips.iter().map(|c| (c.0, c.1, c.2.caption)).collect();
-        let (dv, da) = (self.track_shift(&on, Kind::Video, dv), self.track_shift(&on, Kind::Audio, da));
+        let (mut dv, mut da) = (self.track_shift(&on, Kind::Video, dv), self.track_shift(&on, Kind::Audio, da));
+        let at = (first + dt).max(0);
+        // Copies for another track don't cover the originals with their other half: that takes the nearest free track.
+        if dt != 0 && clips.iter().all(|c| !c.2.caption) {
+            match (dv, da) {
+                (0, 0) => {}
+                (_, 0) => da = self.free_shift(&clips, Kind::Audio, at),
+                (0, _) => dv = self.free_shift(&clips, Kind::Video, at),
+                _ => {}
+            }
+        }
         let shift = |kind| if kind == Kind::Video { dv } else { da };
         clips.retain(|c| dt != 0 || shift(c.0) != 0);
         clips.iter_mut().for_each(|c| c.1 = (c.1 as isize + shift(c.0)) as usize);
-        self.paste(&clips, (first + dt).max(0))
+        self.paste(&clips, at)
+    }
+
+    /// How many tracks further out copies have to go to cover nothing at `at`; missing tracks are added. 0 if there's no room.
+    fn free_shift(&mut self, clips: &Clipboard, kind: Kind, at: i64) -> isize {
+        let on: Vec<&(Kind, usize, Clip)> = clips.iter().filter(|c| c.0 == kind).collect();
+        let Some(top) = on.iter().map(|c| c.1).max() else { return 0 };
+        let under = self.under_subtitles(kind);
+        let free = |to: usize, c: &Clip| to >= under || !self.locked(kind, to) && self.tracks(kind)[to].clips.iter().all(|k| k.end() <= at + c.start || k.start >= at + c.end());
+        let Some(up) = (0..16usize.saturating_sub(top)).find(|up| on.iter().all(|(_, t, c)| free(t + up, c))) else { return 0 };
+        self.make_tracks(kind, top + up);
+        up as isize
+    }
+
+    /// Add tracks until there's one numbered `to` that isn't for subtitles.
+    pub fn make_tracks(&mut self, kind: Kind, to: usize) {
+        while self.under_subtitles(kind) <= to {
+            self.add_track(kind);
+        }
     }
 
     /// Ripple trim: drag an edge of the first of `on` toward `t`, the others' (and the links') by as much, and the clips

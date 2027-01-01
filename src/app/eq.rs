@@ -138,6 +138,10 @@ fn graph(ui: &mut egui::Ui, eq: &mut Eq, band: &mut usize) {
         }
     }
 
+    let near = |p: egui::Pos2| (0..6).any(|i| eq.bands[i].on && handle(eq, i).distance(p) < 14.0);
+    if resp.dragged() && held.is_some() || resp.hover_pos().is_some_and(near) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+    }
     let p = ui.painter_at(rect);
     p.rect(rect, 0.0, Color32::from_rgb(28, 28, 32), Stroke::new(1.0, Color32::from_gray(18)), StrokeKind::Inside);
     let faint = FontId::proportional(9.0);

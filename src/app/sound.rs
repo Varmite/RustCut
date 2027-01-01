@@ -275,7 +275,7 @@ fn fader(ui: &mut egui::Ui, volume: &mut f32, levels: &[f32]) {
         let right = r.right() - k as f32 * (w + 1.0);
         meter_column(p, Rect::from_min_max(pos2(right - w, y_of(0.0)), pos2(right, r.bottom())), *l);
     }
-    resp.on_hover_text("Drag to change the volume, double-click for 0 dB");
+    resp.on_hover_and_drag_cursor(egui::CursorIcon::ResizeVertical).on_hover_text("Drag to change the volume, double-click for 0 dB");
 }
 
 /// What Normalize Audio Levels does.

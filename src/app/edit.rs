@@ -34,8 +34,14 @@ pub const COLORS: [(&str, Color32); 8] = [
 /// The playhead: a line with a flag-shaped head at `top`.
 pub(super) fn paint_playhead(p: &egui::Painter, x: f32, top: f32, bottom: f32) {
     p.vline(x, top..=bottom, Stroke::new(1.5, PLAYHEAD));
-    let head = [(-6.0, 0.0), (6.0, 0.0), (6.0, 7.0), (0.0, 13.0), (-6.0, 7.0)];
+    let head = [(-HEAD, 0.0), (HEAD, 0.0), (HEAD, 7.0), (0.0, 13.0), (-HEAD, 7.0)];
     p.add(egui::Shape::convex_polygon(head.map(|(a, b)| pos2(x + a, top + b)).to_vec(), PLAYHEAD, Stroke::NONE));
+}
+
+/// A marker, wider than the playhead's head so it can be seen and grabbed beside it.
+pub(super) fn paint_marker(p: &egui::Painter, x: f32, top: f32, color: u8) {
+    let shape = [(-MARKER, 0.0), (MARKER, 0.0), (MARKER, 5.0), (0.0, 12.0), (-MARKER, 5.0)];
+    p.add(egui::Shape::convex_polygon(shape.map(|(a, b)| pos2(x + a, top + b)).to_vec(), palette(color), Stroke::NONE));
 }
 
 pub(super) fn palette(i: u8) -> Color32 {
@@ -71,6 +77,9 @@ const RULER: f32 = 38.0;
 const EDGE: f32 = 8.0;
 const ROLL: f32 = 3.5;
 const SNAP: f32 = 8.0;
+/// Half as wide as a marker, and as the playhead's head.
+const MARKER: f32 = 9.0;
+const HEAD: f32 = 6.0;
 
 /// A range of a pool item dragged from the source viewer.
 pub struct DragRange {
@@ -82,10 +91,11 @@ pub struct DragRange {
 /// A pointer drag in progress on the timeline. Moves and trims re-apply to `before` every frame,
 /// so the preview is exact and one undo step covers the whole drag.
 pub enum Drag {
-    Scrub,
+    /// `off`: how far beside the playhead (px) its head was taken.
+    Scrub { off: f32 },
     /// Shift keeps the time, Alt leaves the clips and moves copies. `half`: picked by itself if the button comes up
     /// without anything having moved.
-    Move { grab: i64, from: ClipRef, refs: Vec<ClipRef>, half: Option<ClipRef>, before: Timeline },
+    Move { grab: i64, from: ClipRef, refs: Vec<ClipRef>, half: Option<ClipRef>, lanes: Lanes, before: Timeline },
     /// `off`: how far from the edge the pointer took it.
     Trim { r: ClipRef, left: bool, off: i64, how: How, before: Timeline },
     /// Trim tool on a clip's body: shift which part of the source it shows. By its name (`slide`): move it between its
@@ -104,6 +114,13 @@ pub enum Drag {
     Height { kind: Kind, track: usize, from: f32, y: f32, before: Timeline },
     /// Drag-select from `from` (a timeline time and y); `base` is kept (Ctrl adds to the selection).
     Select { from: (i64, f32), base: Vec<ClipRef> },
+}
+
+/// Where the tracks of one kind were when a drag began. Copies can add tracks, which moves the others under the pointer.
+pub struct Lanes {
+    rows: Vec<(usize, egui::Rangef)>,
+    band: egui::Rangef,
+    scroll: f32,
 }
 
 /// What's under the pointer on a clip's volume line: one key, or the line, which moves the keys on either side
@@ -1148,6 +1165,31 @@ impl App {
             (top - 4.0..=bottom + 4.0).contains(&p.y).then_some(OnVolume { r, keys, point: false })
         };
         let selecting = self.tool == Tool::Select;
+        // The playhead's head, and the nearest marker (true: its end). The head lies over the markers.
+        let on_head = move |playhead: i64, p: egui::Pos2| p.y < ruler.top() + 13.0 && (to_x(playhead) - p.x).abs() <= HEAD;
+        let marker_at = |tl: &Timeline, p: egui::Pos2| {
+            let far = |t: i64| (to_x(t) - p.x).abs();
+            let starts = tl.markers.iter().enumerate().map(|(i, m)| (far(m.t), i, false)).filter(|d| d.0 <= MARKER);
+            let ends = tl.markers.iter().enumerate().filter(|(_, m)| m.len > 0).map(|(i, m)| (far(m.t + m.len), i, true)).filter(|d| d.0 <= 5.0);
+            starts.chain(ends).filter(|_| p.y < ruler.top() + 13.0).min_by(|a, b| a.0.total_cmp(&b.0)).map(|d| (d.1, d.2))
+        };
+        // The fade handles sit in a clip's top corners, at the end of each fade.
+        let fade_at = |tl: &Timeline, p: egui::Pos2| {
+            let row = row_at(p.y).filter(|r| !trimming && !locked(tl, r))?;
+            let c = tl.tracks(row.kind)[row.track].clips.iter().find(|c| to_x(c.start) - EDGE <= p.x && p.x <= to_x(c.end()) + EDGE)?;
+            let near_top = p.y < row.rect.top() + 12.0 && to_x(c.end()) - to_x(c.start) > 30.0;
+            let r = ClipRef { kind: row.kind, track: row.track, start: c.start };
+            let (fi, fo) = (to_x(c.start + c.fade_in.min(c.len())), to_x(c.end() - c.fade_out.min(c.len())));
+            if !near_top {
+                None
+            } else if (p.x - fi).abs() <= 6.0 {
+                Some((r, false))
+            } else if (p.x - fo).abs() <= 6.0 {
+                Some((r, true))
+            } else {
+                None
+            }
+        };
 
         // ---- press: scrub on the ruler; select, move, trim or blade on the tracks ----
         let ctrl = ui.input(|i| i.modifiers.command);
@@ -1160,15 +1202,14 @@ impl App {
             }
             let row = row_at(p.y).filter(|r| !locked(&self.timeline, r));
             let h = row.map_or(Hit::Empty, |r| hit(&self.timeline, r.kind, r.track, p.x, grab, to_x));
-            let near = |t: i64, px: f32| p.y < ruler.top() + 13.0 && (to_x(t) - p.x).abs() <= px;
-            let markers = &self.timeline.markers;
-            if let Some(index) = markers.iter().position(|m| near(m.t, 6.0)).or_else(|| markers.iter().position(|m| m.len > 0 && near(m.t + m.len, 5.0))) {
-                let m = &markers[index];
-                let stretch = !near(m.t, 6.0) || ui.input(|i| i.modifiers.alt);
-                self.timeline_mon.seek(&audio, m.t);
-                self.drag = Some(Drag::Marker { index, x: p.x, stretch, before: self.timeline.clone() });
+            let alt = ui.input(|i| i.modifiers.alt);
+            if on_head(self.timeline_mon.playhead, p) && !alt {
+                self.drag = Some(Drag::Scrub { off: p.x - to_x(self.timeline_mon.playhead) });
+            } else if let Some((index, end)) = marker_at(&self.timeline, p) {
+                self.timeline_mon.seek(&audio, self.timeline.markers[index].t);
+                self.drag = Some(Drag::Marker { index, x: p.x, stretch: end || alt, before: self.timeline.clone() });
             } else if p.y < ruler.bottom() {
-                self.drag = Some(Drag::Scrub);
+                self.drag = Some(Drag::Scrub { off: 0.0 });
             } else if self.tool == Tool::Blade {
                 self.timeline.solo.0 = ui.input(|i| i.modifiers.alt) == self.prefs.linked; // Alt cuts one half of a linked pair
                 if let Hit::Body(r) | Hit::Edge(r, _) = h {
@@ -1198,22 +1239,7 @@ impl App {
                 // A volume key comes first: it's small and may lie on anything else.
                 let volume = on_volume(&self.timeline, p).filter(|_| selecting && !ctrl);
                 let key = volume.as_ref().is_some_and(|v| v.point);
-                // The fade handles sit in a clip's top corners, at the end of each fade.
-                let fade_handle = row.filter(|_| !trimming && !key).and_then(|row| {
-                    let c = self.timeline.tracks(row.kind)[row.track].clips.iter().find(|c| to_x(c.start) - EDGE <= p.x && p.x <= to_x(c.end()) + EDGE)?;
-                    let near_top = p.y < row.rect.top() + 12.0 && to_x(c.end()) - to_x(c.start) > 30.0;
-                    let r = ClipRef { kind: row.kind, track: row.track, start: c.start };
-                    let (fi, fo) = (to_x(c.start + c.fade_in.min(c.len())), to_x(c.end() - c.fade_out.min(c.len())));
-                    if !near_top {
-                        None
-                    } else if (p.x - fi).abs() <= 6.0 {
-                        Some((r, false))
-                    } else if (p.x - fo).abs() <= 6.0 {
-                        Some((r, true))
-                    } else {
-                        None
-                    }
-                });
+                let fade_handle = fade_at(&self.timeline, p).filter(|_| !key);
                 let cut = transition_at(&self.timeline, p).filter(|_| !key);
                 self.cut_sel = cut.map(|c| c.0);
                 if let Some((cut, edge)) = cut {
@@ -1270,7 +1296,9 @@ impl App {
                         }
                         let mut refs = vec![r];
                         refs.extend(self.selection.iter().copied().filter(|&s| s != r));
-                        self.drag = Some(Drag::Move { grab: to_t(p.x), from: r, refs, half, before: self.timeline.clone() });
+                        let i = (r.kind == Kind::Audio) as usize;
+                        let lanes = Lanes { rows: rows.iter().filter(|w| w.kind == r.kind).map(|w| (w.track, w.rect.y_range())).collect(), band: bands[i].y_range(), scroll: self.tl_vscroll[i] };
+                        self.drag = Some(Drag::Move { grab: to_t(p.x), from: r, refs, half, lanes, before: self.timeline.clone() });
                     }
                     // Empty space: drag a box to select clips (Ctrl adds to what's selected).
                     _ => {
@@ -1294,11 +1322,12 @@ impl App {
         let still = !self.drag_moved;
         let mut band = None;
         match (self.drag.take(), pointer) {
-            (Some(Drag::Scrub), Some(p)) if down => {
-                self.timeline_mon.seek(&audio, fps.snap(to_t(p.x)).min(self.timeline.duration()));
-                self.drag = Some(Drag::Scrub);
+            (Some(Drag::Scrub { off }), Some(p)) if down => {
+                self.timeline_mon.seek(&audio, fps.snap(to_t(p.x - off)).min(self.timeline.duration()));
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                self.drag = Some(Drag::Scrub { off });
             }
-            (Some(Drag::Move { grab, from, refs, half, before }), Some(p)) if down => {
+            (Some(Drag::Move { grab, from, refs, half, lanes, before }), Some(p)) if down => {
                 if let Some(c) = before.get(from) {
                     let mut start = (c.start + to_t(p.x) - grab).max(0);
                     if self.prefs.snapping && !still {
@@ -1309,12 +1338,23 @@ impl App {
                     }
                     let (copy, straight) = ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
                     let dt = if straight || still { 0 } else { fps.snap(start.max(0)) - c.start };
-                    // The rows may have a track this very drag added: that counts as the last one there was.
-                    let had = before.tracks(from.kind);
-                    let target = row_at(p.y).filter(|r| r.kind == from.kind).map(|r| r.track.min(had.len() - 1)).filter(|&t| !had[t].locked).unwrap_or(from.track);
-                    let d = target as isize - from.track as isize;
-                    let (dv, da) = if from.kind == Kind::Video { (d, 0) } else { (0, d) };
+                    let (had, video) = (before.tracks(from.kind), from.kind == Kind::Video);
+                    let scrolled = if video { self.tl_vscroll[0] - lanes.scroll } else { lanes.scroll - self.tl_vscroll[1] };
+                    let y = p.y - scrolled;
+                    let mut target = lanes.rows.iter().find(|r| r.1.contains(y) && lanes.band.contains(p.y)).map(|r| r.0).filter(|&t| !had[t].locked).unwrap_or(from.track);
                     let mut tl = before.clone();
+                    // Copies dragged past the outermost track go on a new one, or on that one while it's empty.
+                    let past = if video { p.y < lanes.band.min || lanes.rows.iter().all(|r| y < r.1.min) } else { lanes.rows.iter().all(|r| y > r.1.max) };
+                    let all: Vec<ClipRef> = refs.iter().flat_map(|&r| before.with_links(r)).filter(|r| r.kind == from.kind).collect();
+                    if copy && past && !still && all.iter().all(|&r| before.get(r).is_some_and(|c| !c.caption)) {
+                        let under = before.under_subtitles(from.kind);
+                        let top = all.iter().map(|r| r.track).max().unwrap_or(from.track);
+                        let spare = had[under - 1].clips.is_empty() && !had[under - 1].locked;
+                        target = (under - spare as usize).min(from.track + 15 - top);
+                        tl.make_tracks(from.kind, top + target - from.track);
+                    }
+                    let d = target as isize - from.track as isize;
+                    let (dv, da) = if video { (d, 0) } else { (0, d) };
                     self.selection = if copy { tl.duplicate(&refs, dt, dv, da) } else { tl.move_clips(&refs, dt, dv, da) };
                     if self.selection.is_empty() {
                         self.selection = refs.clone(); // not dragged anywhere yet
@@ -1322,7 +1362,7 @@ impl App {
                     self.timeline = tl;
                     ui.ctx().set_cursor_icon(if copy { CursorIcon::Copy } else { CursorIcon::Grabbing });
                 }
-                self.drag = Some(Drag::Move { grab, from, refs, half, before });
+                self.drag = Some(Drag::Move { grab, from, refs, half, lanes, before });
             }
             (Some(Drag::Move { half: Some(r), before, .. }), _) if self.timeline == before => {
                 self.timeline.solo.0 = true;
@@ -1615,9 +1655,9 @@ impl App {
         // The menu is for the marker at the playhead: go to the one that was clicked.
         if resp.secondary_clicked()
             && let Some(p) = hover.filter(|p| p.y < ruler.bottom() && p.x >= x0)
-            && let Some(m) = self.timeline.markers.iter().find(|m| (to_x(m.t) - p.x).abs() <= 6.0)
+            && let Some((i, _)) = marker_at(&self.timeline, pos2(p.x, ruler.top()))
         {
-            self.timeline_mon.seek(&self.audio, m.t);
+            self.timeline_mon.seek(&self.audio, self.timeline.markers[i].t);
         }
         resp.context_menu(|ui| self.timeline_menu(ui));
 
@@ -1982,25 +2022,44 @@ impl App {
             painter.rect(b, 0.0, Color32::from_rgba_unmultiplied(232, 128, 56, 30), Stroke::new(1.0, ACCENT), StrokeKind::Inside);
         }
 
-        // Pointer feedback: trim cursor on edges, blade line.
-        if let Some(p) = hover.filter(|p| p.x > x0 && p.y > ruler.bottom() && self.drag.is_none())
-            && let Some(row) = row_at(p.y).filter(|r| !locked(&self.timeline, r))
-        {
-            match (self.tool, hit(&self.timeline, row.kind, row.track, p.x, grab, to_x)) {
-                (Tool::Select, _) if transition_at(&self.timeline, p).is_some_and(|c| !c.1) => {}
-                (Tool::Trim | Tool::Select, Hit::Edge(r, left)) => ui.ctx().set_cursor_icon(match trim_how(&self.timeline, r, left, p.x) {
-                    How::Roll => CursorIcon::ResizeColumn,
-                    How::Plain => CursorIcon::ResizeHorizontal,
-                    How::Ripple if left => CursorIcon::ResizeEast,
-                    How::Ripple => CursorIcon::ResizeWest,
-                }),
-                (Tool::Trim, Hit::Body(_)) => ui.ctx().set_cursor_icon(if on_name(row, p.y) { CursorIcon::Move } else { CursorIcon::Grab }),
-                (Tool::Blade, Hit::Body(_) | Hit::Edge(..)) => {
-                    let x = to_x(fps.snap(to_t(p.x)));
-                    within(row).line_segment([pos2(x, row.rect.top()), pos2(x, row.rect.bottom())], Stroke::new(1.0, Color32::WHITE));
-                    ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        // Pointer feedback: what a press would take (in the order it looks), the blade's line. Also until a drag has begun to move.
+        let waiting = !self.drag_moved && matches!(self.drag, Some(Drag::Trim { .. } | Drag::Fade { .. } | Drag::Cut { .. } | Drag::Marker { .. }));
+        if let Some(p) = hover.filter(|p| p.x >= x0 && (self.drag.is_none() || waiting)) {
+            let alt = ui.input(|i| i.modifiers.alt);
+            let icon = if p.y < ruler.bottom() {
+                match marker_at(&self.timeline, p) {
+                    _ if on_head(self.timeline_mon.playhead, p) && !alt && !waiting => Some(CursorIcon::ResizeHorizontal),
+                    Some((_, end)) => Some(if end || alt { CursorIcon::ResizeHorizontal } else { CursorIcon::Grab }),
+                    None => None,
                 }
-                _ => {}
+            } else if let Some(row) = row_at(p.y).filter(|r| !locked(&self.timeline, r)) {
+                let key = selecting && !ctrl && on_volume(&self.timeline, p).is_some_and(|v| v.point);
+                match (self.tool, hit(&self.timeline, row.kind, row.track, p.x, grab, to_x)) {
+                    (Tool::Blade, Hit::Body(_) | Hit::Edge(..)) => {
+                        let x = to_x(fps.snap(to_t(p.x)));
+                        within(row).line_segment([pos2(x, row.rect.top()), pos2(x, row.rect.bottom())], Stroke::new(1.0, Color32::WHITE));
+                        Some(CursorIcon::Crosshair)
+                    }
+                    (Tool::Blade, _) => None,
+                    _ if key => None, // has its own already
+                    (_, h) => match (transition_at(&self.timeline, p), h) {
+                        (Some((_, edge)), _) => Some(if edge { CursorIcon::ResizeHorizontal } else { CursorIcon::Default }),
+                        _ if fade_at(&self.timeline, p).is_some() => Some(CursorIcon::ResizeHorizontal),
+                        (_, Hit::Edge(r, left)) => Some(match trim_how(&self.timeline, r, left, p.x) {
+                            How::Roll => CursorIcon::ResizeColumn,
+                            How::Plain => CursorIcon::ResizeHorizontal,
+                            How::Ripple if left => CursorIcon::ResizeEast,
+                            How::Ripple => CursorIcon::ResizeWest,
+                        }),
+                        (_, Hit::Body(_)) if trimming => Some(if on_name(row, p.y) { CursorIcon::Move } else { CursorIcon::Grab }),
+                        _ => None,
+                    },
+                }
+            } else {
+                None
+            };
+            if let Some(icon) = icon {
+                ui.ctx().set_cursor_icon(icon);
             }
         }
 
@@ -2204,9 +2263,8 @@ impl App {
                 painter.vline(end, ruler.top() + 2.0..=ruler.top() + 11.0, Stroke::new(1.5, palette(m.color)));
             }
             if x >= x0 {
-                let tip = vec![pos2(x - 5.0, ruler.top() + 2.0), pos2(x + 5.0, ruler.top() + 2.0), pos2(x, ruler.top() + 10.0)];
-                painter.add(egui::Shape::convex_polygon(tip, palette(m.color), Stroke::NONE));
-                let spot = ui.interact(Rect::from_center_size(pos2(x, ruler.top() + 6.0), vec2(12.0, 12.0)), ui.make_persistent_id(("marker", i)), Sense::hover());
+                paint_marker(&painter, x, ruler.top(), m.color);
+                let spot = ui.interact(Rect::from_center_size(pos2(x, ruler.top() + 6.0), vec2(2.0 * MARKER, 12.0)), ui.make_persistent_id(("marker", i)), Sense::hover());
                 let text = if m.note.is_empty() { m.name.clone() } else { format!("{}\n{}", m.name, m.note) };
                 spot.on_hover_text(format!("{text}\n(drag to move, Alt+drag for a length, double-click to edit)"));
             }
@@ -2214,7 +2272,7 @@ impl App {
         // Double-click a marker to name it, note it and colour it.
         if resp.double_clicked()
             && let Some(p) = hover.filter(|p| p.y < ruler.bottom())
-            && let Some(i) = self.timeline.markers.iter().position(|m| (to_x(m.t) - p.x).abs() <= 6.0)
+            && let Some((i, _)) = marker_at(&self.timeline, pos2(p.x, ruler.top()))
         {
             self.edit_marker(i);
         }
@@ -2501,6 +2559,10 @@ impl App {
         }
         if ui.add_enabled(!self.clip_board.is_empty(), egui::Button::new("Paste Attributes…").shortcut_text(self.keymap.label("paste_attributes"))).on_hover_text("Pick which settings of the copied clip these get").clicked() {
             self.ask_attributes();
+        }
+        let refs = self.comp_clips();
+        if !refs.is_empty() {
+            self.comp_menu(ui, &refs);
         }
         ui.separator();
         if ui.add_enabled(self.selection.len() > 1, egui::Button::new("Link Clips")).clicked() {

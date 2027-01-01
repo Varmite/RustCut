@@ -130,6 +130,8 @@ struct Axis {
     now: i64,
     fps: Fps,
     rect: Rect,
+    /// The timeline's markers over the clip, with their colours.
+    markers: Vec<(i64, u8)>,
 }
 
 impl Axis {
@@ -147,6 +149,12 @@ impl Axis {
     }
     fn shows(&self, t: i64) -> bool {
         (self.t0..=self.t1).contains(&t)
+    }
+    fn paint_markers(&self, p: &egui::Painter, top: f32) {
+        for &(t, color) in self.markers.iter().filter(|m| self.shows(m.0)) {
+            p.vline(self.x(t), top..=self.rect.bottom(), Stroke::new(1.0, super::edit::palette(color).gamma_multiply(0.45)));
+            super::edit::paint_marker(p, self.x(t), top, color);
+        }
     }
     fn paint(&self, p: &egui::Painter) {
         let x = self.x(self.now);
@@ -257,7 +265,7 @@ impl App {
         let (from, to) = self.key_view.filter(|v| v.0 == r).map_or((0.0, 1.0), |v| (v.1, v.2));
         let at = |k: f64| a + (k * (b - a) as f64) as i64;
         let (t0, t1) = (at(from), at(to));
-        Some(Axis { clip: (a, b), t0, t1, now: fps.snap(self.clip_time(r)), fps, rect })
+        Some(Axis { clip: (a, b), t0, t1, now: fps.snap(self.clip_time(r)), fps, rect, markers: self.timeline.markers.iter().filter(|m| (c.start..c.end()).contains(&m.t)).map(|m| (c.look_at(m.t), m.color)).collect() })
     }
 
     /// Move the timeline playhead to clip source time `t`.
@@ -464,6 +472,7 @@ impl App {
         if rows.iter().all(|r| r.1.is_none()) {
             p.text(axis.rect.center(), Align2::CENTER_CENTER, "Click ◇ beside a value in the Inspector to animate it", FontId::proportional(12.0), Color32::from_gray(110));
         }
+        axis.paint_markers(&p, full.top());
         const ROW: f32 = 20.0;
         let wheel = if bg.contains_pointer() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
         self.key_scroll = (self.key_scroll - wheel).clamp(0.0, (rows.len() as f32 * ROW + 8.0 - full.height()).max(0.0));
@@ -488,7 +497,7 @@ impl App {
                 if !axis.rect.expand(6.0).contains(c) {
                     continue;
                 }
-                let resp = ui.interact(Rect::from_center_size(c, vec2(12.0, 12.0)), ui.make_persistent_id(("key", *id, &lane_names, t)), Sense::click_and_drag());
+                let resp = ui.interact(Rect::from_center_size(c, vec2(12.0, 12.0)), ui.make_persistent_id(("key", *id, &lane_names, t)), Sense::click_and_drag()).on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
                 let key = (*id, lane_names.clone(), t);
                 if band.is_some_and(|b| b.contains(c)) && !self.key_sel.contains(&key) {
                     self.key_sel.push(key.clone());
@@ -687,6 +696,7 @@ impl App {
         let small = FontId::proportional(10.5);
         frames.iter().for_each(|(x, n)| _ = p.text(pos2(x + 4.0, area.top() + 10.0), Align2::LEFT_CENTER, n, small.clone(), Color32::from_rgb(116, 118, 124)));
         values.iter().filter(|v| v.0 > plot.top() + 6.0).for_each(|(y, v)| _ = p.text(pos2(area.left() + 8.0, y - 7.0), Align2::LEFT_CENTER, v, small.clone(), Color32::from_rgb(116, 118, 124)));
+        axis.paint_markers(&inside, area.top() + 1.0);
         let x = axis.x(axis.now);
         inside.vline(x, area.y_range(), Stroke::new(2.0, Color32::from_rgb(78, 28, 25)));
         inside.add(egui::Shape::convex_polygon([(-6.5, 1.0), (6.5, 1.0), (6.5, 7.5), (0.0, 14.0), (-6.5, 7.5)].map(|(dx, dy)| pos2(x + dx, area.top() + dy)).to_vec(), ACCENT, Stroke::NONE));
@@ -706,7 +716,7 @@ impl App {
                 if band.is_some_and(|b| b.contains(c)) && !self.key_sel.contains(&this) {
                     self.key_sel.push(this.clone());
                 }
-                let resp = ui.interact(Rect::from_center_size(c, vec2(12.0, 12.0)), ui.make_persistent_id(("spline-key", id, k.as_str(), key.t)), Sense::click_and_drag());
+                let resp = ui.interact(Rect::from_center_size(c, vec2(12.0, 12.0)), ui.make_persistent_id(("spline-key", id, k.as_str(), key.t)), Sense::click_and_drag()).on_hover_and_drag_cursor(egui::CursorIcon::Move);
                 let on = self.key_sel.contains(&this) || resp.hovered();
                 hollow(&p, c, if on { 6.0 } else { 5.0 }, if on { Color32::WHITE } else { lit(k) });
                 self.press_key(ui, &resp, comp, this, key.v, Some((lo, hi)));
@@ -724,7 +734,7 @@ impl App {
             for side in 0..2 {
                 let Some(h) = c.handle(i, side) else { continue };
                 let at = pos2(from.x + h[0] * per, y(c.keys[i].v + h[1]));
-                let resp = ui.interact(Rect::from_center_size(at, vec2(14.0, 14.0)).intersect(plot.expand(4.0)), ui.make_persistent_id(("spline-handle", id, &names[0], *t, side)), Sense::drag()).on_hover_text("Pull to shape the curve. Hold Alt to pull this side by itself.");
+                let resp = ui.interact(Rect::from_center_size(at, vec2(14.0, 14.0)).intersect(plot.expand(4.0)), ui.make_persistent_id(("spline-handle", id, &names[0], *t, side)), Sense::drag()).on_hover_and_drag_cursor(egui::CursorIcon::Move).on_hover_text("Pull to shape the curve. Hold Alt to pull this side by itself.");
                 let on = resp.hovered() || self.handle_drag.as_ref().is_some_and(|d| (&d.name, d.key, d.side) == (&names[0], i, side));
                 let (near, line) = (from.lerp(at, 0.25), Stroke::new(1.0, lit(&names[0])));
                 p.extend(egui::Shape::dashed_line(&[near, from], line, 3.0, 4.0));

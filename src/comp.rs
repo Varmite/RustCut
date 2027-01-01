@@ -751,7 +751,7 @@ impl Shape {
     }
 
     /// White, with the shape's coverage as alpha.
-    fn render(&self, w: usize, h: usize, ellipse: bool) -> Img {
+    pub(crate) fn render(&self, w: usize, h: usize, ellipse: bool) -> Img {
         let mut out = Img::new(w, h);
         let cover = self.coverage(w, h, ellipse);
         par_rows(&mut out.px, w, |y, row| row.iter_mut().enumerate().for_each(|(x, p)| *p = [cover(x, y); 4]));
@@ -1247,8 +1247,8 @@ impl Op {
 
     pub fn inputs(&self) -> &'static [&'static str] {
         match self {
-            Op::MediaIn | Op::Clip { .. } | Op::Background { .. } | Op::Gradient { .. } | Op::Text(_) => &[],
-            Op::Rectangle(_) | Op::Ellipse(_) | Op::Polygon(_) => &["Mask"],
+            Op::Background { .. } | Op::Gradient { .. } | Op::Text(_) => &[],
+            Op::MediaIn | Op::Clip { .. } | Op::Rectangle(_) | Op::Ellipse(_) | Op::Polygon(_) => &["Mask"],
             Op::Fx(f) => if f.spec().is_some_and(|s| s.group == Group::Generator) { &[] } else { &["Input", "Mask"] },
             Op::Invert | Op::Sharpen { .. } | Op::Glow { .. } | Op::Vignette { .. } | Op::Grain { .. } => &["Input", "Mask"],
             Op::ChromaKey { .. } | Op::LumaKey { .. } | Op::Smart(_) => &["Input"],
@@ -1259,6 +1259,11 @@ impl Op {
             Op::Blur { .. } | Op::ColorCorrect { .. } => &["Input", "Mask"],
             Op::Tracker(_) | Op::PlanarTracker(_) => &["Background", "Foreground"],
         }
+    }
+
+    /// Makes a picture without being given one. A Media In takes a mask all the same, so its first input isn't its picture.
+    pub fn is_source(&self) -> bool {
+        self.inputs().is_empty() || matches!(self, Op::MediaIn | Op::Clip { .. })
     }
 
     /// Moves something, so it can have motion blur.
@@ -1690,6 +1695,11 @@ impl Node {
         matches!(self.op, Op::Stretch { .. } | Op::ColorCorrect { .. } | Op::ColorSpace(_) | Op::Invert) && self.inputs.iter().skip(1).all(Option::is_none)
     }
 
+    /// The clip's own frame, with no mask on it.
+    fn is_bare(&self) -> bool {
+        self.op == Op::MediaIn && self.inputs.iter().all(Option::is_none)
+    }
+
     /// Take over what an edit changed in another clip's Inspector (`was` to `now`), and leave the rest as it is.
     /// `k`: how much wider and higher that clip is than this one, so a move or crop is as many pixels here.
     pub fn follow(&mut self, t: i64, was: &Op, now: &Op, k: [f32; 2]) {
@@ -1879,7 +1889,7 @@ impl Comp {
     /// Take a node out of its chain but keep it: what it fed takes what fed its first input. Its other inputs
     /// (a foreground, a mask) stay on it.
     pub fn detach(&mut self, id: u32) {
-        let fed = self.node_mut(id).and_then(|n| n.inputs.first_mut()?.take());
+        let fed = self.node_mut(id).filter(|n| !n.op.is_source()).and_then(|n| n.inputs.first_mut()?.take());
         for n in &mut self.nodes {
             n.inputs.iter_mut().filter(|i| **i == Some(id)).for_each(|i| *i = fed);
         }
@@ -1887,7 +1897,7 @@ impl Comp {
 
     /// Whether a node can go into a wire that comes from `src`: a mask shape only into another mask's.
     pub fn fits_wire(&self, id: u32, src: u32) -> bool {
-        self.node(id).is_some_and(|n| !n.inputs.is_empty()) && (!self.is_shape(id) || self.is_shape(src))
+        self.node(id).is_some_and(|n| !n.op.is_source()) && (!self.is_shape(id) || self.is_shape(src))
     }
 
     /// Put a detached node into the wire that runs from `src` to input `k` of `to`. False if it can't go there.
@@ -2062,7 +2072,7 @@ impl Comp {
         let mut at = self.output();
         while let Some(n) = at.and_then(|id| self.node(id)).filter(|_| out.len() < 64) {
             out.push(n.id);
-            at = n.inputs.first().copied().flatten();
+            at = n.inputs.first().copied().flatten().filter(|_| !n.op.is_source());
         }
         out.reverse();
         out
@@ -2097,7 +2107,7 @@ impl Comp {
                 return input(0);
             }
             match &n.op {
-                Op::MediaIn => true,
+                Op::MediaIn => n.is_bare(),
                 Op::MediaOut | Op::Merge { .. } | Op::Blur { .. } | Op::ColorCorrect { .. } | Op::Invert | Op::Sharpen { .. } | Op::Glow { .. } | Op::Vignette { .. } | Op::Grain { .. } | Op::ColorSpace(_) | Op::Stretch { .. } | Op::Trails { .. } => input(0),
                 Op::Dissolve { .. } => input(0) && input(1),
                 Op::Inspector(f) => f.is_still() && n.anim.is_empty() && input(0),
@@ -2133,11 +2143,11 @@ impl Comp {
     pub fn is_passthrough(&self, target: Option<u32>) -> bool {
         let Some(n) = target.or(self.output()).and_then(|id| self.node(id)) else { return true };
         match n.op {
-            Op::MediaIn => true,
+            Op::MediaIn => n.is_bare(),
             // An untouched Inspector node changes nothing either.
             Op::MediaOut => n.inputs[0].and_then(|i| self.node(i)).is_some_and(|m| match &m.op {
-                Op::MediaIn => true,
-                Op::Inspector(f) => f.is_still() && m.anim.is_empty() && m.inputs[0].and_then(|i| self.node(i)).is_some_and(|s| s.op == Op::MediaIn),
+                Op::MediaIn => m.is_bare(),
+                Op::Inspector(f) => f.is_still() && m.anim.is_empty() && m.inputs[0].and_then(|i| self.node(i)).is_some_and(Node::is_bare),
                 _ => false,
             }),
             _ => false,
@@ -2282,6 +2292,8 @@ impl Comp {
         if !out.contains(&need) {
             out.push(need);
         }
+        // Its mask may be made from a picture too.
+        n.inputs.iter().flatten().for_each(|&i| self.ask(i, at, pair, out, seen, depth + 1));
     }
 
     /// Whether a Time Stretcher makes pictures between the frames of its input `i`. After another one there are none: that
@@ -2295,7 +2307,7 @@ impl Comp {
     pub fn render_with(&self, (w, h): (usize, usize), pics: Vec<Pic>, now: i64, t: i64, target: Option<u32>) -> Img {
         let Some(id) = self.shown_by(target) else { return pics.into_iter().next().map_or_else(|| Img::new(w, h), |p| Rc::unwrap_or_clone(p.img.img(w, h))) };
         let mut given = Given { w, h, pics };
-        let mut done = self.pictures(&given, id, now, false, false);
+        let mut done = self.pictures(&given, id, now, false, false, t);
         if let Some(d) = done.get_mut(&id) {
             d.1 += 1;
         }
@@ -2379,7 +2391,7 @@ impl Comp {
         while steps.len() < 64 {
             let n = self.node(id)?;
             match &n.op {
-                Op::MediaIn => break,
+                Op::MediaIn if n.is_bare() => break,
                 _ if n.off => {}
                 Op::MediaOut => {}
                 // A shutter only matters while something moves.
@@ -2430,8 +2442,9 @@ impl Comp {
         Some(out)
     }
 
-    /// The pictures of the Media Ins behind node `id` at `at`; `second`: the frames after those.
-    fn pictures(&self, given: &Given, id: u32, at: i64, pair: bool, second: bool) -> Done {
+    /// The pictures of the Media Ins behind node `id` at `at`, cut out by their masks as they are at `t`; `second`: the
+    /// frames after those.
+    fn pictures(&self, given: &Given, id: u32, at: i64, pair: bool, second: bool, t: i64) -> Done {
         let of = |node: Option<u32>| {
             let mut all = given.pics.iter().filter(move |p| p.node == node);
             // A clip that isn't from a file (titles, adjustment clips) looks the same at any time.
@@ -2444,7 +2457,12 @@ impl Comp {
                 _ => None,
             }?;
             let img = p.next.as_ref().filter(|_| second).map_or(&p.img, |n| &n.0);
-            Some((n.id, (img.img(given.w, given.h), self.uses(n.id))))
+            let mut img = img.img(given.w, given.h);
+            if let Some(i) = n.inputs.first().copied().flatten().filter(|&i| self.gives(i, 0)) {
+                let mask = self.eval(i, given, t, &mut self.pictures(given, i, at, pair, second, t), 0);
+                img = Rc::new(masked(&Img::new(given.w, given.h), Rc::unwrap_or_clone(img), Some(&mask)));
+            }
+            Some((n.id, (img, self.uses(n.id))))
         }).collect()
     }
 
@@ -2452,12 +2470,12 @@ impl Comp {
     fn stretched(&self, node: &Node, given: &Given, t: i64, depth: usize) -> Img {
         let (Some(i), Op::Stretch { fill, .. }) = (node.inputs[0].filter(|&i| self.gives(i, 0)), &node.op) else { return Img::new(given.w, given.h) };
         let (at, pair) = (self.moment(node, t), self.fills(node, i));
-        let get = |t: i64, second: bool| self.eval(i, given, t, &mut self.pictures(given, i, at, pair, second), depth + 1);
+        let get = |t: i64, second: bool| self.eval(i, given, t, &mut self.pictures(given, i, at, pair, second, t), depth + 1);
         // shortcut: files with other frame rates than the clip's own go by its frames; pair them one by one if that's seen.
         let pic = self.fed(given, i, at, pair);
         // Straight from the file: no need to turn both frames into numbers first.
         if let Some(Pic { img: Source::Raw(a), next: Some((Source::Raw(b), _, k)), .. }) = pic
-            && self.node(i).is_some_and(|n| matches!(n.op, Op::MediaIn | Op::Clip { .. }))
+            && self.node(i).is_some_and(|n| matches!(n.op, Op::MediaIn | Op::Clip { .. }) && n.inputs.iter().all(Option::is_none))
             && [a, b].iter().all(|f| (f.width, f.height) == (given.w, given.h))
         {
             return flow::between(*a, *b, *k, *fill);
@@ -2483,7 +2501,7 @@ impl Comp {
         for (k, m) in past(op, t).enumerate() {
             // Its look goes by that frame's own start, as it did when it was the newest.
             let start = self.fed(given, i, m, false).map_or(m, |p| p.start);
-            let img = self.eval(i, given, start, &mut self.pictures(given, i, m, false, false), depth + 1);
+            let img = self.eval(i, given, start, &mut self.pictures(given, i, m, false, false, start), depth + 1);
             let (s, px) = (strength.clamp(0.0, 1.0).powi(k as i32), &img.px);
             par_rows(&mut out.px, w, |y, row| {
                 for (o, p) in row.iter_mut().zip(&px[y * w..]) {
@@ -2556,7 +2574,7 @@ impl Comp {
     /// Whether anything comes out of a node. A generator or mask that's switched off counts as unplugged: no
     /// foreground, no mask.
     fn gives(&self, id: u32, depth: usize) -> bool {
-        self.node(id).is_none_or(|n| !n.off || depth < 64 && n.inputs.first().copied().flatten().is_some_and(|i| self.gives(i, depth + 1)))
+        self.node(id).is_none_or(|n| !n.off || depth < 64 && !n.op.is_source() && n.inputs.first().copied().flatten().is_some_and(|i| self.gives(i, depth + 1)))
     }
 
     fn eval(&self, id: u32, given: &Given, t: i64, done: &mut Done, depth: usize) -> Rc<Img> {
@@ -2581,8 +2599,8 @@ impl Comp {
         let take = || first.map_or_else(blank, Rc::unwrap_or_clone);
         let op = node.op_at(t);
         let out = match &*op {
-            _ if node.off => take(),
             Op::MediaIn | Op::Clip { .. } => blank(), // `render_with` put it in `done`
+            _ if node.off => take(),
             Op::MediaOut => take(),
             Op::Stretch { .. } => self.stretched(node, given, t, depth),
             Op::Trails { .. } => self.trails(node, &op, given, t, depth),
@@ -2921,6 +2939,56 @@ mod tests {
     }
 
     /// Wide blurs are made on a smaller picture; nobody can tell.
+    /// A mask on a Media In cuts the picture out before anything else, wherever it goes from there.
+    #[test]
+    fn media_ins_take_a_mask() {
+        let (w, h) = (64, 36);
+        let red = || Img { w, h, px: vec![[1.0, 0.0, 0.0, 1.0]; w * h] };
+        let mut c = Comp::new();
+        let (media, out) = (c.nodes[0].id, c.output().unwrap());
+        let mask = c.add(Op::Rectangle(Shape { size: [0.5, 0.5], ..Default::default() }), [0.0; 2]);
+        assert_eq!(c.best_input(mask, media), Some(0));
+        assert!(c.is_opaque() && c.is_passthrough(None) && c.lay((w, h), 0, None).is_some());
+        assert!(c.connect(mask, media, 0));
+        assert!(!c.is_opaque() && !c.is_passthrough(None) && !c.is_passthrough(Some(media)) && c.lay((w, h), 0, None).is_none());
+        assert_eq!(c.chain(), [media, out], "the mask isn't a step of the picture");
+        let ends = |c: &Comp| { let i = c.render(red(), 0, None); (i.px[0], i.px[h / 2 * w + w / 2]) };
+        let cut = ([0.0; 4], [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(ends(&c), cut);
+        // Taken by two nodes it's cut out once for both.
+        let m = c.merge_over(media, media);
+        c.connect(media, m, 0);
+        c.connect(media, m, 1);
+        assert_eq!(ends(&c), cut);
+        // Behind a Time Stretcher too. A mask that's off is none.
+        let mut s = Comp::new();
+        let (media, out) = (s.nodes[0].id, s.output().unwrap());
+        let mask = s.add(Op::Rectangle(Shape { size: [0.5, 0.5], ..Default::default() }), [0.0; 2]);
+        s.connect(mask, media, 0);
+        let st = s.add(Op::Stretch { frame: 0.0, fill: Fill::Flow, count: None }, [0.0; 2]);
+        s.connect(media, st, 0);
+        s.connect(st, out, 0);
+        s.settle((0, crate::timeline::SEC), false, Fps(30, 1));
+        assert_eq!(ends(&s), cut);
+        s.node_mut(mask).unwrap().off = true;
+        assert_eq!(ends(&s).0, [1.0, 0.0, 0.0, 1.0]);
+        // Another file's node works alike, needs what its mask is made from, and gives nothing of its mask when it's off or goes.
+        let mut c = Comp::new();
+        let out = c.output().unwrap();
+        let own = c.nodes[0].id;
+        let file = c.add(Op::Clip { path: "b.mp4".into(), shift: 0 }, [0.0; 2]);
+        let key = c.add(Op::LumaKey { low: 0.1, high: 0.2, invert: false }, [0.0; 2]);
+        c.connect(own, key, 0);
+        c.connect(key, file, 0);
+        c.connect(file, out, 0);
+        assert_eq!(c.needs(None, 0).len(), 2);
+        assert!(!c.fits_wire(file, own));
+        c.node_mut(file).unwrap().off = true;
+        assert_eq!(ends(&c).1, [0.0; 4]);
+        c.remove(file);
+        assert_eq!(c.node(out).unwrap().inputs[0], None);
+    }
+
     #[test]
     fn wide_blurs_look_like_exact_ones() {
         for (w, h) in [(320, 180), (199, 149)] {

@@ -160,7 +160,7 @@ fn jog_wheel(ui: &mut egui::Ui, id: &str, v: &mut f32, lim: f32, width: f32) {
     if resp.double_clicked() {
         *v = 0.0;
     }
-    resp.on_hover_text(format!("{id} master: drag sideways (Shift for fine), double-click to reset"));
+    resp.on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text(format!("{id} master: drag sideways (Shift for fine), double-click to reset"));
 }
 
 /// A colour wheel: drag anywhere in it and the puck moves as far as the pointer does. Shift: it jumps to the
@@ -399,6 +399,9 @@ fn curves_ui(ui: &mut egui::Ui, pts: &mut Vec<[f32; 2]>, color: Color32, size: e
     p.add(egui::Shape::line(line, Stroke::new(1.3, color)));
     let hover = resp.hover_pos();
     let hot = held.or_else(|| hover.and_then(|s| near(s, pts)));
+    if hot.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+    }
     for (i, q) in pts.iter().enumerate() {
         let r = if hot == Some(i) { 6.0 } else { 4.5 };
         p.circle(to_s(*q), r, if hot == Some(i) { color } else { Color32::from_gray(20) }, Stroke::new(1.5, color));
@@ -706,6 +709,9 @@ impl App {
                     p.rect_stroke(r, 0.0, Stroke::new(1.0, ACCENT), StrokeKind::Outside);
                 }
             }
+        }
+        for m in self.timeline.markers.iter().filter(|m| m.t <= dur) {
+            super::edit::paint_marker(&p, x(m.t), rect.top() + 2.0, m.color);
         }
         let head = x(self.timeline_mon.playhead.min(dur));
         super::edit::paint_playhead(&p, head, rect.top() + 2.0, rect.top() + 40.0 + 13.0 * rows.saturating_sub(1) as f32);
@@ -1214,6 +1220,7 @@ impl App {
                         self.pick_strip(r, current, m);
                     }
                     if !grading {
+                        resp.context_menu(|ui| self.comp_menu(ui, &[r]));
                         resp.on_hover_text(name);
                         continue;
                     }

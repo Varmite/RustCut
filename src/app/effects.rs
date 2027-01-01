@@ -29,6 +29,8 @@ pub enum What {
     Title(fn(i64) -> Comp),
     Generator(Op),
     Adjustment,
+    /// A clip with an empty composition, to be built on the Compose page.
+    Composition,
 }
 
 pub struct Item {
@@ -50,7 +52,7 @@ impl Item {
 
     /// Makes a clip of its own, rather than changing one.
     pub fn is_clip(&self) -> bool {
-        matches!(self.what, What::Title(_) | What::Generator(_) | What::Adjustment)
+        matches!(self.what, What::Title(_) | What::Generator(_) | What::Adjustment | What::Composition)
     }
 
     pub fn is_transition(&self) -> bool {
@@ -62,6 +64,7 @@ impl Item {
         match &self.what {
             What::Title(f) => Some(f(len)),
             What::Generator(op) => Some(layers(vec![(op.clone(), vec![])])),
+            What::Composition => Some(layers(vec![])),
             _ => None,
         }
     }
@@ -74,6 +77,7 @@ pub fn library() -> &'static [Item] {
     static ALL: LazyLock<Vec<Item>> = LazyLock::new(|| {
         let mut out: Vec<Item> = TITLES.iter().map(|(cat, name, f)| Item { name, section: "Titles", cat, what: What::Title(*f) }).collect();
         out.push(Item { name: "Adjustment Clip", section: "Effects", cat: "Adjustment", what: What::Adjustment });
+        out.push(Item { name: "Mini Composition", section: "Effects", cat: "Adjustment", what: What::Composition });
         for (cat, op) in Op::catalog() {
             // Compose nodes that make sense on their own; the rest need wiring up there.
             match &op {
@@ -275,6 +279,13 @@ fn preview(item: &Item, k: f32) -> Option<Img> {
             for (i, p) in out.px.iter_mut().enumerate().filter(|(i, _)| (i % day.w) > day.w / 4 && (i % day.w) < day.w * 3 / 4 && (i / day.w) > day.h / 5 && (i / day.w) < day.h * 4 / 5) {
                 *p = changed.px[i];
             }
+            out
+        }
+        // What one could hold: a shape of its own over the clips below.
+        What::Composition => {
+            let disc = crate::comp::Shape { size: [0.5, 0.5], ..Default::default() }.render(day.w, day.h, true);
+            let mut out = day.clone();
+            out.px.iter_mut().zip(&disc.px).for_each(|(p, d)| *p = std::array::from_fn(|c| p[c] + ([0.95, 0.55, 0.25, 1.0][c] - p[c]) * d[3]));
             out
         }
         What::Title(_) | What::Generator(_) => {
@@ -559,6 +570,7 @@ impl App {
             What::Transition | What::SoundTransition => "Drag onto a cut or a clip's end. Double-click: the edit nearest the playhead",
             What::Filter(_) | What::Sound => "Drag onto a clip. Double-click: the selected clips, or the one at the playhead",
             What::Adjustment => "Drag above other clips: effects and grades on it change everything below. Double-click: at the playhead",
+            What::Composition => "An empty clip to build on the Compose page. Drag onto a video track. Double-click: at the playhead, above everything there",
             _ => "Drag onto a video track. Double-click: at the playhead, above everything there",
         };
         if item.is_transition() {
@@ -926,7 +938,7 @@ impl App {
     pub(super) fn effects_inspector(&mut self, ui: &mut egui::Ui, r: ClipRef) {
         let comp = self.comp_of(r);
         let chain = comp.chain();
-        let drawn: Vec<u32> = comp.nodes.iter().filter(|n| n.inputs.is_empty() && !matches!(n.op, Op::MediaIn | Op::Rectangle(_) | Op::Ellipse(_) | Op::Polygon(_))).map(|n| n.id).collect();
+        let drawn: Vec<u32> = comp.nodes.iter().filter(|n| n.op.is_source() && n.op != Op::MediaIn).map(|n| n.id).collect();
         for (i, &id) in drawn.iter().rev().enumerate() {
             let name = comp.node(id).map_or_else(String::new, |n| match &n.op {
                 Op::Text(t) => format!("Text: {}", t.text.lines().next().unwrap_or("").chars().take(24).collect::<String>()),

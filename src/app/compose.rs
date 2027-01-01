@@ -116,11 +116,16 @@ pub(super) fn add_node(comp: &mut Comp, op: Op, sel: Option<u32>, pos: [f32; 2])
 fn wire_in(comp: &mut Comp, id: u32, sel: Option<u32>) {
     let Some(op) = comp.node(id).map(|n| n.op.clone()) else { return };
     let shape = matches!(op, Op::Rectangle(_) | Op::Ellipse(_) | Op::Polygon(_));
+    // The first node of an empty composition (Mini Composition) goes straight to Media Out.
+    if let Some(out) = comp.output().filter(|&o| !shape && sel.is_none_or(|s| s == o) && comp.nodes.len() == 2 && comp.node(o).is_some_and(|n| n.inputs[0].is_none())) {
+        comp.connect(id, out, 0);
+        return;
+    }
     let sel = sel.and_then(|s| comp.node(s)).and_then(|n| if n.op == Op::MediaOut && !shape { n.inputs[0] } else { Some(n.id) });
     let mask = |n: &Node| n.op.inputs().iter().position(|i| *i == "Mask").filter(|&k| n.inputs[k].is_none());
-    let to = sel.filter(|&s| if shape { comp.node(s).and_then(mask).is_some() } else { !op.inputs().is_empty() || !comp.is_shape(s) });
+    let to = sel.filter(|&s| if shape { comp.node(s).and_then(mask).is_some() } else { !op.is_source() || !comp.is_shape(s) });
     let Some(n) = to.and_then(|s| comp.node(s)) else { return };
-    let (s, mask, generator) = (n.id, mask(n), op.inputs().is_empty());
+    let (s, mask, generator) = (n.id, mask(n), op.is_source());
     // The Edit page's crop and position come last: the new node works on the picture before them.
     let before = n.inputs.first().copied().flatten().filter(|_| matches!(n.op, Op::Inspector(_)));
     let at = comp.free_spot(id, [snap(n.pos[0] + if generator { 0.0 } else { 24.0 }), snap(n.pos[1] + 72.0)]);
@@ -353,6 +358,9 @@ impl App {
             for f in (0..frames).step_by(step as usize) {
                 p.vline(x(f), bar.bottom() - 9.0..=bar.bottom() - 1.0, Stroke::new(1.0, Color32::from_gray(90)));
                 p.text(pos2(x(f) + 3.0, bar.top() + 10.0), Align2::LEFT_CENTER, f, FontId::proportional(10.0), Color32::from_gray(140));
+            }
+            for m in self.timeline.markers.iter().filter(|m| (start..start + fps.time_of(frames)).contains(&m.t)) {
+                super::edit::paint_marker(&p, x(fps.frame_of(m.t - start)), bar.top(), m.color);
             }
             p.vline(x(now), bar.y_range(), Stroke::new(2.0, super::edit::PLAYHEAD));
             if let Some(q) = resp.interact_pointer_pos().filter(|_| resp.is_pointer_button_down_on()) {
@@ -654,7 +662,8 @@ impl App {
         }
         if let Some(src) = self.comp_wire {
             // On an output (or a node that has only that), the picture is laid over that node with a new Merge.
-            let onto = pointer.filter(|_| !comp.is_shape(src)).and_then(|p| comp.nodes.iter().rev().find(|n| n.id != src && n.op != Op::MediaOut && !comp.is_shape(n.id) && (out_port(n).distance(p) < 10.0 || n.inputs.is_empty() && node_rect(n).contains(p)))).map(|n| n.id);
+            let at_input = |n: &Node, p: Pos2| (0..n.inputs.len()).any(|k| in_port(n, k).distance(p) < 8.0);
+            let onto = pointer.filter(|_| !comp.is_shape(src)).and_then(|p| comp.nodes.iter().rev().find(|n| n.id != src && n.op != Op::MediaOut && !comp.is_shape(n.id) && (out_port(n).distance(p) < 10.0 || n.op.is_source() && node_rect(n).contains(p) && !at_input(n, p)))).map(|n| n.id);
             // Anywhere else on a node will do; right on one of its inputs means that one.
             let target = pointer.filter(|_| onto.is_none()).and_then(|p| comp.nodes.iter().rev().find(|n| n.id != src && !n.inputs.is_empty() && node_rect(n).expand(10.0).contains(p)).map(|n| (p, n)));
             let drop_target = target.and_then(|(p, n)| {
@@ -1000,7 +1009,7 @@ impl App {
         }
         match &mut op {
             Op::MediaIn => {
-                ui.weak("The clip's own picture.");
+                ui.weak("The clip's own picture. Wire a mask (Polygon, Ellipse…) into it to cut it out.");
             }
             Op::Clip { path, shift } => {
                 let name = |p: &Path| p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -1306,7 +1315,7 @@ impl App {
                 }
             });
         }
-        if op.inputs() == ["Mask"] && node.inputs[0].is_some() {
+        if op.inputs() == ["Mask"] && !op.is_source() && node.inputs[0].is_some() {
             ui.horizontal(|ui| {
                 ui.label("With the mask before it").on_hover_text("What this shape does to the mask wired into it");
                 for c in Combine::ALL {

@@ -62,6 +62,28 @@ fn id(c: &Comp, name: &str) -> u32 {
     c.nodes.iter().find(|n| n.name == name).unwrap_or_else(|| panic!("no node {name}")).id
 }
 
+/// A shape added with Media In selected masks it, and so does one whose wire is let go on it.
+#[test]
+fn media_in_is_masked_from_the_node_editor() {
+    let mut r = rig("compose-media-mask", Page::Compose);
+    let polygon = || Op::catalog().into_iter().find(|(_, op)| op.label() == "Polygon").unwrap().1;
+    let mut c = comp(&r);
+    let media = id(&c, "MediaIn");
+    let shape = crate::app::compose::add_node(&mut c, polygon(), Some(media), [0.0; 2]);
+    assert_eq!(c.node(media).unwrap().inputs, [Some(shape)]);
+    c.node_mut(media).unwrap().inputs[0] = None;
+    c.node_mut(shape).unwrap().pos = [48.0, 216.0];
+    r.app.set_comp(CLIP, c);
+    r.step(vec![]);
+    r.step(vec![]);
+    let (from, to) = (node(&mut r, "Polygon1"), node(&mut r, "MediaIn"));
+    r.drag(from + vec2(72.0, 0.0), to);
+    assert_eq!(comp(&r).node(media).unwrap().inputs, [Some(shape)], "{}", r.app.status);
+    let saved = serde_json::to_string(&r.app.to_project()).unwrap();
+    let back: crate::project::Project = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back.timeline.video[0].clips[0].comp, r.app.timeline.video[0].clips[0].comp);
+}
+
 /// Delete goes to what was pressed last: a key in the panels, else the node. The last key leaves its value.
 #[test]
 fn delete_takes_the_key_or_the_node() {

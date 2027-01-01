@@ -2743,3 +2743,146 @@ fn printer_lights_move_the_offset() {
     key(&mut r, Key::R, Modifiers::ALT | Modifiers::SHIFT);
     assert_eq!(offset(&r), [49, 1, 0, 0]);
 }
+
+/// The cursor says what a press would take: transitions' ends, fades, edges, markers, the playhead.
+#[test]
+fn cursors_show_what_can_be_dragged() {
+    use egui::CursorIcon::{Default as Plain, Grab, ResizeColumn, ResizeHorizontal};
+    let mut r = rig("cursors");
+    (r.app.pps, r.app.scroll, r.app.prefs.snapping) = (60.0, 0.0, false);
+    put(&mut r, 0, 0, (0, 5), 0, 0);
+    put(&mut r, 1, 5, (2, 7), 0, 0);
+    r.app.timeline_mon.playhead = 5 * SEC;
+    r.app.add_transition(&[Kind::Video]);
+    r.app.timeline.video[0].clips[0].fade_in = SEC;
+    r.app.timeline.add_marker(8 * SEC);
+    r.app.selection.clear();
+    r.step(vec![]);
+    let c = r.app.timeline.video[0].cuts(|t| t)[0].end;
+    let (top, end) = (r.find("V1").y, c as f32 / SEC as f32);
+    let p = |s: f32, y: f32| egui::pos2(x(s), top + y);
+    assert_eq!(r.cursor(p(end, 60.0)), ResizeHorizontal, "a transition's end");
+    assert_eq!(r.cursor(p(5.1, 60.0)), Plain, "its middle is only picked");
+    assert_eq!(r.cursor(p(5.0, 20.0)), ResizeColumn, "the cut above it");
+    assert_eq!(r.cursor(p(1.0, -5.0)), ResizeHorizontal, "a fade's end");
+    assert_eq!(r.cursor(p(3.0, 20.0)), Plain);
+    // Pressed but not moved yet, it stays.
+    let at = p(1.0, -5.0);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    r.cursor(at);
+    r.step(vec![button(true)]);
+    assert_eq!(r.cursor(at), ResizeHorizontal);
+    r.step(vec![button(false)]);
+    let corner = r.find_all(&r.app.fps().timecode(5 * SEC)).into_iter().filter(|p| p.x < x(0.0)).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    let ruler = |s: f32, px: f32| egui::pos2(x(s) + px, corner.y - 13.0);
+    assert_eq!((r.cursor(ruler(8.0, 0.0)), r.cursor(ruler(5.0, 0.0)), r.cursor(ruler(6.5, 0.0))), (Grab, ResizeHorizontal, Plain));
+
+    // Over a marker the playhead is what's taken, without a jump; the marker's own sides still move it.
+    let marks = |r: &Rig| r.app.timeline.markers.iter().map(|m| m.t / SEC).collect::<Vec<_>>();
+    r.app.timeline_mon.playhead = 8 * SEC;
+    r.drag(ruler(8.0, 4.0), ruler(8.0, 4.0));
+    assert_eq!(r.app.timeline_mon.playhead, 8 * SEC);
+    r.drag(ruler(8.0, 4.0), ruler(6.0, 4.0));
+    assert_eq!((r.app.timeline_mon.playhead, marks(&r)), (6 * SEC, vec![8]));
+    r.app.timeline_mon.playhead = 8 * SEC;
+    r.drag(ruler(8.0, 8.0), ruler(9.0, 8.0));
+    assert_eq!(marks(&r), [9]);
+}
+
+/// Alt+drag copies to other tracks, and past the outermost one to a new track. Nothing that was there is covered by the other half.
+#[test]
+fn copies_go_to_other_and_new_tracks() {
+    let mut r = rig("copy-tracks");
+    (r.app.pps, r.app.scroll, r.app.prefs.snapping) = (60.0, 0.0, false);
+    put(&mut r, 0, 0, (0, 3), 0, 0);
+    r.step(vec![]);
+    let whole = |r: &mut Rig| r.app.selection = vec![ClipRef { kind: Kind::Video, track: 0, start: 0 }];
+    let (v1, a1) = (egui::pos2(x(1.5), r.find("V1").y + 20.0), egui::pos2(x(1.5), r.find("A1").y + 10.0));
+    let one = vec![(0, 0.0, 3.0)];
+    let late = vec![(0, 1.0, 4.0)];
+
+    // Far above V1 and a second later: V2 is new, and so is A2, as A1 is taken there.
+    whole(&mut r);
+    let undo = r.app.undo.len();
+    let (nv, na) = (r.app.timeline.video.len(), r.app.timeline.audio.len());
+    drag_held(&mut r, Modifiers::ALT, v1, v1 + egui::vec2(60.0, -150.0));
+    let last = r.app.timeline.video.len() - 1;
+    assert_eq!((row(&r, Kind::Video, 0), row(&r, Kind::Video, last), row(&r, Kind::Audio, 0), row(&r, Kind::Audio, 1)), (one.clone(), late.clone(), one.clone(), late.clone()));
+    assert_eq!(r.app.undo.len(), undo + 1);
+    let link = |r: &Rig, k: Kind, t: usize| r.app.timeline.tracks(k)[t].clips[0].link;
+    assert!(link(&r, Kind::Video, last) == link(&r, Kind::Audio, 1) && link(&r, Kind::Video, last) != link(&r, Kind::Video, 0));
+    r.app.undo();
+    assert_eq!((r.app.timeline.video.len(), r.app.timeline.audio.len()), (nv, na));
+
+    // Only the sound, below every track, at the same time.
+    r.app.selection.clear();
+    r.app.timeline.solo.0 = false;
+    r.step(vec![]);
+    drag_held(&mut r, Modifiers::ALT | Modifiers::SHIFT, a1, a1 + egui::vec2(0.0, 200.0));
+    let last = r.app.timeline.audio.len() - 1;
+    assert!(last > 0 && row(&r, Kind::Audio, last) == one && row(&r, Kind::Audio, 0) == one && row(&r, Kind::Video, 0) == one);
+    r.app.undo();
+
+    // A new track goes under the subtitles; without Alt a drag up there makes none.
+    r.app.timeline.solo.0 = false;
+    r.app.timeline.video.truncate(1);
+    r.app.timeline.video.push(crate::timeline::Track { subtitle: Some(Default::default()), ..Default::default() });
+    whole(&mut r);
+    r.step(vec![]);
+    let v1 = egui::pos2(x(1.5), r.find("V1").y + 20.0);
+    r.drag(v1, v1 + egui::vec2(60.0, -250.0));
+    assert_eq!(r.app.timeline.video.len(), 2);
+    r.app.undo();
+    whole(&mut r);
+    drag_held(&mut r, Modifiers::ALT, v1, v1 + egui::vec2(60.0, -250.0));
+    assert_eq!((r.app.timeline.video.len(), row(&r, Kind::Video, 1), r.app.timeline.is_subtitles(Kind::Video, 2)), (3, late, true));
+}
+
+/// A composition goes from clip to clip and leaves the inspector's settings; a Mini Composition starts out empty.
+#[test]
+fn compositions_are_copied_and_made_from_nothing() {
+    use crate::comp::{ClipFx, Comp, Op};
+    let mut r = rig("comp-copy");
+    put(&mut r, 0, 0, (0, 3), 0, 0);
+    put(&mut r, 1, 3, (2, 5), 0, 0);
+    let at = |start: i64| ClipRef { kind: Kind::Video, track: 0, start: start * SEC };
+    let mut c = Comp::new();
+    let blur = c.add_effect(Op::Blur { size: [10.0; 2], lock: true });
+    c.node_mut(blur).unwrap().anim.entry("Size".into()).or_default().set(SEC, 40.0);
+    r.app.timeline.get_mut(at(0)).unwrap().comp = Some(c.into());
+    let mut c = Comp::new();
+    let own = c.inspector();
+    c.node_mut(own).unwrap().op = Op::Inspector(ClipFx { opacity: 0.5, ..Default::default() });
+    r.app.timeline.get_mut(at(3)).unwrap().comp = Some(c.into());
+    r.step(vec![]);
+    let ctx = r.ctx().clone();
+    r.app.selection = vec![at(3)];
+    r.app.run_action("copy_comp", &ctx);
+    assert!(r.app.comp_board.is_none(), "that one is only the inspector's");
+    r.app.selection = vec![at(0)];
+    menu(&mut r, "Edit", "Copy Composition");
+    r.app.selection = vec![at(3)];
+    let undo = r.app.undo.len();
+    menu(&mut r, "Edit", "Paste Composition");
+    let c = r.app.comp_of(at(3));
+    let size = c.nodes.iter().find(|n| matches!(n.op, Op::Blur { .. })).unwrap().anim["Size"].keys[0].t;
+    assert!(size == 3 * SEC && c.nodes.iter().any(|n| matches!(&n.op, Op::Inspector(f) if f.opacity == 0.5)), "a second into the clip, which begins at 2 s of its file");
+    assert_eq!(r.app.undo.len(), undo + 1);
+    r.app.timeline.video[0].locked = true;
+    let was = r.app.timeline.clone();
+    r.app.paste_comp(&[at(0)]);
+    assert!(r.app.timeline == was, "not on a locked track");
+    r.app.timeline.video[0].locked = false;
+
+    r.app.selection.clear();
+    r.app.timeline_mon.playhead = SEC;
+    let i = super::effects::library().iter().position(|i| i.name == "Mini Composition").unwrap();
+    r.app.apply_effect(i);
+    let new = r.app.selection[0];
+    let mut c = r.app.comp_of(new);
+    assert!(new.track > 0 && !r.app.timeline.get(new).unwrap().adjust && c.nodes.len() == 1);
+    assert!(c.render(crate::comp::Img::new(16, 9), SEC, None).px.iter().all(|p| p[3] == 0.0), "clear: what's below shows");
+    let back = Op::catalog().into_iter().find(|(_, op)| op.label() == "Background").unwrap().1;
+    super::compose::add_node(&mut c, back, None, [0.0; 2]);
+    assert!(c.render(crate::comp::Img::new(16, 9), SEC, None).px.iter().all(|p| p[3] == 1.0), "its first node shows at once");
+}

@@ -7,6 +7,7 @@ use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2
 
 const ICONS: &[(&str, &str)] = &[
     ("Adjustment Clip", "b -11 -7 7 3 o 45 f -6 -3 12 7 o 100 b -6 -3 12 7"),
+    ("Mini Composition", "b -13 -6 -5 -1 b -13 1 -5 6 b 4 -3 13 3 o 55 l -5 -3.5 0 -3.5 0 0 4 0 l -5 3.5 0 3.5 0 0"),
     // Blur
     ("Blur", "d 0 0 2 o 60 c 0 0 4.5 o 35 c 0 0 7.5"),
     ("Sharpen", "p 0 -7 7 6 -7 6 o 40 l 0 -7 0 6"),
