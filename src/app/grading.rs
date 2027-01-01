@@ -89,6 +89,13 @@ pub enum Like {
     Still(usize),
 }
 
+impl Desk {
+    /// The HDR wheels begin with Dark, Shadow and Light. RUSTCUT_WHEELS=hdr shows them at once, for screenshots.
+    pub fn new() -> Self {
+        Self { hdr: std::env::var("RUSTCUT_WHEELS").is_ok_and(|w| w == "hdr"), zone: 1, ..Default::default() }
+    }
+}
+
 /// Clips as they were, the grade worked out for each, and the node of it to select.
 pub type Found = Vec<(ClipRef, Clip, Grade, usize)>;
 
@@ -119,6 +126,9 @@ pub struct Desk {
     pub matte: bool,
     /// The wheels panel shows the log wheels.
     pub log: bool,
+    /// It shows the HDR wheels instead of those two, from this zone on.
+    pub hdr: bool,
+    pub zone: usize,
     /// What the selected node receives, for picking colours: its player, what was asked of it, and the picture.
     input: Option<(Player, (Vec<Seg>, i64), Option<Frame>)>,
     /// Where the pointer went over the picture since it was pressed, 0..1, while picking colours.
@@ -219,9 +229,12 @@ impl App {
     }
 
     /// Use the colours just picked. `one`: a click rather than a drag.
-    pub(super) fn qualify(&mut self, pick: Pick, colours: &[[f32; 3]], one: bool, node: &mut Grade) {
+    pub(super) fn qualify(&mut self, pick: Pick, colours: &[[f32; 3]], one: bool, node: &mut Grade, space: crate::hdr::Space) {
         if !pick.qualifies() {
             let mean = [0, 1, 2].map(|c| colours.iter().map(|p| p[c]).sum::<f32>() / colours.len() as f32);
+            // The HDR wheels come before what these set.
+            let hdr = (!node.hdr.rests()).then(|| node.hdr.ready(node.hdr.space.unwrap_or(space)));
+            let mean = hdr.map_or(mean, |h| h.apply(mean.map(|v| (v * 255.0).round() as u8)).map(|v| v as f32 / 255.0));
             match pick {
                 Pick::Balance => node.neutral_at(mean),
                 _ => node.end_at(mean, pick == Pick::White),
@@ -332,7 +345,7 @@ impl App {
         }
         let Some((mut f, t)) = self.small_picture(media) else { return Vec::new() };
         let made: Vec<TextureHandle> = on_one_thread(|| {
-            let nodes: Vec<Grade> = g.nodes().map(|n| Grade { off: n.off, join: n.join, ..n.settings() }).collect();
+            let nodes: Vec<Grade> = g.spaced().nodes().map(|n| Grade { off: n.off, join: n.join, ..n.settings() }).collect();
             let mut made = Vec::new();
             for group in nodes.chunk_by(|_, n| n.join != Join::Serial) {
                 for n in group {

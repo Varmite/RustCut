@@ -467,7 +467,7 @@ impl App {
         } else {
             ui.horizontal(|ui| {
                 ui.add_space(KEYS_W + ui.spacing().item_spacing.x);
-                dial(ui, "Speed (%)", &mut percent, 10.0..=800.0, true, 100.0).on_hover_text("The sound keeps its pitch");
+                dial(ui, "Speed (%)", &mut percent, 10.0..=800.0, true, 100.0).on_hover_text("Change Pitch says whether the sound gets higher and lower with it");
             });
             ui.checkbox(&mut back, "Play backwards");
         }
@@ -480,6 +480,14 @@ impl App {
                         c.rate.blend = blend;
                     }
                 }
+                self.commit(before);
+            }
+        }
+        if !frozen && !clip.rate.is_normal() {
+            let mut change = !clip.rate.keep_pitch;
+            if ui.checkbox(&mut change, "Change Pitch").on_hover_text("Faster sounds higher and slower sounds lower, as on tape. Off: the sound keeps its pitch").changed() {
+                let before = self.timeline.clone();
+                self.set_pitch(&refs, change);
                 self.commit(before);
             }
         }
@@ -555,7 +563,7 @@ impl App {
                 let mut percent = (speed * 100.0) as f32;
                 ui.horizontal(|ui| {
                     ui.add_space(KEYS_W + ui.spacing().item_spacing.x);
-                    dial(ui, "Speed (%)", &mut percent, 10.0..=800.0, true, 100.0).on_hover_text("The sound keeps its pitch");
+                    dial(ui, "Speed (%)", &mut percent, 10.0..=800.0, true, 100.0).on_hover_text("Change Pitch says whether the sound gets higher and lower with it");
                 });
                 if percent != (speed * 100.0) as f32 {
                     set = Some((i, percent as f64 / 100.0));
@@ -717,6 +725,15 @@ impl App {
         self.commit(before);
     }
 
+    /// Whether the speed of clips and what they're linked to changes their pitch. Not an undo step by itself.
+    fn set_pitch(&mut self, refs: &[ClipRef], change: bool) {
+        for r in refs.iter().flat_map(|&r| self.timeline.with_links(r)).collect::<Vec<_>>() {
+            if let Some(c) = self.timeline.get_mut(r).filter(|c| !c.rate.is_normal()) {
+                c.rate.keep_pitch = !change;
+            }
+        }
+    }
+
     /// Clips have moved but none came or went: what was selected is still at the same place in its track.
     pub(super) fn reselect(&mut self, before: &Timeline) {
         self.selection = self.selection.iter().filter_map(|&r| moved_to(before, &self.timeline, r)).collect();
@@ -727,16 +744,29 @@ impl App {
         let Some(from) = self.clip_board.iter().map(|c| &c.2).find(|c| !c.adjust && !c.caption && c.rate.speed != 0.0 && !self.media[c.media].info.still).cloned() else { return };
         let refs = self.selection.clone();
         if from.rate.points.is_empty() {
-            return self.change_speed(&refs, from.rate.speed);
+            return self.one_step(|app| {
+                app.change_speed(&refs, from.rate.speed);
+                app.paste_pitch(&from);
+            });
         }
-        self.retime_clips(&refs, |app, tl, r, ripple| {
-            // Backwards a clip starts at the end of its stretch of the file.
-            let back = from.rate.speed < 0.0;
-            let begin = |c: &Clip| if back { c.file_range().1 } else { c.file_range().0 };
-            let d = begin(tl.get(r).unwrap()) - begin(&from);
-            let points: Vec<_> = from.rate.file_points().into_iter().map(|(t, v)| (t + d, v)).collect();
-            app.with_points(tl, r, ripple, from.rate.speed < 0.0, &points, from.rate.ease);
+        self.one_step(|app| {
+            app.retime_clips(&refs, |app, tl, r, ripple| {
+                // Backwards a clip starts at the end of its stretch of the file.
+                let back = from.rate.speed < 0.0;
+                let begin = |c: &Clip| if back { c.file_range().1 } else { c.file_range().0 };
+                let d = begin(tl.get(r).unwrap()) - begin(&from);
+                let points: Vec<_> = from.rate.file_points().into_iter().map(|(t, v)| (t + d, v)).collect();
+                app.with_points(tl, r, ripple, from.rate.speed < 0.0, &points, from.rate.ease);
+            });
+            app.paste_pitch(&from);
         });
+    }
+
+    /// The selected clips, which have `from`'s speed by now, get its choice of pitch too.
+    fn paste_pitch(&mut self, from: &Clip) {
+        let before = self.timeline.clone();
+        self.set_pitch(&self.selection.clone(), !from.rate.keep_pitch);
+        self.commit(before);
     }
 
     /// What Paste Attributes takes along.

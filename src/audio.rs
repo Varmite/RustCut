@@ -402,8 +402,8 @@ impl Reader {
                 }
             };
             if self.pcm.is_empty() {
+                // It may begin before what was asked for, but the first moment after a jump is too soft to use: `low` stays.
                 self.at = time;
-                self.low = self.low.min(self.at);
             }
             let gap = time - end(self);
             if gap > GAP {
@@ -427,7 +427,7 @@ impl Reader {
 /// How much sound `Stretch` makes at a time: 20 ms.
 const HOP: usize = (RATE / 50) as usize;
 
-/// Sound at another speed, or backwards, at its own pitch: 40 ms pieces of the file laid over each other half by half,
+/// Sound at another speed, or backwards. At the pitch that speed gives it (`tape`), or at its own: 40 ms pieces of the file laid over each other half by half,
 /// each moved a little to where it fits the one before it best (WSOLA).
 #[derive(Default)]
 struct Stretch {
@@ -439,17 +439,13 @@ struct Stretch {
 impl Stretch {
     /// `n` (up to `HOP`) frames from `at`, in frames of the time the clip plays.
     fn next(&mut self, d: &mut Decoder, rate: &Rate, at: i64, n: usize) -> Vec<u8> {
+        if !rate.keep_pitch {
+            return self.tape(d, rate, at, n);
+        }
         const LOOK: usize = HOP / 2;
-        let from = rate.from * RATE / SEC;
         let first = (rate.travel(at as f64 * SEC as f64 / RATE as f64) * RATE as f64 / SEC as f64) as i64 - LOOK as i64;
         let len = 2 * HOP + 2 * LOOK;
-        let near = if rate.speed < 0.0 {
-            let mut v = self.reader.get(d, from - first - len as i64, len);
-            v.reverse();
-            v
-        } else {
-            self.reader.get(d, from + first, len)
-        };
+        let near = self.way(d, rate, first, len);
         let mut best = LOOK;
         if !self.tail.is_empty() {
             // How alike two stretches are, whatever their loudness.
@@ -476,6 +472,43 @@ impl Stretch {
             }
         }
         self.tail = piece[HOP..].to_vec();
+        out
+    }
+
+    /// `len` frames of the file the way it plays, `first` frames on from where played time 0 is.
+    fn way(&mut self, d: &mut Decoder, rate: &Rate, first: i64, len: usize) -> Vec<[f32; 2]> {
+        let from = rate.from * RATE / SEC;
+        if rate.speed >= 0.0 {
+            return self.reader.get(d, from + first, len);
+        }
+        let mut v = self.reader.get(d, from - first - len as i64, len);
+        v.reverse();
+        v
+    }
+
+    /// As `next`, like a tape running faster or slower: the file read at other places than its own frames (windowed sinc).
+    /// What gets too high to be heard is left out, or it would come back as a whistle.
+    fn tape(&mut self, d: &mut Decoder, rate: &Rate, at: i64, n: usize) -> Vec<u8> {
+        let place = |t: i64| rate.travel(t as f64 * SEC as f64 / RATE as f64) * RATE as f64 / SEC as f64;
+        let (a, b) = (place(at), place(at + n as i64));
+        let step = (b - a) / n.max(1) as f64;
+        let wide = step.max(1.0);
+        let reach = 8.0 * wide;
+        let first = (a - reach).floor() as i64;
+        let near = self.way(d, rate, first, ((b + reach).ceil() as i64 - first + 1) as usize);
+        let mut out = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            let x = a + step * i as f64 - first as f64;
+            let (mut sum, mut all) = ([0.0f32; 2], 0.0f32);
+            for (j, s) in near.iter().enumerate().take((x + reach) as usize + 1).skip((x - reach).ceil() as usize) {
+                let o = (j as f64 - x) as f32;
+                let p = std::f32::consts::PI * o / wide as f32;
+                let k = if p.abs() < 1e-4 { 1.0 } else { p.sin() / p } * (0.5 + 0.5 * (p / 8.0).cos());
+                sum = [sum[0] + s[0] * k, sum[1] + s[1] * k];
+                all += k;
+            }
+            sum.iter().for_each(|s| out.extend(((s / all).round() as i16).to_le_bytes()));
+        }
         out
     }
 }
@@ -713,17 +746,31 @@ mod tests {
         let normal = play(Rate::default(), 3 * SEC, SEC / 2);
         for (speed, from) in [(0.5, 0), (2.0, 0), (1.3, 0), (-1.0, 3 * SEC), (-2.0, 3 * SEC), (-0.4, 3 * SEC)] {
             for start in [SEC / 2, SEC / 2 + 12_345] {
-                let out = play(Rate { speed, from, ..Rate::default() }, 5 * SEC, start);
+                let out = play(Rate { speed, from, keep_pitch: true, ..Rate::default() }, 5 * SEC, start);
                 assert!((loudness(&out) / loudness(&normal) - 1.0).abs() < 0.1, "{speed}: {} against {}", loudness(&out), loudness(&normal));
                 assert!((pitch(&out) / pitch(&normal) - 1.0).abs() < 0.03, "{speed}: {} against {}", pitch(&out), pitch(&normal));
             }
         }
         assert_eq!(loudness(&play(Rate { speed: 0.0, from: SEC, ..Rate::default() }, 3 * SEC, 0)), 0.0);
         for back in [false, true] {
-            let out = play(Rate::ramp(back, 3 * SEC, &[(SEC, 0.6), (2 * SEC, 1.8)], true, false), 3 * SEC, SEC);
+            let out = play(Rate { keep_pitch: true, ..Rate::ramp(back, 3 * SEC, &[(SEC, 0.6), (2 * SEC, 1.8)], true, false) }, 3 * SEC, SEC);
             assert!((loudness(&out) / loudness(&normal) - 1.0).abs() < 0.1 && (pitch(&out) / pitch(&normal) - 1.0).abs() < 0.03, "a ramp keeps the pitch too");
         }
         assert_eq!(loudness(&play(Rate { speed: 2.0, ..Rate::default() }, 5 * SEC, 2 * SEC)), 0.0, "nothing past the file's end");
+
+        // Without that the pitch goes with the speed, smoothly from one piece of sound to the next.
+        for (speed, from) in [(0.5, 0), (2.0, 0), (1.3, 0), (-1.0, 3 * SEC), (-2.0, 3 * SEC), (-0.4, 3 * SEC)] {
+            let out = play(Rate { speed, from, ..Rate::default() }, 5 * SEC, SEC / 2 + 12_345);
+            assert!((loudness(&out) / loudness(&normal) - 1.0).abs() < 0.1, "{speed}: {} against {}", loudness(&out), loudness(&normal));
+            assert!((pitch(&out) / pitch(&normal) / f64::abs(speed) - 1.0).abs() < 0.03, "{speed}: {} against {}", pitch(&out), pitch(&normal));
+            let v: Vec<f64> = out.chunks_exact(4).map(|b| i16::from_le_bytes([b[0], b[1]]) as f64).collect();
+            let jump = v.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
+            let top = v.iter().fold(0.0, |a: f64, b| a.max(b.abs()));
+            assert!(jump < top * std::f64::consts::TAU * 440.0 * f64::abs(speed) / RATE as f64 * 1.3, "{speed}: a click of {jump}");
+        }
+        let ramp = Rate::ramp(false, 3 * SEC, &[(0, 0.5), (3 * SEC, 2.0)], false, false);
+        let (slow, fast) = (pitch(&play(ramp.clone(), 3 * SEC, SEC / 4)), pitch(&play(ramp, 3 * SEC, 3 * SEC / 2)));
+        assert!(fast > slow * 1.5, "a ramp glides: {slow} to {fast}");
     }
 
     #[test]

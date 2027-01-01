@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::comp::{Blend, Comp, Img, Op, Shape, Spot};
+use crate::hdr::{Hdr, REC709, Space};
 use crate::track::{IDENTITY, Mat3, apply, invert};
 
 /// Which colours a node works on: a band each of hue, saturation and luma, with soft edges.
@@ -285,6 +286,9 @@ pub struct Grade {
     pub log_high: [f32; 4],
     /// Where the dark part meets the middle one, and that the bright one.
     pub log_range: [f32; 2],
+    /// Exposure, colour and saturation in linear light, before all the other wheels.
+    #[serde(skip_serializing_if = "no_hdr")]
+    pub hdr: Hdr,
     pub contrast: f32,
     /// More contrast bends towards black and white instead of clipping. None, in files from before this: a
     /// straight line there (`settle`).
@@ -374,6 +378,7 @@ impl Default for Grade {
             log_mid: [0.0; 4],
             log_high: [0.0; 4],
             log_range: LOG_RANGE,
+            hdr: Hdr::default(),
             contrast: 1.0,
             s_curve: Some(true),
             pivot: 0.435,
@@ -503,6 +508,10 @@ fn wheel_for(v: [f32; 3], range: f32, lim: f32) -> [f32; 4] {
 
 fn no_s_curve() -> Option<bool> {
     None
+}
+
+fn no_hdr(h: &Hdr) -> bool {
+    *h == Hdr::default()
 }
 
 fn no_curves(c: &[Vec<[f32; 2]>; 5]) -> bool {
@@ -760,13 +769,31 @@ impl Grade {
     /// group all receive the same.)
     pub fn before(&self, i: usize) -> Option<Grade> {
         let first = self.group(i).start;
-        (first > 0).then(|| Grade { more: self.more[..first - 1].to_vec(), ..self.clone() })
+        let g = self.spaced();
+        (first > 0).then(|| Grade { more: g.more[..first - 1].to_vec(), ..g })
+    }
+
+    /// The colour space node `i` works in, unless its HDR wheels name one: what the colour space node before it makes, or
+    /// what the next one after it expects.
+    pub fn space(&self, i: usize) -> Space {
+        let (all, group): (Vec<&Grade>, _) = (self.nodes().collect(), self.group(i));
+        let before = all[..group.start].iter().rev().find_map(|n| n.cst.map(|c| if n.off { (c.in_gamut, c.in_curve) } else { (c.out_gamut, c.out_curve) }));
+        before.or_else(|| all[group.end..].iter().find_map(|n| n.cst.map(|c| (c.in_gamut, c.in_curve)))).unwrap_or(REC709)
+    }
+
+    /// The same grade with every node's space written down, so its nodes can be used without each other.
+    pub fn spaced(&self) -> Grade {
+        let mut g = self.clone();
+        for i in (0..=self.more.len()).filter(|&i| self.nodes().nth(i).is_some_and(|n| !n.hdr.rests())) {
+            g.node_mut(i).hdr.space.get_or_insert(self.space(i));
+        }
+        g
     }
 
     /// This node with its wheels, contrast, temperature, tint, shadows and highlights at rest.
     pub fn level(&self) -> Grade {
         let d = Grade::default();
-        Grade { lift: d.lift, gamma: d.gamma, gain: d.gain, offset: d.offset, luma: d.luma, log_shadow: d.log_shadow, log_mid: d.log_mid, log_high: d.log_high, log_range: d.log_range, contrast: d.contrast, s_curve: d.s_curve, pivot: d.pivot, temperature: 0.0, tint: 0.0, shadows: 0.0, highlights: 0.0, ..self.clone() }
+        Grade { lift: d.lift, gamma: d.gamma, gain: d.gain, offset: d.offset, luma: d.luma, log_shadow: d.log_shadow, log_mid: d.log_mid, log_high: d.log_high, log_range: d.log_range, hdr: d.hdr, contrast: d.contrast, s_curve: d.s_curve, pivot: d.pivot, temperature: 0.0, tint: 0.0, shadows: 0.0, highlights: 0.0, ..self.clone() }
     }
 
     /// Balance the picture whose colours, as this node receives them, are `px`: grey is grey, the darkest and the
@@ -982,18 +1009,21 @@ impl Grade {
     /// `spot`: the clip's own frame in the picture, which is bigger when the clip was scaled past it.
     pub fn apply_cut(&self, rgba: &mut [u8], w: usize, spot: Spot, t: i64) {
         let all: Vec<&Grade> = self.nodes().collect();
+        let mut next = 0;
         for group in all.chunk_by(|_, n| n.join != Join::Serial) {
+            let space = self.space(next); // the same for the whole group
+            next += group.len();
             if let Some(n) = group.iter().find(|n| n.highlight) {
                 n.limit(&rgba.to_vec(), None, rgba, w, spot, t);
                 return; // the nodes after it would only hide what's selected
             }
             let [n] = group else {
-                join(group, rgba, w, spot, t);
+                join(group, rgba, w, spot, t, space);
                 continue;
             };
             if !n.own_identity() {
                 let before = n.limited().then(|| rgba.to_vec());
-                n.run(rgba, w, spot, t);
+                n.run(rgba, w, spot, t, space);
                 if let Some(before) = before {
                     n.limit(&before, None, rgba, w, spot, t);
                 }
@@ -1006,13 +1036,20 @@ impl Grade {
         self.qualifier.is_some() || self.window.is_some() || self.smart.is_some() || self.key_gain != 1.0 || self.key_invert
     }
 
-    /// This node on the whole picture, whatever it's limited to.
-    fn run(&self, rgba: &mut [u8], w: usize, spot: Spot, t: i64) {
+    /// This node on the whole picture, whatever it's limited to. `space`: what the HDR wheels work in by themselves.
+    fn run(&self, rgba: &mut [u8], w: usize, spot: Spot, t: i64, space: Space) {
         if let Some(c) = &self.cst {
             let c = c.prepare();
             per_pixel(rgba, |rgb| c.apply(rgb));
         }
-        if (Grade { cst: None, qualifier: None, window: None, smart: None, lut: None, key_gain: 1.0, key_invert: false, alpha: false, detail: 0.0, fx: Vec::new(), ..self.settings() }) != Grade::default() {
+        if !self.hdr.rests() {
+            let h = self.hdr.ready(self.hdr.space.unwrap_or(space));
+            crate::comp::par_chunks(rgba, w.max(1) * 4, |_, row| row.chunks_exact_mut(4).for_each(|p| {
+                let o = h.apply([p[0], p[1], p[2]]);
+                p[..3].copy_from_slice(&o);
+            }));
+        }
+        if (Grade { hdr: Hdr::default(), cst: None, qualifier: None, window: None, smart: None, lut: None, key_gain: 1.0, key_invert: false, alpha: false, detail: 0.0, fx: Vec::new(), ..self.settings() }) != Grade::default() {
             self.apply_own(rgba);
         }
         if self.detail != 0.0 {
@@ -1150,13 +1187,13 @@ impl Grade {
 }
 
 /// The nodes of a group, each on the same picture, put together again.
-fn join(group: &[&Grade], rgba: &mut [u8], w: usize, spot: Spot, t: i64) {
+fn join(group: &[&Grade], rgba: &mut [u8], w: usize, spot: Spot, t: i64, space: Space) {
     let (input, row) = (rgba.to_vec(), w.max(1) * 4);
     // What the parallel ones change, added up before it's cut off at black and white: their order doesn't matter.
     let mut sum: Vec<i16> = Vec::new();
     for (i, n) in group.iter().enumerate().filter(|(i, n)| !n.off && (!n.own_identity() || *i > 0 && n.join != Join::Parallel)) {
         let mut out = input.clone();
-        n.run(&mut out, w, spot, t);
+        n.run(&mut out, w, spot, t, space);
         match n.join {
             Join::Layer(blend) if i > 0 => {
                 n.limit(&input, Some((rgba, blend)), &mut out, w, spot, t);
@@ -1241,6 +1278,35 @@ mod tests {
         g.end_at([0.2; 3], false);
         assert_eq!(ramp(&g)[51], [0; 3], "the black point is black");
         assert_eq!(Grade { log_mid: up, ..Default::default() }.level(), Grade::default());
+    }
+
+    /// The HDR wheels find the footage's curve in the nodes around them, also when the nodes are used apart.
+    #[test]
+    fn hdr_wheels_follow_the_colour_space_nodes() {
+        use crate::cst::{Cst, Gamut, Tf};
+        let hdr = |space| Grade { hdr: Hdr { space, all: [0.0, 0.0, 0.0, 1.0], ..Default::default() }, ..Default::default() };
+        let apple = (Gamut::Rec2020, Tf::AppleLog);
+        let cst = Grade { cst: Some(Cst { in_gamut: apple.0, in_curve: apple.1, ..Default::default() }), ..Default::default() };
+        assert_eq!(hdr(None).space(0), REC709);
+        let first = Grade { more: vec![cst.clone(), hdr(None)], ..hdr(None) };
+        assert_eq!((first.space(0), first.space(2)), (apple, REC709), "before and after the transform");
+        let mut off = first.clone();
+        off.more[0].off = true;
+        assert_eq!(off.space(2), apple, "switched off, the picture is still in log");
+        assert_eq!(graded(&first.before(1).unwrap(), [100, 110, 120]), graded(&hdr(Some(apple)), [100, 110, 120]));
+        assert_ne!(graded(&hdr(None), [100; 3]), graded(&hdr(Some(apple)), [100; 3]));
+        // The same exposure before or after turning log into another log is the same light.
+        let into = Cst { in_gamut: apple.0, in_curve: apple.1, out_gamut: Gamut::DissolveWide, out_curve: Tf::DissolveLog, tone_map: false };
+        let a = Grade { more: vec![Grade { cst: Some(into), ..Default::default() }], ..hdr(None) };
+        let b = Grade { cst: Some(into), more: vec![hdr(None)], ..Default::default() };
+        for v in [70, 100, 130, 160] {
+            assert!(graded(&a, [v; 3])[1].abs_diff(graded(&b, [v; 3])[1]) <= 2, "{v}");
+        }
+        let side = Grade { more: vec![Grade { join: Join::Parallel, ..hdr(None) }, cst], ..Default::default() };
+        assert_eq!(side.space(1), apple);
+        assert_eq!(graded(&side, [110; 3]), graded(&Grade { more: vec![side.more[1].clone()], ..hdr(None) }, [110; 3]));
+        assert!(!hdr(None).is_identity() && Grade::default().is_identity());
+        assert_eq!(hdr(None).level(), Grade::default());
     }
 
     /// Where a flat picture ends there's nothing to bring out.

@@ -123,6 +123,12 @@ impl Gamut {
     }
 
     /// RGB → XYZ.
+    /// How much of red, green and blue light goes into the brightness.
+    pub fn luma(self) -> [f32; 3] {
+        let m = self.to_xyz();
+        [m[3], m[4], m[5]].map(|v| v as f32)
+    }
+
     fn to_xyz(self) -> Mat3 {
         if self == Gamut::DGamut {
             // DJI's white paper gives this matrix, which differs a little from one derived from its primaries.
@@ -458,6 +464,11 @@ pub const PRESETS: &[(&str, Gamut, Tf)] = &[
     ("Blackmagic Film Gen5", Gamut::BmdWideGen5, Tf::BmdFilmGen5),
     ("DJI D-Log / D-Gamut", Gamut::DGamut, Tf::DLog),
 ];
+
+/// The name of a gamut and curve that belong together.
+pub fn preset_name(gamut: Gamut, curve: Tf) -> &'static str {
+    PRESETS.iter().find(|p| (p.1, p.2) == (gamut, curve)).map_or("Custom", |p| p.0)
+}
 
 /// A colour space transform's settings.
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]

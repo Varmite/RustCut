@@ -7,8 +7,9 @@ use super::grading::Pick;
 use super::widgets::{BAR, GRID, LINE, PANEL, bare, dial, dropped, empty_state, grid_drag, middle_drag, mode_button, node_grid, number, pane, round_fill, round_stroke, split_line, strip, thin_slider, title, tool_button, wire};
 use super::{ACCENT, App};
 use crate::comp::Blend;
-use crate::cst::{Cst, Gamut, PRESETS, Tf};
+use crate::cst::{Cst, Gamut, PRESETS, Tf, preset_name};
 use crate::grade::{LOG_RANGE, Grade, HUE_CURVES, Join, Mixer, Qualifier, Window, add_hue_points, balance, curve, hue_curve, hue_range, puck};
+use crate::hdr::{Hdr, Space, ZONES};
 use crate::monitor::paint_fit;
 use crate::timeline::{ClipRef, Kind};
 
@@ -98,7 +99,7 @@ pub(super) fn cst_ui(ui: &mut egui::Ui, c: &mut Cst) {
         ui.strong(title);
         egui::Grid::new(("cst", title)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
             ui.label("Preset");
-            let now = PRESETS.iter().find(|p| p.1 == *gamut && p.2 == *curve).map_or("Custom", |p| p.0);
+            let now = preset_name(*gamut, *curve);
             egui::ComboBox::from_id_salt(("cst-preset", title)).selected_text(now).width(230.0).show_ui(ui, |ui| {
                 for (name, g, t) in PRESETS {
                     if ui.selectable_label(now == *name, *name).clicked() {
@@ -137,6 +138,206 @@ pub(super) fn cst_ui(ui: &mut egui::Ui, c: &mut Cst) {
     ui.weak("Work in RustCut Wide Gamut / RustCut Log: one transform in from the camera, grade, one out to Rec.709.");
 }
 
+/// A part of the circle round an HDR wheel, by what it sets: where it is (0: top, a half: bottom) and how far round it goes.
+const ARCS: [(f32, f32); 3] = [(-std::f32::consts::FRAC_PI_2, 1.7), (std::f32::consts::FRAC_PI_2, -1.7), (std::f32::consts::PI, -1.2)];
+
+fn arc_at(c: Pos2, r: f32, k: usize, f: f32) -> Pos2 {
+    let a = ARCS[k].0 + (f - 0.5) * ARCS[k].1;
+    c + vec2(a.sin(), -a.cos()) * r
+}
+
+/// A colour wheel in three arcs, each dragged along itself: `side` left and right, the exposure (`v[3]`) below.
+/// `side`: value, range, default and the colours from its low to its high end.
+fn hdr_wheel(ui: &mut egui::Ui, id: &str, v: &mut [f32; 4], lim: f32, side: [(&mut f32, [f32; 2], f32, [Color32; 2]); 2], size: f32, tip: &str) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
+    let (c, r, inner) = (rect.center(), size / 2.0 - 2.0, size - 16.0);
+    // What was pressed stays what's dragged, wherever the pointer goes.
+    let key = ui.scope_id().with(("hdr-wheel", id));
+    if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.any_pressed())) {
+        let d = p - c;
+        let arc: Option<usize> = (d.length() > inner / 2.0 - 1.0).then_some(if d.y > d.x.abs() { 2 } else if d.x < 0.0 { 0 } else { 1 });
+        ui.data_mut(|m| m.insert_temp(key, arc));
+    }
+    let held: Option<usize> = ui.data(|m| m.get_temp(key)).unwrap_or_default();
+    wheel_at(ui, &resp, Rect::from_center_size(c, egui::Vec2::splat(inner)), v, 1.0, None, held.is_none());
+    let [left, right] = side;
+    let whole = (&mut v[3], [-lim, lim], 0.0, [Color32::from_gray(70), Color32::from_gray(225)]);
+    for (k, (v, [lo, hi], rest, [from, to])) in [left, right, whole].into_iter().enumerate() {
+        if held == Some(k) && resp.dragged() {
+            let fine = if ui.input(|i| i.modifiers.shift) { 0.1 } else { 1.0 };
+            let d = if k == 2 { resp.drag_delta().x } else { -resp.drag_delta().y };
+            *v = (*v + d / (r * ARCS[k].1.abs()) * (hi - lo) * fine).clamp(lo, hi);
+        }
+        if held == Some(k) && resp.double_clicked() {
+            *v = rest;
+        }
+        for i in 0..24 {
+            let (a, b) = (i as f32 / 24.0, (i + 1) as f32 / 24.0);
+            ui.painter().line_segment([arc_at(c, r, k, a), arc_at(c, r, k, b)], Stroke::new(1.5, from.lerp_to_gamma(to, a)));
+        }
+        ui.painter().circle_filled(arc_at(c, r, k, (*v - lo) / (hi - lo)), 2.8, Color32::WHITE);
+    }
+    resp.on_hover_text(format!("{id}: drag in the wheel to shift the colour balance, the arc below it for the exposure, {tip} · Shift drags an arc finely · double-click resets"));
+}
+
+/// The HDR wheels: three of the zones and the whole picture, and under them what else works in linear light.
+fn hdr_ui(ui: &mut egui::Ui, g: &mut Grade, first: &mut usize, auto: Space) {
+    let (grey, rgb) = (Color32::from_gray, Color32::from_rgb);
+    title(ui, "HDR Wheels", |ui| {
+        if tool_button(ui, "🔄", false, "Reset the HDR wheels").clicked() {
+            g.hdr = Hdr { space: g.hdr.space, ..Hdr::default() };
+        }
+        let h = &mut g.hdr;
+        let found = format!("Auto: {}", preset_name(auto.0, auto.1));
+        let now = h.space.map_or(found.as_str(), |s| preset_name(s.0, s.1)).to_owned();
+        super::widgets::drop_menu(ui, &now, |ui| {
+            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                let all = std::iter::once((found.as_str(), None)).chain(PRESETS.iter().map(|p| (p.0, Some((p.1, p.2)))));
+                for (name, space) in all {
+                    if ui.selectable_label(h.space == space, name).clicked() {
+                        h.space = space;
+                        ui.close();
+                    }
+                }
+            });
+        })
+        .on_hover_text("What the picture is in at this node. For log footage that isn't converted by a Color Space Transform node, pick the camera's log here; Auto goes by those nodes, else Rec.709");
+    });
+    let h = &mut g.hdr;
+    // Which three zones show.
+    *first = (*first).min(ZONES.len() - 3);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    for i in 0..ZONES.len() + 2 {
+        let at = Rect::from_center_size(row.center() + vec2((i as f32 - 3.5) * 16.0, 0.0), vec2(16.0, 20.0));
+        let resp = ui.interact(at, ui.scope_id().with(("hdr-bank", i)), Sense::click());
+        let (c, color) = (at.center(), if resp.hovered() { grey(230) } else { grey(130) });
+        if i == 0 || i == ZONES.len() + 1 {
+            let d = if i == 0 { 2.0 } else { -2.0 };
+            ui.painter().line(vec![c + vec2(d, -4.0), c - vec2(d, 0.0), c + vec2(d, 4.0)], Stroke::new(1.3, color));
+            if resp.on_hover_text(if i == 0 { "Darker zones" } else { "Brighter zones" }).clicked() {
+                *first = if i == 0 { first.saturating_sub(1) } else { (*first + 1).min(ZONES.len() - 3) };
+            }
+            continue;
+        }
+        let (z, d) = (i - 1, Hdr::default().zones[i - 1]);
+        if (*first..*first + 3).contains(&z) {
+            for k in 0..12 {
+                let at = |k: usize| { let a = k as f32 / 12.0 * std::f32::consts::TAU; c + vec2(a.cos(), a.sin()) * 4.0 };
+                ui.painter().line_segment([at(k), at(k + 1)], Stroke::new(1.5, egui::ecolor::Hsva::new(k as f32 / 12.0, 0.8, 0.9, 1.0)));
+            }
+        } else {
+            ui.painter().circle_stroke(c, 4.0, Stroke::new(1.2, color));
+        }
+        if (h.zones[z].v, h.zones[z].sat) != (d.v, d.sat) {
+            ui.painter().circle_filled(c, 1.6, ACCENT); // in use
+        }
+        if resp.on_hover_text(ZONES[z]).clicked() {
+            *first = z.saturating_sub(1).min(ZONES.len() - 3);
+        }
+    }
+
+    let (col, tall) = (ui.available_width() / 4.0, ui.available_height() - 34.0 - 22.0 - 24.0 - 34.0);
+    let size = (col - 12.0).min(tall - 4.0).clamp(60.0, 170.0);
+    let spare = (tall - size).max(0.0);
+    let item = std::mem::replace(&mut ui.spacing_mut().item_spacing, egui::Vec2::ZERO);
+    ui.horizontal_top(|ui| {
+        for i in (*first..*first + 3).chain([ZONES.len()]) {
+            let (name, lim) = (ZONES.get(i).copied().unwrap_or("Global"), if i < ZONES.len() { 4.0 } else { 6.0 });
+            ui.vertical(|ui| {
+                ui.set_width(col);
+                let (head, _) = ui.allocate_exact_size(vec2(col, 34.0), Sense::hover());
+                let y = head.top() + 10.0;
+                ui.painter().text(pos2(head.center().x, y), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(12.5), grey(225));
+                let at = Rect::from_center_size(pos2(head.right() - 15.0, y), vec2(22.0, 22.0));
+                if tool_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(at)), "🔄", false, "Reset this wheel").clicked() {
+                    let d = Hdr::default();
+                    match h.zones.get_mut(i) {
+                        Some(z) => *z = d.zones[i],
+                        None => (h.all, h.sat, h.temp, h.tint) = (d.all, d.sat, d.temp, d.tint),
+                    }
+                }
+                if let Some(z) = h.zones.get_mut(i) {
+                    // Which side of its end the zone lies on, and where that is.
+                    let c = pos2(head.left() + 20.0, y - 2.0);
+                    let bright = i >= 3;
+                    ui.painter().circle(c, 5.0, if bright { grey(150) } else { grey(20) }, Stroke::new(1.2, grey(150)));
+                    let at = Rect::from_min_size(pos2(head.left() + 2.0, head.top() + 15.0), vec2(36.0, 18.0));
+                    number(&mut ui.new_child(egui::UiBuilder::new().max_rect(at)), 36.0, &mut z.at, -8.0..=8.0, (1.0, 0.0), 2, &[])
+                        .on_hover_text(format!("{name} works {} this many stops from mid grey", if bright { "above" } else { "below" }));
+                }
+                ui.add_space(spare * 0.4);
+                ui.vertical_centered(|ui| match h.zones.get_mut(i) {
+                    Some(z) => {
+                        let d = Hdr::default().zones[i];
+                        let side = [(&mut z.at, [-8.0, 8.0], d.at, [grey(60), grey(225)]), (&mut z.soft, [0.0, 1.0], d.soft, [grey(60), ACCENT])];
+                        hdr_wheel(ui, name, &mut z.v, lim, side, size, "the left one for where the zone ends, the right one for how gently");
+                    }
+                    None => {
+                        let side = [(&mut h.temp, [-1.0, 1.0], 0.0, [rgb(55, 95, 220), rgb(230, 150, 50)]), (&mut h.tint, [-1.0, 1.0], 0.0, [rgb(45, 170, 90), rgb(210, 60, 190)])];
+                        hdr_wheel(ui, name, &mut h.all, lim, side, size, "the left one for the temperature, the right one for the tint");
+                    }
+                });
+                ui.add_space(spare * 0.4);
+                let (v, sat, soft) = match h.zones.get_mut(i) {
+                    Some(z) => (&mut z.v, &mut z.sat, Some(&mut z.soft)),
+                    None => (&mut h.all, &mut h.sat, None),
+                };
+                let names = col > 125.0; // else only the numbers fit
+                let word = |ui: &mut egui::Ui, t: &str, w: f32| {
+                    if names {
+                        let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+                        ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, t, egui::FontId::proportional(11.0), grey(150));
+                    }
+                };
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    let w = (col - 20.0) / 2.0 - if names { 23.0 } else { 0.0 };
+                    word(ui, "Exp", 23.0);
+                    number(ui, w, &mut v[3], -lim..=lim, (1.0, 0.0), 2, &[grey(225)]).on_hover_text("Exposure in stops: +1 is twice the light");
+                    ui.add_space(4.0);
+                    word(ui, "Sat", 23.0);
+                    number(ui, w, sat, 0.0..=2.0, (1.0, 0.0), 2, &[grey(225)]).on_hover_text("Saturation");
+                });
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    let (n, w) = (if soft.is_some() { 3.0 } else { 2.0 }, ((col - 24.0) / 3.0 - if names { 11.0 } else { 0.0 }).min(40.0));
+                    ui.add_space(((col - n * (w + if names { 11.0 } else { 0.0 }) - 4.0 * (n - 1.0)) / 2.0).max(4.0));
+                    let mut at = puck([v[0], v[1], v[2]]);
+                    for (k, t) in ["X", "Y"].into_iter().enumerate() {
+                        word(ui, t, 11.0);
+                        if number(ui, w, &mut at[k], -1.0..=1.0, (1.0, 0.0), 2, &[]).on_hover_text(["Colour balance, green to blue", "Colour balance, green to red"][k]).changed() {
+                            v[..3].copy_from_slice(&balance(at[0], at[1]));
+                        }
+                        ui.add_space(4.0);
+                    }
+                    if let Some(soft) = soft {
+                        if names {
+                            let (r, _) = ui.allocate_exact_size(vec2(11.0, 18.0), Sense::hover());
+                            let b = r.center() + vec2(-5.0, 4.0);
+                            ui.painter().line(vec![b - vec2(0.0, 8.0), b - vec2(-2.0, 8.0), b + vec2(8.0, 0.0)], Stroke::new(1.2, grey(150)));
+                        }
+                        number(ui, w, soft, 0.0..=1.0, (1.0, 0.0), 2, &[]).on_hover_text("Falloff: how gently the zone ends. 0.10 is a stop");
+                    }
+                });
+            });
+        }
+    });
+    ui.spacing_mut().item_spacing = item;
+    ui.add_space((ui.available_height() - 32.0).max(0.0));
+    ui.painter().hline(ui.clip_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, LINE));
+    let (blue, orange) = (rgb(55, 95, 220), rgb(210, 140, 50));
+    let hues = vec![rgb(215, 45, 45), rgb(200, 170, 40), rgb(45, 170, 60), rgb(40, 170, 180), blue, rgb(190, 60, 190)];
+    value_row(ui, vec![
+        ("Temp", &mut h.temp, -1.0..=1.0, (1.0, 0.0), 2, 0.0, vec![blue, orange]),
+        ("Tint", &mut h.tint, -1.0..=1.0, (1.0, 0.0), 2, 0.0, vec![rgb(45, 170, 60), rgb(200, 60, 190)]),
+        ("Hue", &mut h.hue, -180.0..=180.0, (1.0, 0.0), 1, 0.0, hues),
+        ("Contrast", &mut h.contrast, 0.0..=2.0, (1.0, 0.0), 3, 1.0, vec![grey(10), grey(230)]),
+        ("Pivot", &mut h.pivot, -6.0..=6.0, (1.0, 0.0), 2, 0.0, vec![grey(90)]),
+        ("Mid/Det", &mut g.detail, -1.0..=1.0, (1.0, 0.0), 2, 0.0, vec![grey(90), grey(200)]),
+        ("Blk/Offset", &mut h.black, -0.1..=0.1, (1.0, 0.0), 3, 0.0, vec![grey(8), grey(60)]),
+    ]);
+}
+
 /// A thumbwheel: a ridged bar you roll sideways to change `v` (within ±`lim`). Shift moves it finely,
 /// double-click resets it.
 fn jog_wheel(ui: &mut egui::Ui, id: &str, v: &mut f32, lim: f32, width: f32) {
@@ -168,16 +369,25 @@ fn jog_wheel(ui: &mut egui::Ui, id: &str, v: &mut f32, lim: f32, width: f32) {
 /// shift at the rim. An arc round it shows how far the master is up or down (within ±`lim`).
 fn wheel(ui: &mut egui::Ui, id: &str, v: &mut [f32; 4], range: f32, lim: f32, size: f32) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
-    let c = rect.center();
-    let r = size / 2.0 - 7.0;
+    let changed = wheel_at(ui, &resp, rect, v, range, Some(lim), true);
+    resp.on_hover_text(format!("{id}: drag anywhere to shift the colour balance · Shift jumps to the pointer · Ctrl drags the master · double-click resets the colour"));
+    changed
+}
+
+/// Draw a wheel in `rect` and, while `live`, let `resp` turn it. `lim`: how far its master goes, None if it has none.
+fn wheel_at(ui: &egui::Ui, resp: &egui::Response, rect: Rect, v: &mut [f32; 4], range: f32, lim: Option<f32>, live: bool) -> bool {
+    let (c, size) = (rect.center(), rect.width());
+    let r = size / 2.0 - if lim.is_some() { 7.0 } else { 1.0 };
     let inner = r - 4.0;
     let p = ui.painter();
     let at = |a: f32, rr: f32| c + vec2(a.sin(), -a.cos()) * rr;
     p.circle_filled(c, size / 2.0, Color32::from_rgb(14, 14, 17));
-    p.circle_stroke(c, size / 2.0 - 2.5, Stroke::new(2.0, Color32::from_gray(48)));
-    let turn = v[3] / lim * 2.6;
-    if turn.abs() > 0.01 {
-        p.add(egui::Shape::line((0..=32).map(|i| at(turn * i as f32 / 32.0, size / 2.0 - 2.5)).collect(), Stroke::new(2.0, Color32::from_gray(205))));
+    if let Some(lim) = lim {
+        p.circle_stroke(c, size / 2.0 - 2.5, Stroke::new(2.0, Color32::from_gray(48)));
+        let turn = v[3] / lim * 2.6;
+        if turn.abs() > 0.01 {
+            p.add(egui::Shape::line((0..=32).map(|i| at(turn * i as f32 / 32.0, size / 2.0 - 2.5)).collect(), Stroke::new(2.0, Color32::from_gray(205))));
+        }
     }
     // A thin ring of hues (red at the top, as on the vectorscope).
     let n = 96;
@@ -212,11 +422,12 @@ fn wheel(ui: &mut egui::Ui, id: &str, v: &mut [f32; 4], range: f32, lim: f32, si
     }
     p.circle_filled(at_puck, 3.0, Color32::from_gray(235));
     let mut changed = false;
-    if resp.dragged()
+    if live
+        && resp.dragged()
         && let Some(m) = resp.interact_pointer_pos()
     {
         let keys = ui.input(|i| i.modifiers);
-        if keys.command {
+        if let Some(lim) = lim.filter(|_| keys.command) {
             v[3] = (v[3] + resp.drag_delta().x / size * lim).clamp(-lim, lim);
         } else {
             let mut d = if keys.shift { m - c } else { at_puck + resp.drag_delta() - c } / inner;
@@ -228,11 +439,10 @@ fn wheel(ui: &mut egui::Ui, id: &str, v: &mut [f32; 4], range: f32, lim: f32, si
         }
         changed = true;
     }
-    if resp.double_clicked() {
+    if live && resp.double_clicked() {
         v[..3].fill(0.0);
         changed = true;
     }
-    resp.on_hover_text(format!("{id}: drag anywhere to shift the colour balance · Shift jumps to the pointer · Ctrl drags the master · double-click resets the colour"));
     changed
 }
 
@@ -589,7 +799,7 @@ impl App {
                 egui::Panel::right("scopes").resizable(true).default_size(w * 0.25).frame(pane()).show(ui, |ui| self.scopes_ui(ui));
             }
             let w = ui.available_width();
-            egui::Panel::left("wheels").resizable(true).default_size(w * 0.5).min_size(400.0).frame(pane()).show(ui, |ui| ui.add_enabled_ui(on, |ui| self.wheels_ui(ui, g.node_mut(sel))));
+            egui::Panel::left("wheels").resizable(true).default_size(w * 0.5).min_size(400.0).frame(pane()).show(ui, |ui| ui.add_enabled_ui(on, |ui| { let space = g.space(sel); self.wheels_ui(ui, g.node_mut(sel), space) }));
             egui::CentralPanel::default().frame(pane()).show(ui, |ui| ui.add_enabled_ui(on, |ui| self.node_tools(ui, g.node_mut(sel))));
         });
         if self.panels.color_timeline {
@@ -650,7 +860,15 @@ impl App {
             let n = g.nodes().nth(self.color_node).cloned().unwrap_or_default();
             let row = ui.max_rect();
             ui.horizontal_centered(|ui| {
-                tool_button(ui, "wheel", true, "Primaries: the colour wheels");
+                for (hdr, icon, tip, used) in [(false, "wheel", "Primaries: the colour wheels", false), (true, "hdr", "HDR Wheels: exposure in stops, for everything and for six parts of the brightness. Made for log footage; they run before the other wheels", !n.hdr.rests())] {
+                    let r = tool_button(ui, icon, self.desk.hdr == hdr, tip);
+                    if used {
+                        ui.painter().circle_filled(r.rect.right_top() + vec2(-2.0, 3.0), 2.5, ACCENT);
+                    }
+                    if r.clicked() {
+                        self.desk.hdr = hdr;
+                    }
+                }
                 ui.add_space((row.left() + row.width() * if self.panels.scopes { 0.41 } else { 0.55 } - ui.cursor().left()).max(8.0));
                 let tools = [
                     ("curve", "Curves", n.curves.iter().chain(&n.hue_curves).any(|c| !c.is_empty())),
@@ -1025,10 +1243,11 @@ impl App {
             && let (Some(img), Some(own)) = (img, self.clip_rect(r, rect))
         {
             busy = self.color_pick.is_some() || self.color_tab == 3 || self.color_tab == 0 && self.curve_kind > 0;
+            let space = g.space(self.color_node);
             let node = g.node_mut(self.color_node);
             if let Some(pick) = self.color_pick {
                 if let Some(colours) = self.pick_colours(ui, &resp, img) {
-                    self.qualify(pick, &colours, resp.clicked(), node);
+                    self.qualify(pick, &colours, resp.clicked(), node, space);
                 }
             } else if self.color_tab == 0 && self.curve_kind > 0 {
                 let kind = self.curve_kind - 1;
@@ -1250,8 +1469,8 @@ impl App {
         ui.data_mut(|d| d.insert_temp(id, next));
     }
 
-    /// The colour wheels between two rows of number boxes.
-    fn wheels_ui(&mut self, ui: &mut egui::Ui, g: &mut Grade) {
+    /// The colour wheels between two rows of number boxes. `space`: what the node works in, by the nodes around it.
+    fn wheels_ui(&mut self, ui: &mut egui::Ui, g: &mut Grade, space: Space) {
         if let Some(c) = &mut g.cst {
             title(ui, "Color Space Transform", |ui| {
                 if tool_button(ui, "🔄", false, "Reset this node").clicked() {
@@ -1261,6 +1480,9 @@ impl App {
             ui.add_space(6.0);
             egui::ScrollArea::vertical().show(ui, |ui| cst_ui(ui, c));
             return;
+        }
+        if self.desk.hdr {
+            return hdr_ui(ui, g, &mut self.desk.zone, space);
         }
         title(ui, "Primaries", |ui| {
             if tool_button(ui, "🔄", false, "Reset this node").clicked() {

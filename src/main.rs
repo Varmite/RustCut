@@ -17,6 +17,7 @@ mod ff;
 mod flow;
 mod fx;
 mod grade;
+mod hdr;
 mod loud;
 mod lut;
 mod matte;

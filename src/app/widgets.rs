@@ -276,6 +276,7 @@ pub fn paint_icon(p: &egui::Painter, name: &str, c: egui::Pos2, s: f32, col: Col
         "mixer" => [(-0.7, 0.3), (0.0, -0.4), (0.7, 0.05)].iter().flat_map(|&(x, y)| [line(&[(x, -0.95), (x, 0.95)], 1.2), bar(x - 0.26, y - 0.2, x + 0.26, y + 0.2)]).collect(),
         "home" => vec![line(&[(-1.0, 0.0), (0.0, -0.9), (1.0, 0.0)], 1.5), line(&[(-0.65, -0.2), (-0.65, 0.85), (0.65, 0.85), (0.65, -0.2)], 1.4)],
         "wheel" => vec![Shape::circle_stroke(c, s * 0.95, Stroke::new(1.4, col)), Shape::circle_filled(c, s * 0.25, col)],
+        "hdr" => vec![Shape::circle_stroke(at(-0.15, -0.25), s * 0.85, Stroke::new(1.4, col)), Shape::circle_filled(at(-0.15, -0.25), s * 0.25, col), line(&[(0.35, 1.0), (1.15, 1.0)], 1.6), line(&[(0.75, 0.6), (0.75, 1.4)], 1.6)],
         "colour" => [(-90.0f32, 0.62), (30.0, 0.62), (150.0, 0.62)].iter().map(|&(a, r)| Shape::circle_stroke(at(r * a.to_radians().cos() * 0.75, r * a.to_radians().sin() * 0.75), s * 0.5, Stroke::new(1.4, col))).collect(),
         // Color page tools: curve, dropper, window, person, scope trace.
         "curve" => vec![boxed(-0.95, -0.95, 0.95, 0.95), line(&(0..=12).map(|i| i as f32 / 6.0 - 1.0).map(|x| (x * 0.85, -0.8 * (x * 1.2).tanh())).collect::<Vec<_>>(), 1.5)],

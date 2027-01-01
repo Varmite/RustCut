@@ -33,11 +33,19 @@ pub struct Rate {
     /// Go gently from point to point instead of evenly. Takes just as long.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ease: bool,
+    /// The sound keeps its pitch. Else faster is higher and slower lower, as on tape. Files from before this had no
+    /// choice: theirs was kept.
+    #[serde(default = "kept_pitch")]
+    pub keep_pitch: bool,
+}
+
+fn kept_pitch() -> bool {
+    true
 }
 
 impl Default for Rate {
     fn default() -> Self {
-        Self { speed: 1.0, from: 0, blend: false, points: Vec::new(), ease: false }
+        Self { speed: 1.0, from: 0, blend: false, points: Vec::new(), ease: false, keep_pitch: false }
     }
 }
 
@@ -431,7 +439,7 @@ impl Clip {
             let t = self.start - self.src_in + self.rate.time((at - self.rate.from) as f64 * self.rate.speed.signum()) as i64;
             k.rate.edge(k.src_in + t - k.start)
         };
-        Rate::ramp(back, media, &points.iter().map(|p| (own(p.0), p.1)).collect::<Vec<_>>(), ease, self.rate.blend)
+        Rate { keep_pitch: self.rate.keep_pitch, ..Rate::ramp(back, media, &points.iter().map(|p| (own(p.0), p.1)).collect::<Vec<_>>(), ease, self.rate.blend) }
     }
 
     /// Dynamic Zoom with when it starts and ends, in the time compositions go by (backwards for a clip that is).
@@ -1424,7 +1432,7 @@ impl Timeline {
 
     /// Play a clip and its links at `speed` (negative: backwards); see `retime`.
     pub fn set_speed(&mut self, r: ClipRef, speed: f64, ripple: bool, media_len: impl Fn(usize) -> i64, snap: impl Fn(i64) -> i64) {
-        let rate = |k: &Clip, media| if speed == 1.0 { Rate::default() } else { Rate { speed, from: if speed < 0.0 { media } else { 0 }, blend: k.rate.blend, ..Rate::default() } };
+        let rate = |k: &Clip, media| if speed == 1.0 { Rate::default() } else { Rate { speed, from: if speed < 0.0 { media } else { 0 }, blend: k.rate.blend, keep_pitch: k.rate.keep_pitch, ..Rate::default() } };
         self.retime(r, rate, ripple, media_len, snap);
     }
 
@@ -1669,7 +1677,7 @@ impl Timeline {
             let (len, first, at) = (c.len(), c.file_range().0, c.look_at(t));
             // With a Time Stretcher that's another one than the clip's own.
             let at = c.comp.as_ref().map_or(at, |c| c.shown_at(at));
-            c.rate = Rate { speed: 0.0, from: at.max(0), ..Rate::default() };
+            c.rate = Rate { speed: 0.0, from: at.max(0), keep_pitch: c.rate.keep_pitch, ..Rate::default() };
             (c.src_in, c.src_out) = (first, first + len); // where its keyframes are
         }
     }

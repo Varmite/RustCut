@@ -2886,3 +2886,31 @@ fn compositions_are_copied_and_made_from_nothing() {
     super::compose::add_node(&mut c, back, None, [0.0; 2]);
     assert!(c.render(crate::comp::Img::new(16, 9), SEC, None).px.iter().all(|p| p[3] == 1.0), "its first node shows at once");
 }
+
+/// A new speed changes the pitch; the inspector's switch says otherwise for the clip and its sound, in one undo step. Another
+/// speed and Paste Attributes keep that choice, and clips from before there was one keep their pitch.
+#[test]
+fn the_pitch_switch_works_from_the_inspector() {
+    let mut r = rig("pitch");
+    put(&mut r, 0, 0, (1, 9), 0, 0);
+    put(&mut r, 1, 20, (0, 6), 0, 0);
+    let (v, other) = (ClipRef { kind: Kind::Video, track: 0, start: 0 }, ClipRef { kind: Kind::Video, track: 0, start: 20 * SEC });
+    (r.app.selection, r.app.show_inspector, r.app.prefs.ripple_speed) = (vec![v], true, false);
+    let kept = |r: &Rig, v: ClipRef| r.app.timeline.linked(v).into_iter().map(|x| r.app.timeline.get(x).unwrap().rate.keep_pitch).collect::<Vec<_>>();
+    r.app.change_speed(&[v], 2.0);
+    assert_eq!(kept(&r, v), [false; 2]);
+    (0..3).for_each(|_| r.step(vec![]));
+    wheel(&mut r, Modifiers::NONE, egui::pos2(1500.0, 300.0), -5000.0);
+    let undo = r.app.undo.len();
+    r.click_text("Change Pitch");
+    assert_eq!((kept(&r, v), r.app.undo.len()), (vec![true; 2], undo + 1));
+    r.app.change_speed(&[v], 1.5);
+    assert_eq!(kept(&r, v), [true; 2]);
+    let ctx = r.ctx().clone();
+    r.app.copy_clips(&ctx);
+    r.app.selection = vec![other];
+    r.app.paste_speed();
+    assert_eq!((kept(&r, other), r.app.timeline.get(other).unwrap().rate.speed), (vec![true; 2], 1.5));
+    let old = |s: &str| serde_json::from_str::<crate::timeline::Rate>(s).unwrap().keep_pitch;
+    assert!(old(r#"{"speed":2.0,"from":0}"#) && !old(r#"{"speed":2.0,"from":0,"keep_pitch":false}"#));
+}

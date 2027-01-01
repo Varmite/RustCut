@@ -779,7 +779,7 @@ impl App {
             smart_stroke: Vec::new(),
             smart_go: None,
             smart_tex: None,
-            desk: Default::default(),
+            desk: grading::Desk::new(),
             grade_bypass: false,
             grade_clipboard: None,
             clip_board: Vec::new(),
@@ -5575,6 +5575,49 @@ mod tests {
         }
         let starts: Vec<i64> = r.app.timeline.video[0].clips.iter().map(|c| c.start).collect();
         (r, std::array::from_fn(|i| ClipRef { kind: Kind::Video, track: 0, start: starts[i] }))
+    }
+
+    /// The HDR wheels from the menu on: footage's curve, exposure, a zone, the other wheels, undo.
+    #[test]
+    fn hdr_wheels_work_from_the_color_page() {
+        use crate::cst::{Gamut, Tf};
+        let (mut r, [a, ..]) = color_rig("hdr-wheels");
+        let hdr = |r: &Rig| r.app.grade_of(a).hdr;
+        r.app.desk.hdr = true;
+        r.step(vec![]);
+        r.click_text("Auto: Rec.709 (gamma 2.4)  ▾");
+        r.click_text("Apple Log (iPhone 15 Pro, 16 Pro)");
+        r.step(vec![]);
+        assert_eq!(hdr(&r).space, Some((Gamut::Rec2020, Tf::AppleLog)));
+        let undo = r.app.undo.len();
+        // A wheel lies half way between its name and its numbers.
+        let middle = |r: &mut Rig, name: &str| {
+            let (n, exp) = (r.find(name), r.find("Exp"));
+            let col = r.find("Shadow").x - r.find("Dark").x;
+            let (top, bottom) = (n.y + 24.0, exp.y - 9.0);
+            (egui::pos2(n.x, (top + bottom) / 2.0), (col - 12.0).min(bottom - top - 3.2).min(170.0))
+        };
+        // The arc under a wheel is its exposure, the ones beside it where the zone ends and how gently.
+        let (c, size) = middle(&mut r, "Global");
+        r.drag(c + vec2(0.0, size / 2.0 - 5.0), c + vec2(20.0, size / 2.0 - 5.0));
+        let ev = hdr(&r).all[3];
+        assert!(ev > 0.2 && r.app.undo.len() == undo + 1, "one drag, one step: {ev}");
+        let (c, size) = middle(&mut r, "Dark");
+        r.drag(c, c - vec2(0.0, 12.0));
+        r.drag(c - vec2(size / 2.0 - 5.0, 0.0), c - vec2(size / 2.0 - 5.0, 10.0));
+        r.drag(c + vec2(size / 2.0 - 5.0, 0.0), c + vec2(size / 2.0 - 5.0, -10.0));
+        let h = hdr(&r);
+        let d = crate::hdr::Hdr::default();
+        assert!(h.zones[1].v[0] > 0.05 && h.zones[1].v[3] == 0.0 && h.zones[1].at > -1.5 && h.zones[1].soft > 0.2 && h.zones[2..] == d.zones[2..], "{h:?}");
+        assert!(r.find_all("Specular").is_empty());
+        (r.app.desk.zone, r.app.desk.hdr) = (3, true);
+        r.step(vec![]);
+        r.find("Specular");
+        r.app.undo();
+        r.app.undo();
+        r.app.undo();
+        r.app.undo();
+        assert!(hdr(&r).rests() && hdr(&r).space.is_some());
     }
 
     /// Auto Color and Shot Match look at the picture themselves: one node changes, in one undo step; locked or changed
